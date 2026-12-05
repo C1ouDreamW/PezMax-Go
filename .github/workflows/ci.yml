@@ -32,6 +32,108 @@ jobs:
       - run: go test ./internal/kadmin/...
       - run: go build -o /tmp/pezmax-kadmin .
 
+  integration:
+    name: integration (postgres+redis+minio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pezmax
+          POSTGRES_DB: pezmax
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pezmax"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: bitnami/redis:7.2
+        env:
+          REDIS_PASSWORD: ci-only
+          REDIS_DISABLE_COMMANDS: FLUSHDB,FLUSHALL
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli -a ci-only ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: pezmax
+          MINIO_ROOT_PASSWORD: pezmax123
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: k_admin/go.mod
+          cache-dependency-path: k_admin/go.sum
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Load schema into CI database
+        env:
+          PGPASSWORD: pezmax
+        run: |
+          psql -h 127.0.0.1 -U postgres -d pezmax -v ON_ERROR_STOP=1 -f k_admin/tests/data/admin_pg.sql
+          psql -h 127.0.0.1 -U postgres -d pezmax -v ON_ERROR_STOP=1 -f k_admin/sql/ptmj_schema.sql
+      - name: Write CI env
+        working-directory: k_admin
+        run: |
+          cat > .env <<'EOF'
+          KADMIN_DB_HOST=127.0.0.1
+          KADMIN_DB_PORT=5432
+          KADMIN_DB_USER=postgres
+          KADMIN_DB_PASSWORD=pezmax
+          KADMIN_DB_NAME=pezmax
+          KADMIN_APP_HOST=127.0.0.1
+          KADMIN_APP_PORT=9033
+          KADMIN_APP_DEBUG=true
+          KADMIN_REDIS_HOST=127.0.0.1
+          KADMIN_REDIS_PORT=6379
+          KADMIN_REDIS_PASSWORD=ci-only
+          KADMIN_REDIS_DB=0
+          KADMIN_JWT_SECRET=ci-only-jwt-secret-at-least-32-bytes
+          KADMIN_MINIO_ENABLED=false
+          EOF
+      - name: Build backend
+        working-directory: k_admin
+        run: go build -o /tmp/pezmax-kadmin-ci .
+      - name: Run integration test
+        working-directory: k_admin
+        run: |
+          /tmp/pezmax-kadmin-ci > /tmp/pezmax-kadmin-ci.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9033/admin >/dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != "1" ]; then
+            cat /tmp/pezmax-kadmin-ci.log
+            exit 1
+          fi
+          set +e
+          PEZMAX_IT_BASE_URL=http://127.0.0.1:9033 \
+          PEZMAX_IT_USER=admin \
+          PEZMAX_IT_PASS=admin \
+            go test -tags=integration ./internal/integration/... -count=1 -v
+          status=$?
+          set -e
+          cat /tmp/pezmax-kadmin-ci.log
+          exit $status
   admin-web:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -45,6 +147,7 @@ jobs:
           node-version: '22'
       - run: corepack enable
       - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm test:unit
       - run: corepack pnpm build
 
   desktop:
