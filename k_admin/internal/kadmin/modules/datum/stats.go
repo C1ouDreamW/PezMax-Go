@@ -17,10 +17,11 @@ func NewUserStats(conn db.Connection) *UserStats {
 
 // UploaderRank is one row of the upload leaderboard (ptmj_user.count desc).
 type UploaderRank struct {
-	UserID   int64  `json:"userId"`
-	UserName string `json:"userName"`
-	Avatar   string `json:"avatar"`
-	Uploads  int64  `json:"uploads"`
+	UserID     int64  `json:"userId"`
+	UserName   string `json:"userName"`
+	Avatar     string `json:"avatar"`
+	Uploads    int64  `json:"uploads"`
+	CreateTime string `json:"createTime,omitempty"`
 }
 
 // TopUploaders ranks active users by upload count (cached upstream in Redis
@@ -32,7 +33,7 @@ func (s *UserStats) TopUploaders(limit int) ([]UploaderRank, error) {
 	if limit > 100 {
 		limit = 100
 	}
-	rows, err := s.conn.Query(`SELECT user_id, user_name, avatar, count FROM ptmj_user
+	rows, err := s.conn.Query(`SELECT user_id, user_name, avatar, count, create_time FROM ptmj_user
 		WHERE status = '1' AND count > 0 ORDER BY count DESC, user_id ASC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -40,10 +41,11 @@ func (s *UserStats) TopUploaders(limit int) ([]UploaderRank, error) {
 	ranks := make([]UploaderRank, 0, len(rows))
 	for _, row := range rows {
 		ranks = append(ranks, UploaderRank{
-			UserID:   ScanInt64(row["user_id"]),
-			UserName: ScanString(row["user_name"]),
-			Avatar:   ScanString(row["avatar"]),
-			Uploads:  ScanInt64(row["count"]),
+			UserID:     ScanInt64(row["user_id"]),
+			UserName:   ScanString(row["user_name"]),
+			Avatar:     ScanString(row["avatar"]),
+			Uploads:    ScanInt64(row["count"]),
+			CreateTime: ScanString(row["create_time"]),
 		})
 	}
 	return ranks, nil

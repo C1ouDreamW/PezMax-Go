@@ -172,19 +172,21 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "用户创建失败")
 		return
 	}
+	// 创建时可能直接带入上传数，必须让排行榜缓存失效，否则新用户不会出现。
+	s.invalidateDatumRank()
 	success(c, gin.H{"userId": userID, "userName": req.UserName, "status": status})
 }
 
 // datumUserUpdateRequest merges partial edits: unprovided fields keep their
 // stored values. Ban/unban rides the same endpoint as status '0'/'1'.
 type datumUserUpdateRequest struct {
-	UserID   datumFlexID     `json:"userId"`
-	UserName *string         `json:"userName"`
-	Password *string         `json:"password"`
-	Avatar   *string         `json:"avatar"`
-	Count    *int64          `json:"count"`
+	UserID   datumFlexID      `json:"userId"`
+	UserName *string          `json:"userName"`
+	Password *string          `json:"password"`
+	Avatar   *string          `json:"avatar"`
+	Count    *int64           `json:"count"`
 	Status   *datumFlexStatus `json:"status"`
-	Remark   *string         `json:"remark"`
+	Remark   *string          `json:"remark"`
 }
 
 func (s *Store) datumUserUpdate(c *gin.Context) {

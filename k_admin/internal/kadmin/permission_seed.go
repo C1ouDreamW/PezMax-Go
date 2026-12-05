@@ -29,6 +29,7 @@ const (
 
 	datumUserManagePermission          = bootstrap.DatumUserManagePermission
 	datumFileManagePermission          = bootstrap.DatumFileManagePermission
+	datumRankCreateTimePermission      = bootstrap.DatumRankCreateTimePermission
 	datumNotificationManagePermission  = bootstrap.DatumNotificationManagePermission
 	datumReportAuditPermission         = bootstrap.DatumReportAuditPermission
 	datumBookmarkReportAuditPermission = bootstrap.DatumBookmarkReportAuditPermission
