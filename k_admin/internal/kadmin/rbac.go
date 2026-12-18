@@ -9,6 +9,7 @@ import (
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/bootstrap"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/GoAdminGroup/go-admin/modules/db/dialect"
+	"github.com/GoAdminGroup/go-admin/plugins/admin/models"
 	"github.com/gin-gonic/gin"
 )
 
@@ -126,7 +127,8 @@ func (s *Store) requireAdmin() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if !isAdminUser(user.UserName) && !user.IsSuperAdmin() {
+		// 管理员身份只来自角色与权限（Role 1/Administrator、`*`），绝不按用户名推断。
+		if !userModelIsSuperAdmin(user) {
 			fail(c, http.StatusForbidden, "permission denied")
 			c.Abort()
 			return
@@ -136,8 +138,223 @@ func (s *Store) requireAdmin() gin.HandlerFunc {
 	}
 }
 
-func isAdminUser(username string) bool {
-	return strings.EqualFold(strings.TrimSpace(username), "admin")
+// roleIdentityIsAdministrator reports whether a role is the built-in
+// Administrator role by id, display name or slug.
+func roleIdentityIsAdministrator(roleID int64, name, slug string) bool {
+	if roleID == 1 {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(name), "Administrator") ||
+		strings.EqualFold(strings.TrimSpace(slug), "administrator")
+}
+
+func permissionRowIsWildcard(slug, httpMethod, httpPath string) bool {
+	if strings.TrimSpace(slug) == "*" {
+		return true
+	}
+	for _, path := range strings.Split(httpPath, "\n") {
+		if strings.TrimSpace(path) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func modelPermissionIsWildcard(permission models.PermissionModel) bool {
+	if strings.TrimSpace(permission.Slug) == "*" {
+		return true
+	}
+	for _, path := range permission.HttpPath {
+		if strings.TrimSpace(path) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+// userModelIsSuperAdmin derives super-admin status from loaded roles and
+// permissions only: Role 1/Administrator or a `*` permission.
+func userModelIsSuperAdmin(user models.UserModel) bool {
+	for _, role := range user.Roles {
+		if roleIdentityIsAdministrator(role.Id, role.Name, role.Slug) {
+			return true
+		}
+	}
+	for _, permission := range user.Permissions {
+		if modelPermissionIsWildcard(permission) {
+			return true
+		}
+	}
+	return false
+}
+
+type authority struct {
+	Privileged      bool
+	Exists          bool
+	RoleIDs         []int64
+	PermissionSlugs map[string]bool
+}
+
+func newAuthority() authority {
+	return authority{PermissionSlugs: make(map[string]bool)}
+}
+
+func (a *authority) addPermissionSlug(slug string) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return
+	}
+	a.PermissionSlugs[slug] = true
+	if slug == "*" {
+		a.Privileged = true
+	}
+}
+
+func (a *authority) mergePermissionSlugs(slugs map[string]bool) {
+	for slug := range slugs {
+		a.addPermissionSlug(slug)
+	}
+}
+
+func authorityFromUserModel(user models.UserModel) authority {
+	result := newAuthority()
+	result.Exists = !user.IsEmpty()
+	for _, role := range user.Roles {
+		result.RoleIDs = append(result.RoleIDs, role.Id)
+		if roleIdentityIsAdministrator(role.Id, role.Name, role.Slug) {
+			result.Privileged = true
+		}
+	}
+	for _, permission := range user.Permissions {
+		result.addPermissionSlug(permission.Slug)
+		if modelPermissionIsWildcard(permission) {
+			result.Privileged = true
+		}
+	}
+	return result
+}
+
+// actorAuthority extends the JWT user model with menu-implied page permissions
+// for non-superadmins, matching the effective permission set used by middleware.
+func (s *Store) actorAuthority(user models.UserModel) (authority, error) {
+	result := authorityFromUserModel(user)
+	if result.Privileged {
+		return result, nil
+	}
+	menuSlugs, err := s.menuPermissionSlugsForUser(user)
+	if err != nil {
+		return authority{}, err
+	}
+	result.mergePermissionSlugs(menuSlugs)
+	return result, nil
+}
+
+// loadRoleAuthority reads a role's identity, explicit permissions and
+// menu-implied page permissions to determine whether it is privileged or can
+// be granted by a lower-privilege caller.
+func (s *Store) loadRoleAuthority(roleID int64) (authority, error) {
+	result := newAuthority()
+	rows, err := s.conn.Query(`SELECT id, name, slug FROM goadmin_roles WHERE id = ?`, roleID)
+	if err != nil {
+		return authority{}, err
+	}
+	if len(rows) == 0 {
+		return result, nil
+	}
+	result.Exists = true
+	result.RoleIDs = []int64{roleID}
+	if roleIdentityIsAdministrator(roleID, toString(rows[0]["name"]), toString(rows[0]["slug"])) {
+		result.Privileged = true
+	}
+	permissionRows, err := s.conn.Query(
+		`SELECT goadmin_permissions.slug, goadmin_permissions.http_method, goadmin_permissions.http_path
+		 FROM goadmin_role_permissions
+		 LEFT JOIN goadmin_permissions ON goadmin_permissions.id = goadmin_role_permissions.permission_id
+		 WHERE goadmin_role_permissions.role_id = ?`, roleID)
+	if err != nil {
+		return authority{}, err
+	}
+	for _, row := range permissionRows {
+		slug := toString(row["slug"])
+		if permissionRowIsWildcard(slug, toString(row["http_method"]), toString(row["http_path"])) {
+			result.Privileged = true
+		}
+		result.addPermissionSlug(slug)
+	}
+	menuSlugs, err := s.menuPermissionSlugsForRoleIDs([]interface{}{roleID})
+	if err != nil {
+		return authority{}, err
+	}
+	result.mergePermissionSlugs(menuSlugs)
+	return result, nil
+}
+
+func (s *Store) roleIsPrivileged(roleID int64) (bool, error) {
+	auth, err := s.loadRoleAuthority(roleID)
+	if err != nil {
+		return false, err
+	}
+	return auth.Privileged, nil
+}
+
+// loadUserAuthority derives a target account's privilege level from all of its
+// roles, role permissions, menu-implied permissions and direct permissions.
+func (s *Store) loadUserAuthority(userID int64) (authority, error) {
+	result := newAuthority()
+	rows, err := s.conn.Query(`SELECT id FROM goadmin_users WHERE id = ?`, userID)
+	if err != nil {
+		return authority{}, err
+	}
+	if len(rows) == 0 {
+		return result, nil
+	}
+	result.Exists = true
+	if userID == 1 {
+		result.Privileged = true
+	}
+	roleRows, err := s.conn.Query(
+		`SELECT goadmin_role_users.role_id, goadmin_roles.name, goadmin_roles.slug
+		 FROM goadmin_role_users
+		 LEFT JOIN goadmin_roles ON goadmin_roles.id = goadmin_role_users.role_id
+		 WHERE goadmin_role_users.user_id = ?`, userID)
+	if err != nil {
+		return authority{}, err
+	}
+	for _, row := range roleRows {
+		roleID := toInt64(row["role_id"])
+		if roleID <= 0 {
+			continue
+		}
+		result.RoleIDs = append(result.RoleIDs, roleID)
+		if roleIdentityIsAdministrator(roleID, toString(row["name"]), toString(row["slug"])) {
+			result.Privileged = true
+			continue
+		}
+		roleAuth, err := s.loadRoleAuthority(roleID)
+		if err != nil {
+			return authority{}, err
+		}
+		if roleAuth.Privileged {
+			result.Privileged = true
+		}
+		result.mergePermissionSlugs(roleAuth.PermissionSlugs)
+	}
+	directRows, err := s.conn.Query(
+		`SELECT goadmin_permissions.slug, goadmin_permissions.http_method, goadmin_permissions.http_path
+		 FROM goadmin_user_permissions
+		 LEFT JOIN goadmin_permissions ON goadmin_permissions.id = goadmin_user_permissions.permission_id
+		 WHERE goadmin_user_permissions.user_id = ?`, userID)
+	if err != nil {
+		return authority{}, err
+	}
+	for _, row := range directRows {
+		slug := toString(row["slug"])
+		if permissionRowIsWildcard(slug, toString(row["http_method"]), toString(row["http_path"])) {
+			result.Privileged = true
+		}
+		result.addPermissionSlug(slug)
+	}
+	return result, nil
 }
 
 func (s *Store) rbacOverview(c *gin.Context) {
@@ -373,8 +590,7 @@ func (s *Store) updateRole(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminRole(roleID) {
-		fail(c, http.StatusBadRequest, "administrator role cannot be renamed")
+	if s.rejectProtectedRole(c, roleID, "administrator role cannot be renamed") {
 		return
 	}
 
@@ -416,8 +632,7 @@ func (s *Store) deleteRole(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminRole(roleID) {
-		fail(c, http.StatusBadRequest, "administrator role cannot be deleted")
+	if s.rejectProtectedRole(c, roleID, "administrator role cannot be deleted") {
 		return
 	}
 
@@ -437,8 +652,7 @@ func (s *Store) updateRoleMenus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminRole(roleID) {
-		fail(c, http.StatusBadRequest, "administrator role menus are unrestricted")
+	if s.rejectProtectedRole(c, roleID, "administrator role menus are unrestricted") {
 		return
 	}
 
@@ -472,8 +686,7 @@ func (s *Store) updateRolePermissions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminRole(roleID) {
-		fail(c, http.StatusBadRequest, "administrator role permissions are unrestricted")
+	if s.rejectProtectedRole(c, roleID, "administrator role permissions are unrestricted") {
 		return
 	}
 
@@ -531,8 +744,7 @@ func (s *Store) updateRoleUsers(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminRole(roleID) {
-		fail(c, http.StatusBadRequest, "administrator role users are managed by seed data")
+	if s.rejectProtectedRole(c, roleID, "administrator role users are managed by seed data") {
 		return
 	}
 
@@ -544,7 +756,16 @@ func (s *Store) updateRoleUsers(c *gin.Context) {
 
 	_ = db.WithDriver(s.conn).Table("goadmin_role_users").Where("role_id", "=", roleID).Delete()
 	for _, userID := range uniqueInt64(req.UserIDs) {
-		if userID == 0 || userID == 1 {
+		if userID == 0 {
+			continue
+		}
+		// 保护所有 Administrator/`*` 账号，而非仅 id==1：管理员不能被附加到普通角色。
+		authority, err := s.loadUserAuthority(userID)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if authority.Privileged {
 			continue
 		}
 		if err := s.insertRoleUser(roleID, userID); err != nil {
@@ -675,14 +896,26 @@ func (s *Store) loadRBACRoles() ([]rbacRole, error) {
 	roles := make([]rbacRole, 0, len(rows))
 	for _, row := range rows {
 		id := toInt64(row["id"])
+		name := toString(row["name"])
+		slug := toString(row["slug"])
 		menuIDs := uniqueInt64(menuIDsByRole[id])
 		permissionIDs := uniqueInt64(permissionIDsByRole[id])
 		userIDs := uniqueInt64(userIDsByRole[id])
+		isAdmin := roleIdentityIsAdministrator(id, name, slug)
+		if !isAdmin {
+			for _, permissionID := range permissionIDs {
+				if permission, ok := permissionsByID[permissionID]; ok &&
+					permissionRowIsWildcard(permission.Slug, permission.HTTPMethod, permission.HTTPPath) {
+					isAdmin = true
+					break
+				}
+			}
+		}
 		role := rbacRole{
 			ID:            id,
-			Name:          toString(row["name"]),
-			Slug:          toString(row["slug"]),
-			IsAdmin:       protectedAdminRole(id),
+			Name:          name,
+			Slug:          slug,
+			IsAdmin:       isAdmin,
 			MenuIDs:       menuIDs,
 			PermissionIDs: permissionIDs,
 			UserIDs:       userIDs,
@@ -955,8 +1188,17 @@ func pathID(c *gin.Context) (int64, bool) {
 	return id, true
 }
 
-func protectedAdminRole(roleID int64) bool {
-	return roleID == 1
+func (s *Store) rejectProtectedRole(c *gin.Context, roleID int64, message string) bool {
+	privileged, err := s.roleIsPrivileged(roleID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return true
+	}
+	if privileged {
+		fail(c, http.StatusBadRequest, message)
+		return true
+	}
+	return false
 }
 
 func slugFromName(name string) string {

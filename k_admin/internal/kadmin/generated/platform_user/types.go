@@ -10,11 +10,11 @@ const (
 	DeletePermission = "system:platform_user:delete"
 )
 
-// PlatformUser is the model of table ptmj_user.
+// PlatformUser is the model of table ptmj_user. 响应结构刻意不含 password，
+// 列表/详情只返回脱敏后的业务字段。
 type PlatformUser struct {
 	UserId     int64  `json:"userId"`
 	UserName   string `json:"userName"`
-	Password   string `json:"password"`
 	Avatar     string `json:"avatar"`
 	Count      int64  `json:"count"`
 	Status     string `json:"status"`
@@ -39,13 +39,12 @@ type PlatformUserPayload struct {
 	Remark     string `json:"remark"`
 }
 
-// PlatformUserFilter carries the list query parameters.
+// PlatformUserFilter carries the list query parameters（不再支持密码模糊检索）。
 type PlatformUserFilter struct {
 	Page       int    `json:"page"`
 	PageSize   int    `json:"pageSize"`
 	Keyword    string `json:"keyword"`
 	UserName   string `json:"userName"`
-	Password   string `json:"password"`
 	Avatar     string `json:"avatar"`
 	Status     string `json:"status"`
 	CreatBy    string `json:"creatBy"`
