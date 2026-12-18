@@ -516,7 +516,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 	if !s.verifyDatumCaptcha(c, req.UUID, req.Code) {
 		return
 	}
-	locked, err := s.security.loginLocked(req.Username, c.ClientIP(), policy)
+	locked, err := s.security.loginLocked(req.Username, resolveClientIP(c, s.clientIP), policy)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "登录安全存储不可用")
 		return
@@ -533,7 +533,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "账号查询失败")
 			return
 		}
-		_, _ = s.security.recordLoginFailure(req.Username, c.ClientIP(), policy)
+		_, _ = s.security.recordLoginFailure(req.Username, resolveClientIP(c, s.clientIP), policy)
 		fail(c, http.StatusBadRequest, "用户名或密码错误")
 		return
 	}
@@ -542,7 +542,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 		return
 	}
 	if !verifyDatumSecret(user.Password, req.Password) {
-		lockedNow, lockErr := s.security.recordLoginFailure(req.Username, c.ClientIP(), policy)
+		lockedNow, lockErr := s.security.recordLoginFailure(req.Username, resolveClientIP(c, s.clientIP), policy)
 		if lockErr != nil {
 			fail(c, http.StatusServiceUnavailable, "登录安全存储不可用")
 			return
@@ -554,7 +554,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "用户名或密码错误")
 		return
 	}
-	if err := s.security.clearLoginFailures(req.Username, c.ClientIP()); err != nil {
+	if err := s.security.clearLoginFailures(req.Username, resolveClientIP(c, s.clientIP)); err != nil {
 		fail(c, http.StatusServiceUnavailable, "登录安全存储不可用")
 		return
 	}

@@ -780,16 +780,12 @@ func validIdempotencyKey(value string) bool {
 
 func (s *Store) idempotencyIdentity(c *gin.Context) (string, int, error) {
 	token := tokenFromRequest(c)
-	claims, err := s.auth.parseAccessToken(token)
+	claims, err := s.auth.validateAccessToken(token)
 	if err != nil {
-		return "", http.StatusUnauthorized, errors.New("invalid token")
-	}
-	blacklisted, err := s.auth.isAccessTokenBlacklisted(claims.JTI)
-	if err != nil {
+		if errors.Is(err, errInvalidAccessToken) {
+			return "", http.StatusUnauthorized, errors.New("invalid token")
+		}
 		return "", http.StatusServiceUnavailable, errors.New("auth storage unavailable")
-	}
-	if blacklisted {
-		return "", http.StatusUnauthorized, errors.New("invalid token")
 	}
 	enabled, err := s.userAccountEnabled(claims.UserID)
 	if err != nil {
