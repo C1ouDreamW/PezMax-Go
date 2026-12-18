@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -2574,4 +2575,162 @@ func (f *fakeDatumDB) downloadJoinedRows(query string, args []interface{}) []map
 		rows = paginateFakeRows(rows, offset, size)
 	}
 	return rows
+}
+
+func TestDatumSecurityQuestionsEncryptedAtRestAndRecoverable(t *testing.T) {
+	t.Setenv(secrets.PrimaryKeyEnv, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	store, db := newDatumAuthStore(t, nil)
+	engine := datumEngine(t, store)
+
+	seedDatumCaptcha(t, store, "cap-enc-reg")
+	regRec := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+		"username": "enc_alice", "password": "pass123", "confirmPassword": "pass123",
+		"securityQuestionOne": "第一所学校是？", "securityAnswerOne": "一中",
+		"securityQuestionTwo": "母亲的名字是？", "securityAnswerTwo": "张华",
+		"securityQuestionThree": "最喜欢的城市？", "securityAnswerThree": "杭州",
+		"code": "123456", "uuid": "cap-enc-reg",
+	})
+	if regRec.Code != http.StatusOK {
+		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+	user := db.users["enc_alice"]
+	storedRow := db.security[user.UserID]
+	if !secrets.IsEncrypted(storedRow[0]) || strings.Contains(storedRow[0], "学校") {
+		t.Fatalf("stored question must be encrypted, got %q", storedRow[0])
+	}
+
+	// 密码找回第一步：服务端自动解密密保问题返回给用户。
+	seedDatumCaptcha(t, store, "cap-enc-q")
+	qRec := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=enc_alice&code=123456&uuid=cap-enc-q", "", nil)
+	if qRec.Code != http.StatusOK || !strings.Contains(qRec.Body.String(), "第一所学校是？") {
+		t.Fatalf("securityQuestions status=%d body=%s", qRec.Code, qRec.Body.String())
+	}
+
+	// 切换错误密钥时必须拒绝解密并返回服务端错误，不得吐出乱码。
+	t.Setenv(secrets.PrimaryKeyEnv, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+	seedDatumCaptcha(t, store, "cap-enc-wrong")
+	wrongKeyRec := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=enc_alice&code=123456&uuid=cap-enc-wrong", "", nil)
+	if wrongKeyRec.Code != http.StatusInternalServerError {
+		t.Fatalf("wrong key status=%d, want 500", wrongKeyRec.Code)
+	}
+}
+
+func TestDatumSecurityQuestionLengthRejectedWith400(t *testing.T) {
+	t.Setenv(secrets.PrimaryKeyEnv, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	store, db := newDatumAuthStore(t, nil)
+	engine := datumEngine(t, store)
+
+	// 3 组各 200 个中文字符（合并超过 500 runes / 加密后超 2048 字节上限）应在注册时返回 400。
+	longChineseQ := strings.Repeat("密", 200)
+	seedDatumCaptcha(t, store, "cap-long-q")
+	regRec := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+		"username": "long_q_user", "password": "pass123", "confirmPassword": "pass123",
+		"securityQuestionOne": longChineseQ, "securityAnswerOne": "a1",
+		"securityQuestionTwo": longChineseQ, "securityAnswerTwo": "a2",
+		"securityQuestionThree": longChineseQ, "securityAnswerThree": "a3",
+		"code": "123456", "uuid": "cap-long-q",
+	})
+	if regRec.Code != http.StatusBadRequest {
+		t.Fatalf("overlong register question status=%d body=%s, want 400", regRec.Code, regRec.Body.String())
+	}
+	if db.users["long_q_user"] != nil {
+		t.Fatal("overlong question registration must not persist user")
+	}
+
+	// 正常注册后，个人中心修改密保提交超长中文问题同样返回 400 而非 500。
+	seedDatumCaptcha(t, store, "cap-valid-q")
+	okRec := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]interface{}{
+		"username": "normal_q_user", "password": "pass123", "confirmPassword": "pass123",
+		"securityQuestionOne": "q1", "securityAnswerOne": "a1",
+		"securityQuestionTwo": "q2", "securityAnswerTwo": "a2",
+		"securityQuestionThree": "q3", "securityAnswerThree": "a3",
+		"code": "123456", "uuid": "cap-valid-q", "autoLogin": true,
+	})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid register status=%d body=%s", okRec.Code, okRec.Body.String())
+	}
+	token := datumBody(t, okRec)["data"].(map[string]interface{})["token"].(string)
+	updRec := datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/security", token, map[string]string{
+		"password":              "pass123",
+		"securityQuestionOne":   longChineseQ,
+		"securityAnswerOne":     "a1",
+		"securityQuestionTwo":   longChineseQ,
+		"securityAnswerTwo":     "a2",
+		"securityQuestionThree": longChineseQ,
+		"securityAnswerThree":   "a3",
+	})
+	if updRec.Code != http.StatusBadRequest {
+		t.Fatalf("overlong profile security update status=%d body=%s, want 400", updRec.Code, updRec.Body.String())
+	}
+}
+
+func TestRequestLogRedactsSecurityQuestionsAndAnswers(t *testing.T) {
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		payload map[string]interface{}
+		secrets []string
+	}{
+		{
+			name:   "admin create user_security",
+			method: http.MethodPost,
+			path:   "/api/user-security",
+			payload: map[string]interface{}{
+				"userId":   12,
+				"question": "第一所学校是？|母亲的名字是？|最喜欢的城市？",
+				"answer":   "一中|张华|杭州",
+			},
+			secrets: []string{"第一所学校是？", "母亲的名字是？", "最喜欢的城市？", "一中", "张华", "杭州"},
+		},
+		{
+			name:   "admin update user_security",
+			method: http.MethodPut,
+			path:   "/api/user-security/12",
+			payload: map[string]interface{}{
+				"userId":   12,
+				"question": "宠物名字？|出生医院？|小学班主任？",
+				"answer":   "旺财|协和|王老师",
+			},
+			secrets: []string{"宠物名字？", "出生医院？", "小学班主任？", "旺财", "协和", "王老师"},
+		},
+		{
+			name:   "datum register",
+			method: http.MethodPost,
+			path:   "/datum/user/register",
+			payload: map[string]interface{}{
+				"username":              "alice",
+				"password":              "SecretPass1",
+				"securityQuestionOne":   "最喜欢的书？",
+				"securityAnswerOne":     "三体",
+				"securityQuestionTwo":   "最喜欢的歌？",
+				"securityAnswerTwo":     "晴天",
+				"securityQuestionThree": "最喜欢的电影？",
+				"securityAnswerThree":   "星际穿越",
+			},
+			secrets: []string{"SecretPass1", "最喜欢的书？", "三体", "最喜欢的歌？", "晴天", "最喜欢的电影？", "星际穿越"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.payload)
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			captured := captureRequestLogInput(req)
+			for _, secret := range tc.secrets {
+				if strings.Contains(captured, secret) {
+					t.Fatalf("operation log input leaked %q: %s", secret, captured)
+				}
+			}
+			if !strings.Contains(captured, "[REDACTED]") {
+				t.Fatalf("expected [REDACTED] marker in captured input: %s", captured)
+			}
+		})
+	}
 }
