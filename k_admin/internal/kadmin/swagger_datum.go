@@ -981,3 +981,53 @@ func swaggerDatumBookmarkReportDelete() {}
 // @Failure 404 {object} SwaggerErrorResponse
 // @Router /datum/bookmarkReport/audit/{reportId} [post]
 func swaggerDatumBookmarkReportAudit() {}
+
+// ---------------------------------------------------------------------------
+// 桌面端手写笔记（账号私有；全部接口需桌面端会话，只读写会话用户自己的数据）
+// ---------------------------------------------------------------------------
+
+// swaggerDatumInkList documents GET /datum/ink/list.
+// @Summary 我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）
+// @Tags 桌面端手写笔记
+// @Param pageNum query int false "页码"
+// @Param pageSize query int false "每页条数（≤100）"
+// @Success 200 {object} SwaggerTableDataResponse "rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime"
+// @Failure 401 {object} SwaggerErrorResponse
+// @Router /datum/ink/list [get]
+func swaggerDatumInkList() {}
+
+// swaggerDatumInkDocument documents GET /datum/ink/document.
+// @Summary 读取一份文档的全部笔记页
+// @Tags 桌面端手写笔记
+// @Param docKind query string true "file（平台试卷文件）或 local（本地文件）"
+// @Param docKey query string true "file 为文件 ID；local 为内容 SHA-256（64 位十六进制）"
+// @Success 200 {object} SwaggerResponse "{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Router /datum/ink/document [get]
+func swaggerDatumInkDocument() {}
+
+// swaggerDatumInkDeleteDocument documents DELETE /datum/ink/document.
+// @Summary 删除一份文档的全部笔记（幂等）
+// @Tags 桌面端手写笔记
+// @Param docKind query string true "file 或 local"
+// @Param docKey query string true "文档标识"
+// @Success 200 {object} SwaggerResponse "{deletedPages}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Router /datum/ink/document [delete]
+func swaggerDatumInkDeleteDocument() {}
+
+// swaggerDatumInkSavePage documents PUT /datum/ink/page.
+// @Summary 条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）
+// @Description content 为笔迹文档对象 {v:1,w,h,strokes[]}，单页 ≤2MB、≤20000 笔；
+// @Description 版本不符返回 409，data 携带服务端当前页（revision/content），客户端合并后重试。
+// @Tags 桌面端手写笔记
+// @Param payload body datumInkSaveRequest true "docKind/docKey/docTitle/pageNo/baseRevision/content"
+// @Success 200 {object} SwaggerResponse "{pageNo,revision,strokeCount,updateTime}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Failure 409 {object} SwaggerErrorResponse "版本冲突，data 为服务端当前页"
+// @Failure 413 {object} SwaggerErrorResponse
+// @Router /datum/ink/page [put]
+func swaggerDatumInkSavePage() {}

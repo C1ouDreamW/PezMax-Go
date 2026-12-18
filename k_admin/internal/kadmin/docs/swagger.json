@@ -983,11 +983,53 @@
                         "description": "关键词",
                         "name": "keyword",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "书签状态：0-未审核，1-通过，2-未通过，3-被举报",
+                        "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "删除标记：0-未删除，1-已删除",
+                        "name": "delFlag",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间起（YYYY-MM-DD，含）",
+                        "name": "createTimeStart",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间止（YYYY-MM-DD，含）",
+                        "name": "createTimeEnd",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "置 1 时返回统计聚合而不是列表",
+                        "name": "stats",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "统计最近 N 天新增，默认 7",
+                        "name": "recentDays",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
                         "description": "OK",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
                             "type": "object"
                         }
@@ -4020,6 +4062,180 @@
                 }
             }
         },
+        "/datum/ink/document": {
+            "get": {
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "读取一份文档的全部笔记页",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "file（平台试卷文件）或 local（本地文件）",
+                        "name": "docKind",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "file 为文件 ID；local 为内容 SHA-256（64 位十六进制）",
+                        "name": "docKey",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "删除一份文档的全部笔记（幂等）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "file 或 local",
+                        "name": "docKind",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "文档标识",
+                        "name": "docKey",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{deletedPages}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/datum/ink/list": {
+            "get": {
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "页码",
+                        "name": "pageNum",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数（≤100）",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerTableDataResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/datum/ink/page": {
+            "put": {
+                "description": "content 为笔迹文档对象 {v:1,w,h,strokes[]}，单页 ≤2MB、≤20000 笔；\n版本不符返回 409，data 携带服务端当前页（revision/content），客户端合并后重试。",
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）",
+                "parameters": [
+                    {
+                        "description": "docKind/docKey/docTitle/pageNo/baseRevision/content",
+                        "name": "payload",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.datumInkSaveRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{pageNo,revision,strokeCount,updateTime}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "版本冲突，data 为服务端当前页",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/datum/notification": {
             "put": {
                 "security": [
@@ -6978,6 +7194,66 @@
                         "type": "string",
                         "description": "关键词",
                         "name": "keyword",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件 ID（精确）",
+                        "name": "fileId",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "上传用户（ID 或用户名）",
+                        "name": "user",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件类型",
+                        "name": "fileType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件年份",
+                        "name": "fileYear",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件状态（0 未审核/1 通过/2 未通过/3 被举报）",
+                        "name": "fileStatus",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "删除标记（0 未删除/1 已删除）",
+                        "name": "delFlag",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间起（YYYY-MM-DD）",
+                        "name": "createTimeStart",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间止（YYYY-MM-DD，含当天）",
+                        "name": "createTimeEnd",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "排序字段（fileId/fileName/fileSize/fileYear/createTime/updateTime）",
+                        "name": "sortBy",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "排序方向（asc/desc）",
+                        "name": "sortOrder",
                         "in": "query"
                     }
                 ],
@@ -12142,6 +12418,29 @@
                 },
                 "userName": {
                     "type": "string"
+                }
+            }
+        },
+        "kadmin.datumInkSaveRequest": {
+            "type": "object",
+            "properties": {
+                "baseRevision": {
+                    "type": "integer"
+                },
+                "content": {
+                    "type": "object"
+                },
+                "docKey": {
+                    "type": "string"
+                },
+                "docKind": {
+                    "type": "string"
+                },
+                "docTitle": {
+                    "type": "string"
+                },
+                "pageNo": {
+                    "type": "integer"
                 }
             }
         },

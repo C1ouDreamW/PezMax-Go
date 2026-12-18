@@ -1,0 +1,285 @@
+package kadmin
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/gin-gonic/gin"
+)
+
+// Desktop handwriting (ink) module: an account-private transparent layer
+// drawn over documents. Every route requires a desktop session and only ever
+// touches rows of the session user; the user id never comes from the request.
+// Page content is the client's ink document (JSON). The server checks size
+// and outer shape but never converts or renders it; see
+// PezMax-Desktop/src/renderer/utils/ink/ink-model.mjs for the format.
+
+const (
+	// 单页笔迹上限 2MB：一页常见几十 KB，上限防止异常客户端把库撑大。
+	datumInkPageMaxBytes = 2 << 20
+	// 请求体上限 = 内容上限 + 外层字段余量。
+	datumInkRequestMaxBytes = datumInkPageMaxBytes + 64<<10
+	datumInkMaxStrokes      = 20000
+	datumInkMaxPageNo       = 10000
+	datumInkFormatVersion   = 1
+	datumInkTitleMaxRunes   = 255
+)
+
+// 本地文件以内容 SHA-256 作跨设备身份：本地路径与标签 ID 都不稳定。
+var datumInkLocalKeyPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ---------------------------------------------------------------------------
+// routes
+// ---------------------------------------------------------------------------
+
+func (s *Store) registerDatumInkRoutes(datumGroup *gin.RouterGroup) {
+	ink := datumGroup.Group("/ink", s.requireDatumAuth())
+	ink.GET("/list", s.datumInkList)
+	ink.GET("/document", s.datumInkDocument)
+	ink.DELETE("/document", s.datumInkDeleteDocument)
+	ink.PUT("/page", s.datumInkSavePage)
+}
+
+// ---------------------------------------------------------------------------
+// validation helpers
+// ---------------------------------------------------------------------------
+
+// normalizeDatumInkDoc validates the document identity. Platform files use
+// their positive file id; local files use the lowercase content SHA-256.
+func normalizeDatumInkDoc(kind, key string) (string, string, string) {
+	kind = strings.TrimSpace(kind)
+	key = strings.TrimSpace(key)
+	switch kind {
+	case "file":
+		id, err := strconv.ParseInt(key, 10, 64)
+		if err != nil || id <= 0 {
+			return "", "", "文件 ID 无效"
+		}
+		return kind, strconv.FormatInt(id, 10), ""
+	case "local":
+		key = strings.ToLower(key)
+		if !datumInkLocalKeyPattern.MatchString(key) {
+			return "", "", "本地文档标识无效"
+		}
+		return kind, key, ""
+	default:
+		return "", "", "暂不支持该文档类型的笔记"
+	}
+}
+
+// validateDatumInkContent checks the outer shape of an ink page document and
+// returns its stroke count. Strokes themselves stay opaque to the server.
+func validateDatumInkContent(raw json.RawMessage) (int64, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return 0, "笔记内容格式无效"
+	}
+	if len(trimmed) > datumInkPageMaxBytes {
+		return 0, "单页笔记过大：不能超过 2MB"
+	}
+	var shape struct {
+		V       *int              `json:"v"`
+		Strokes []json.RawMessage `json:"strokes"`
+	}
+	if err := json.Unmarshal(trimmed, &shape); err != nil {
+		return 0, "笔记内容格式无效"
+	}
+	if shape.V == nil || *shape.V != datumInkFormatVersion {
+		return 0, "笔记格式版本不受支持，请升级客户端"
+	}
+	if shape.Strokes == nil {
+		return 0, "笔记内容格式无效"
+	}
+	if len(shape.Strokes) > datumInkMaxStrokes {
+		return 0, "单页笔画过多：不能超过 20000 笔"
+	}
+	return int64(len(shape.Strokes)), ""
+}
+
+func truncateDatumInkTitle(title string) string {
+	title = strings.TrimSpace(title)
+	if runes := []rune(title); len(runes) > datumInkTitleMaxRunes {
+		return string(runes[:datumInkTitleMaxRunes])
+	}
+	return title
+}
+
+func datumInkPagePayload(page datum.InkPage) gin.H {
+	content := json.RawMessage(page.Content)
+	if !json.Valid(content) {
+		// 库里内容来自已校验的写入；万一被外部改坏，也不能让整个响应 JSON 失效。
+		content = json.RawMessage(`null`)
+	}
+	return gin.H{
+		"pageNo":      page.PageNo,
+		"revision":    page.Revision,
+		"content":     content,
+		"strokeCount": page.StrokeCount,
+		"updateTime":  page.UpdateTime,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// handlers
+// ---------------------------------------------------------------------------
+
+// datumInkList implements GET /datum/ink/list: the session user's annotated
+// documents, newest first, in the RuoYi rows/total shape.
+func (s *Store) datumInkList(c *gin.Context) {
+	userID, _ := datumUserIDFrom(c)
+	page, size := datumPageParams(c)
+	result, err := datum.NewInkRepo(s.conn).ListDocuments(userID, page, size)
+	if err != nil {
+		log.Printf("datum ink list failed: %v", err)
+		fail(c, http.StatusInternalServerError, "笔记列表查询失败")
+		return
+	}
+	documents, _ := result.Items.([]datum.InkDocument)
+	rows := make([]gin.H, 0, len(documents))
+	for _, document := range documents {
+		rows = append(rows, gin.H{
+			"docKind":     document.DocKind,
+			"docKey":      document.DocKey,
+			"docTitle":    document.DocTitle,
+			"pageCount":   document.PageCount,
+			"strokeCount": document.StrokeCount,
+			"updateTime":  document.UpdateTime,
+		})
+	}
+	respondDatumRows(c, result, rows)
+}
+
+// datumInkDocument implements GET /datum/ink/document?docKind=&docKey=: every
+// stored page of one document, including pages cleared to zero strokes (their
+// revision is still needed for the next conditional save).
+func (s *Store) datumInkDocument(c *gin.Context) {
+	userID, _ := datumUserIDFrom(c)
+	kind, key, message := normalizeDatumInkDoc(c.Query("docKind"), c.Query("docKey"))
+	if message != "" {
+		fail(c, http.StatusBadRequest, message)
+		return
+	}
+	pages, err := datum.NewInkRepo(s.conn).ListPages(userID, kind, key)
+	if err != nil {
+		log.Printf("datum ink document read failed: %v", err)
+		fail(c, http.StatusInternalServerError, "笔记读取失败")
+		return
+	}
+	payload := make([]gin.H, 0, len(pages))
+	for _, page := range pages {
+		payload = append(payload, datumInkPagePayload(page))
+	}
+	success(c, gin.H{"docKind": kind, "docKey": key, "pages": payload})
+}
+
+type datumInkSaveRequest struct {
+	DocKind      string          `json:"docKind"`
+	DocKey       string          `json:"docKey"`
+	DocTitle     string          `json:"docTitle"`
+	PageNo       int64           `json:"pageNo"`
+	BaseRevision int64           `json:"baseRevision"`
+	Content      json.RawMessage `json:"content" swaggertype:"object"`
+}
+
+// datumInkSavePage implements PUT /datum/ink/page. The write only lands when
+// baseRevision equals the stored revision (0 for a new page); otherwise it
+// answers 409 carrying the current page so the client can merge and retry.
+func (s *Store) datumInkSavePage(c *gin.Context) {
+	userID, _ := datumUserIDFrom(c)
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, datumInkRequestMaxBytes))
+	if err != nil {
+		fail(c, http.StatusRequestEntityTooLarge, "单页笔记过大：不能超过 2MB")
+		return
+	}
+	var req datumInkSaveRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		fail(c, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	kind, key, message := normalizeDatumInkDoc(req.DocKind, req.DocKey)
+	if message != "" {
+		fail(c, http.StatusBadRequest, message)
+		return
+	}
+	if req.PageNo < 1 || req.PageNo > datumInkMaxPageNo {
+		fail(c, http.StatusBadRequest, "页码无效")
+		return
+	}
+	if req.BaseRevision < 0 {
+		fail(c, http.StatusBadRequest, "版本号无效")
+		return
+	}
+	strokeCount, message := validateDatumInkContent(req.Content)
+	if message != "" {
+		fail(c, http.StatusBadRequest, message)
+		return
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, req.Content); err != nil {
+		fail(c, http.StatusBadRequest, "笔记内容格式无效")
+		return
+	}
+	repo := datum.NewInkRepo(s.conn)
+	saved, ok, err := repo.SavePage(datum.InkPageWrite{
+		UserID: userID, DocKind: kind, DocKey: key, DocTitle: truncateDatumInkTitle(req.DocTitle),
+		PageNo: req.PageNo, BaseRevision: req.BaseRevision,
+		Content: compact.String(), StrokeCount: strokeCount,
+	})
+	if err != nil {
+		log.Printf("datum ink save failed: %v", err)
+		fail(c, http.StatusInternalServerError, "笔记保存失败")
+		return
+	}
+	if !ok {
+		s.respondDatumInkConflict(c, repo, userID, kind, key, req.PageNo)
+		return
+	}
+	success(c, gin.H{
+		"pageNo":      saved.PageNo,
+		"revision":    saved.Revision,
+		"strokeCount": saved.StrokeCount,
+		"updateTime":  saved.UpdateTime,
+	})
+}
+
+// respondDatumInkConflict answers 409 with the current server page (or a
+// revision-0 empty page when another device deleted the document meanwhile).
+func (s *Store) respondDatumInkConflict(c *gin.Context, repo *datum.InkRepo, userID int64, kind, key string, pageNo int64) {
+	current, found, err := repo.FindPage(userID, kind, key, pageNo)
+	if err != nil {
+		log.Printf("datum ink conflict read failed: %v", err)
+		fail(c, http.StatusInternalServerError, "笔记保存失败")
+		return
+	}
+	data := gin.H{"pageNo": pageNo, "revision": int64(0), "content": nil, "strokeCount": int64(0), "updateTime": ""}
+	if found {
+		data = datumInkPagePayload(current)
+	}
+	message := "笔记已在其他设备更新"
+	c.JSON(http.StatusConflict, gin.H{"code": http.StatusConflict, "message": message, "msg": message, "data": data})
+}
+
+// datumInkDeleteDocument implements DELETE /datum/ink/document?docKind=&docKey=.
+// Deleting a document without notes is not an error (idempotent).
+func (s *Store) datumInkDeleteDocument(c *gin.Context) {
+	userID, _ := datumUserIDFrom(c)
+	kind, key, message := normalizeDatumInkDoc(c.Query("docKind"), c.Query("docKey"))
+	if message != "" {
+		fail(c, http.StatusBadRequest, message)
+		return
+	}
+	deleted, err := datum.NewInkRepo(s.conn).DeleteDocument(userID, kind, key)
+	if err != nil {
+		log.Printf("datum ink delete failed: %v", err)
+		fail(c, http.StatusInternalServerError, "笔记删除失败")
+		return
+	}
+	success(c, gin.H{"deletedPages": deleted})
+}

@@ -268,6 +268,21 @@ definitions:
       userName:
         type: string
     type: object
+  kadmin.datumInkSaveRequest:
+    properties:
+      baseRevision:
+        type: integer
+      content:
+        type: object
+      docKey:
+        type: string
+      docKind:
+        type: string
+      docTitle:
+        type: string
+      pageNo:
+        type: integer
+    type: object
   kadmin.datumLoginRequest:
     properties:
       code:
@@ -1257,9 +1272,37 @@ paths:
         in: query
         name: keyword
         type: string
+      - description: 书签状态：0-未审核，1-通过，2-未通过，3-被举报
+        in: query
+        name: status
+        type: integer
+      - description: 删除标记：0-未删除，1-已删除
+        in: query
+        name: delFlag
+        type: integer
+      - description: 创建时间起（YYYY-MM-DD，含）
+        in: query
+        name: createTimeStart
+        type: string
+      - description: 创建时间止（YYYY-MM-DD，含）
+        in: query
+        name: createTimeEnd
+        type: string
+      - description: 置 1 时返回统计聚合而不是列表
+        in: query
+        name: stats
+        type: integer
+      - description: 统计最近 N 天新增，默认 7
+        in: query
+        name: recentDays
+        type: integer
       responses:
         "200":
           description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
           schema:
             type: object
         "401":
@@ -3211,6 +3254,122 @@ paths:
       summary: 试卷文件树（匿名，哈希缓存协议）
       tags:
       - 桌面端文件
+  /datum/ink/document:
+    delete:
+      parameters:
+      - description: file 或 local
+        in: query
+        name: docKind
+        required: true
+        type: string
+      - description: 文档标识
+        in: query
+        name: docKey
+        required: true
+        type: string
+      responses:
+        "200":
+          description: '{deletedPages}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      summary: 删除一份文档的全部笔记（幂等）
+      tags:
+      - 桌面端手写笔记
+    get:
+      parameters:
+      - description: file（平台试卷文件）或 local（本地文件）
+        in: query
+        name: docKind
+        required: true
+        type: string
+      - description: file 为文件 ID；local 为内容 SHA-256（64 位十六进制）
+        in: query
+        name: docKey
+        required: true
+        type: string
+      responses:
+        "200":
+          description: '{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      summary: 读取一份文档的全部笔记页
+      tags:
+      - 桌面端手写笔记
+  /datum/ink/list:
+    get:
+      parameters:
+      - description: 页码
+        in: query
+        name: pageNum
+        type: integer
+      - description: 每页条数（≤100）
+        in: query
+        name: pageSize
+        type: integer
+      responses:
+        "200":
+          description: rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerTableDataResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      summary: 我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）
+      tags:
+      - 桌面端手写笔记
+  /datum/ink/page:
+    put:
+      description: |-
+        content 为笔迹文档对象 {v:1,w,h,strokes[]}，单页 ≤2MB、≤20000 笔；
+        版本不符返回 409，data 携带服务端当前页（revision/content），客户端合并后重试。
+      parameters:
+      - description: docKind/docKey/docTitle/pageNo/baseRevision/content
+        in: body
+        name: payload
+        required: true
+        schema:
+          $ref: '#/definitions/kadmin.datumInkSaveRequest'
+      responses:
+        "200":
+          description: '{pageNo,revision,strokeCount,updateTime}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "409":
+          description: 版本冲突，data 为服务端当前页
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "413":
+          description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      summary: 条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）
+      tags:
+      - 桌面端手写笔记
   /datum/notification:
     post:
       parameters:
@@ -5077,6 +5236,46 @@ paths:
       - description: 关键词
         in: query
         name: keyword
+        type: string
+      - description: 文件 ID（精确）
+        in: query
+        name: fileId
+        type: integer
+      - description: 上传用户（ID 或用户名）
+        in: query
+        name: user
+        type: string
+      - description: 文件类型
+        in: query
+        name: fileType
+        type: integer
+      - description: 文件年份
+        in: query
+        name: fileYear
+        type: integer
+      - description: 文件状态（0 未审核/1 通过/2 未通过/3 被举报）
+        in: query
+        name: fileStatus
+        type: integer
+      - description: 删除标记（0 未删除/1 已删除）
+        in: query
+        name: delFlag
+        type: integer
+      - description: 创建时间起（YYYY-MM-DD）
+        in: query
+        name: createTimeStart
+        type: string
+      - description: 创建时间止（YYYY-MM-DD，含当天）
+        in: query
+        name: createTimeEnd
+        type: string
+      - description: 排序字段（fileId/fileName/fileSize/fileYear/createTime/updateTime）
+        in: query
+        name: sortBy
+        type: string
+      - description: 排序方向（asc/desc）
+        in: query
+        name: sortOrder
         type: string
       responses:
         "200":
