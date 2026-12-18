@@ -16,6 +16,32 @@ let failureCount = 0
 
 // 与生产 API 同签名；失败在写入前抛出，模拟真实网络/服务端故障。
 const api = {
+    async getIndex(kind, key) {
+        loads.push({ kind, key })
+        return {
+            pages: [...pages.entries()].map(([pageNo, row]) => ({
+                pageNo,
+                revision: row.revision,
+                size: JSON.stringify(row.content).length,
+                updateTime: ''
+            }))
+        }
+    },
+    async getPage(_kind, _key, pageNo) {
+        const row = pages.get(pageNo)
+        if (!row) {
+            const error = new Error('批注页不存在')
+            error.response = { status: 404 }
+            throw error
+        }
+        return {
+            pageNo,
+            revision: row.revision,
+            size: JSON.stringify(row.content).length,
+            updateTime: '',
+            content: clone(row.content)
+        }
+    },
     async getDocument(kind, key) {
         loads.push({ kind, key })
         return {

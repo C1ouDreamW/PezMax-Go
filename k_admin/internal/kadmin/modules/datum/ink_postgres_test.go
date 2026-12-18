@@ -1,7 +1,9 @@
 package datum
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,14 @@ func inkPostgresSQL(query string) string {
 
 func (c *inkPostgresRepositoryConn) Query(query string, args ...interface{}) ([]map[string]interface{}, error) {
 	return c.schemaSQLConnection.Query(inkPostgresSQL(query), args...)
+}
+
+func (c *inkPostgresRepositoryConn) QueryWithTx(tx *sql.Tx, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	return c.schemaSQLConnection.QueryWithTx(tx, inkPostgresSQL(query), args...)
+}
+
+func (c *inkPostgresRepositoryConn) ExecWithTx(tx *sql.Tx, query string, args ...interface{}) (sql.Result, error) {
+	return c.schemaSQLConnection.ExecWithTx(tx, inkPostgresSQL(query), args...)
 }
 
 // 真实 PostgreSQL 16：只使用 migrationPostgres 校验过前缀的一次性库。
@@ -124,5 +134,57 @@ func TestInkPostgresSchemaAndAtomicRevisions(t *testing.T) {
 	documents := list.Items.([]InkDocument)
 	if len(documents) != 1 || documents[0].DocTitle != "A-recent" || documents[0].PageCount != 2 {
 		t.Fatalf("latest title/doc summary = %+v", documents)
+	}
+}
+
+// Opt-in real PostgreSQL-only coverage for the write budget and the content-free
+// index. It uses its own owner/document key so it can share the disposable
+// migration database with the HTTP integration package.
+func TestInkPostgresCumulativeBudgetAndIndex(t *testing.T) {
+	database := migrationPostgres(t)
+	database.SetMaxOpenConns(8)
+	conn := &inkPostgresRepositoryConn{schemaSQLConnection: &schemaSQLConnection{database: database}}
+	if err := EnsureSchema(conn); err != nil {
+		t.Fatalf("create real ink schema: %v", err)
+	}
+	repo := NewInkRepo(conn)
+	const ownerID int64 = 73
+	key := "9207:" + strings.Repeat("e", 64)
+	content := `{"v":1,"pad":"` + strings.Repeat("x", (2<<20)-256) + `"}`
+	for pageNo := int64(1); pageNo <= 8; pageNo++ {
+		page, ok, err := repo.SavePage(InkPageWrite{
+			UserID: ownerID, DocKind: "file", DocKey: key, DocTitle: "budget",
+			PageNo: pageNo, BaseRevision: 0, Content: content, StrokeCount: 1,
+		})
+		if err != nil || !ok || page.Revision != 1 {
+			t.Fatalf("seed real page %d: page=%+v ok=%v err=%v", pageNo, page, ok, err)
+		}
+	}
+	if _, ok, err := repo.SavePage(InkPageWrite{
+		UserID: ownerID, DocKind: "file", DocKey: key, PageNo: 9,
+		BaseRevision: 0, Content: content, StrokeCount: 1,
+	}); !errors.Is(err, ErrInkDocumentTooLarge) || ok {
+		t.Fatalf("ninth real page: ok=%v err=%v, want ErrInkDocumentTooLarge", ok, err)
+	}
+	if _, found, err := repo.FindPage(ownerID, "file", key, 9); err != nil || found {
+		t.Fatalf("rejected real page exists=%v err=%v", found, err)
+	}
+	// Replacing the first page must net out its old bytes, and the transaction
+	// must commit the new revision without letting the total creep.
+	if page, ok, err := repo.SavePage(InkPageWrite{
+		UserID: ownerID, DocKind: "file", DocKey: key, PageNo: 1,
+		BaseRevision: 1, Content: content, StrokeCount: 1,
+	}); err != nil || !ok || page.Revision != 2 {
+		t.Fatalf("real same-size replacement: page=%+v ok=%v err=%v", page, ok, err)
+	}
+	index, err := repo.ListPageIndex(ownerID, "file", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(index.Pages) != 8 || index.Pages[0].Revision != 2 || index.TotalBytes <= 16<<20-(8<<12) {
+		t.Fatalf("real metadata index = %+v", index)
+	}
+	if index.Pages[7].PageNo != 8 || index.Pages[7].Revision != 1 {
+		t.Fatalf("real metadata ordering = %+v", index.Pages)
 	}
 }

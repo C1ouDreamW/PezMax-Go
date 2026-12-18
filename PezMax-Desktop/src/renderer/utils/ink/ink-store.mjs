@@ -37,6 +37,8 @@ export class InkDocumentStore {
         this.timers = timers
         this.onChange = onChange
         this.pages = new Map() // 每页一个 Strial 引擎；这里只保留云端版本与 dirty generation。
+        this.pageIndex = new Map() // 索引元数据：pageNo → {revision,size,updateTime}
+        this.pageLoads = new Map() // 同一页的并发按需读取共享一个 Promise。
         this.runtime = null
         this.status = 'idle' // idle | loading | pending | saving | saved | error
         this.error = ''
@@ -73,12 +75,95 @@ export class InkDocumentStore {
             this.disposePages(this.pages)
             this.pages = loaded
             loaded = new Map()
+            this.pageLoads.clear()
+            this.pageIndex = new Map(
+                [...this.pages.entries()].map(([pageNo, entry]) => [
+                    pageNo,
+                    { revision: entry.revision, size: 0, updateTime: '' }
+                ])
+            )
             this.setStatus('idle')
         } catch (error) {
             this.disposePages(loaded)
             this.setStatus('error', error?.message || '笔记读取失败')
             throw error
         }
+    }
+
+    // 轻量入口：只取每页的 revision/size/updateTime，不拉正文。PdfInkViewer
+    // 使用它启动，然后用 ensurePageLoaded 在进入视口/落笔前按页取内容。
+    async loadIndex() {
+        this.setStatus('loading')
+        try {
+            this.runtime = await prepareStrialPages()
+            const result = await this.api.getIndex(this.docKind, this.docKey)
+            const catalog = new Map()
+            for (const remote of result?.pages || []) {
+                const pageNo = Number(remote.pageNo)
+                if (!Number.isInteger(pageNo) || pageNo < 1) continue
+                catalog.set(pageNo, {
+                    revision: Number(remote.revision) || 0,
+                    size: Number(remote.size) || 0,
+                    updateTime: remote.updateTime || ''
+                })
+            }
+            if (this.disposed) throw new Error('笔记页面已释放')
+            this.disposePages(this.pages)
+            this.pages = new Map()
+            this.pageLoads.clear()
+            this.pageIndex = catalog
+            this.setStatus('idle')
+        } catch (error) {
+            this.setStatus('error', error?.message || '笔记索引读取失败')
+            throw error
+        }
+    }
+
+    hasIndexedPage(pageNo) {
+        return this.pageIndex.has(pageNo)
+    }
+
+    // 确保某页已经可读：已加载直接返回；不在索引中的新页建空页；索引中
+    // 的页按需读取正文并装载真实 revision。并发读取同一页只发一次请求。
+    async ensurePageLoaded(pageNo, width, height) {
+        if (this.pages.has(pageNo)) return this.pages.get(pageNo).page
+        if (!this.pageIndex.has(pageNo)) return this.ensurePage(pageNo, width, height)
+        let pending = this.pageLoads.get(pageNo)
+        if (!pending) {
+            pending = this.loadIndexedPage(pageNo).finally(() => {
+                if (this.pageLoads.get(pageNo) === pending) this.pageLoads.delete(pageNo)
+            })
+            this.pageLoads.set(pageNo, pending)
+        }
+        await pending
+        return this.pages.get(pageNo)?.page
+    }
+
+    async loadIndexedPage(pageNo) {
+        const remote = await this.api.getPage(this.docKind, this.docKey, pageNo)
+        if (this.disposed) throw new Error('笔记页面已释放')
+        if (!remote || remote.notModified || remote.content === undefined) {
+            throw new Error('笔记页正文未返回')
+        }
+        const strial = StrialPage.fromContent(this.runtime, remote.content, pageNo)
+        const entry = {
+            strial,
+            page: strial.toWire(),
+            revision: Number(remote.revision) || 0,
+            baseIds: new Set(strial.strokes().map((stroke) => stroke.id)),
+            version: 0,
+            savedVersion: 0,
+            etag: remote.etag || ''
+        }
+        this.pages.set(pageNo, entry)
+        const indexed = this.pageIndex.get(pageNo) || {}
+        this.pageIndex.set(pageNo, {
+            ...indexed,
+            revision: entry.revision,
+            updateTime: remote.updateTime || indexed.updateTime || ''
+        })
+        this.onChange({ type: 'page', pageNo })
+        return entry.page
     }
 
     disposePages(pages) {
@@ -371,6 +456,8 @@ export class InkDocumentStore {
         await this.api.deleteDocument(this.docKind, this.docKey)
         this.disposePages(this.pages)
         this.pages.clear()
+        this.pageIndex.clear()
+        this.pageLoads.clear()
         this.setStatus('idle')
         this.onChange({ type: 'reset' })
     }
@@ -386,6 +473,8 @@ export class InkDocumentStore {
             if (!this.flushing) {
                 this.disposePages(this.pages)
                 this.pages.clear()
+                this.pageIndex.clear()
+                this.pageLoads.clear()
                 this.onChange = () => {}
             }
         })
@@ -397,6 +486,8 @@ export class InkDocumentStore {
         this.timer = null
         this.disposePages(this.pages)
         this.pages.clear()
+        this.pageIndex.clear()
+        this.pageLoads.clear()
         this.onChange = () => {}
     }
 

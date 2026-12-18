@@ -48,6 +48,32 @@ function fakeServer() {
                 }))
             }
         },
+        async getIndex() {
+            return {
+                pages: [...pages.entries()].map(([pageNo, row]) => ({
+                    pageNo,
+                    revision: row.revision,
+                    size: JSON.stringify(row.content).length,
+                    updateTime: ''
+                }))
+            }
+        },
+        async getPage(_kind, _key, pageNo) {
+            const row = pages.get(pageNo)
+            if (!row) {
+                const error = new Error('批注页不存在')
+                error.response = { status: 404 }
+                throw error
+            }
+            return {
+                pageNo,
+                revision: row.revision,
+                size: JSON.stringify(row.content).length,
+                updateTime: '',
+                content: structuredClone(row.content),
+                etag: `"${row.revision}"`
+            }
+        },
         async savePage(payload) {
             calls.push(structuredClone(payload))
             const row = pages.get(payload.pageNo)
@@ -115,6 +141,95 @@ test('edits are debounced into one save per page with the server revision', asyn
     assert.equal(store.status, 'pending', '已同步后再编辑不能仍显示已同步')
     await store.flush()
     assert.equal(server.calls[1].baseRevision, 1)
+})
+
+test('index startup is metadata-only and lazy pages share one request', async () => {
+    const server = fakeServer()
+    server.pages.set(1, { revision: 2, content: serializePage(emptyPage(100, 100)) })
+    server.pages.set(2, { revision: 1, content: serializePage(emptyPage(100, 100)) })
+    const pageCalls = []
+    let indexCalls = 0
+    let documentCalls = 0
+    const getIndex = server.getIndex
+    const getPage = server.getPage
+    const getDocument = server.getDocument
+    server.getIndex = async () => {
+        indexCalls++
+        return getIndex()
+    }
+    server.getPage = async (kind, key, pageNo) => {
+        pageCalls.push(pageNo)
+        return getPage(kind, key, pageNo)
+    }
+    server.getDocument = async (...args) => {
+        documentCalls++
+        return getDocument(...args)
+    }
+    const store = newStore(server, manualTimers())
+    await store.loadIndex()
+    assert.equal(documentCalls, 0, 'loadIndex must not call the legacy document endpoint')
+    assert.equal(indexCalls, 1)
+    assert.deepEqual(pageCalls, [], 'opening the document must not fetch page content')
+    assert.equal(store.pages.size, 0)
+    assert.equal(store.hasIndexedPage(1), true)
+    assert.equal(store.pageIndex.get(1).revision, 2)
+
+    const [first, second] = await Promise.all([
+        store.ensurePageLoaded(1, 100, 100),
+        store.ensurePageLoaded(1, 100, 100)
+    ])
+    assert.deepEqual(pageCalls, [1])
+    assert.equal(store.pages.size, 1)
+    assert.equal(store.pages.get(1).revision, 2)
+    assert.equal(first, second, 'concurrent callers share the same page')
+    assert.equal(server.calls.length, 0)
+
+    await store.ensurePageLoaded(3, 100, 100)
+    assert.deepEqual(pageCalls, [1], 'pages absent from the index are created locally, not fetched')
+    assert.equal(store.pages.get(3).revision, 0)
+})
+
+test('an indexed page loads before editing and saves against its server revision', async () => {
+    const server = fakeServer()
+    const page = emptyPage(100, 100)
+    page.strokes.push(stroke('remote'))
+    server.pages.set(1, { revision: 2, content: serializePage(page) })
+    const store = newStore(server, manualTimers())
+    await store.loadIndex()
+    assert.equal(store.pages.has(1), false)
+    await store.ensurePageLoaded(1, 100, 100)
+    assert.deepEqual(
+        store.strokes(1).map((entry) => entry.id),
+        ['remote']
+    )
+    store.addStroke(1, stroke('local'))
+    await store.flush()
+    assert.equal(server.calls.at(-1).baseRevision, 2)
+    assert.equal(server.pages.get(1).revision, 3)
+    assert.deepEqual(
+        server.pages.get(1).content.strokes.map((entry) => entry.id),
+        ['remote', 'local']
+    )
+})
+
+test('a failed lazy page read leaves no editable blank page and can be retried', async () => {
+    const server = fakeServer()
+    server.pages.set(1, { revision: 1, content: serializePage(emptyPage(100, 100)) })
+    const getPage = server.getPage
+    let failOnce = true
+    server.getPage = async (...args) => {
+        if (failOnce) {
+            failOnce = false
+            throw new Error('network unavailable')
+        }
+        return getPage(...args)
+    }
+    const store = newStore(server, manualTimers())
+    await store.loadIndex()
+    await assert.rejects(store.ensurePageLoaded(1, 100, 100), /network unavailable/)
+    assert.equal(store.pages.has(1), false, 'a failed read must not manufacture revision 0')
+    await store.ensurePageLoaded(1, 100, 100)
+    assert.equal(store.pages.get(1).revision, 1)
 })
 
 test('the real begin path enforces the shared cloud stroke limit before opening a stroke', async () => {

@@ -24,6 +24,42 @@ export async function getInkDocument(docKind, docKey) {
     return response?.data || { pages: [] }
 }
 
+export async function getInkIndex(docKind, docKey) {
+    const response = await request({
+        url: '/datum/ink/index',
+        method: 'get',
+        params: { docKind, docKey },
+        timeout: 30000,
+        skipErrorMsg: true
+    })
+    return response?.data || { pages: [] }
+}
+
+// 按页读取；可带上次的 ETag 做 If-None-Match。304 时 response.data 为空，
+// 使用独立标签判断而不是把空成功响应当作页面数据。
+export async function getInkPage(docKind, docKey, pageNo, { etag = '', revision = 0 } = {}) {
+    const headers = {}
+    if (etag) headers['If-None-Match'] = etag
+    const params = { docKind, docKey, pageNo }
+    if (revision > 0) params.revision = revision
+    const response = await request({
+        url: '/datum/ink/page',
+        method: 'get',
+        params,
+        headers,
+        timeout: 30000,
+        skipErrorMsg: true,
+        returnRawResponse: true,
+        validateStatus: (status) => (status >= 200 && status < 300) || status === 304
+    })
+    const etagHeader = response.headers?.etag || response.headers?.ETag || ''
+    if (response.status === 304) return { notModified: true, etag: etagHeader || etag }
+    return {
+        ...(response.data?.data || {}),
+        etag: etagHeader
+    }
+}
+
 export async function saveInkPage(payload) {
     try {
         const response = await request({
@@ -56,6 +92,8 @@ export function deleteInkDocument(docKind, docKey) {
 }
 
 export const inkApi = {
+    getIndex: getInkIndex,
+    getPage: getInkPage,
     getDocument: getInkDocument,
     savePage: saveInkPage,
     deleteDocument: deleteInkDocument

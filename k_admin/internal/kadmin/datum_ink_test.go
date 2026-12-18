@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 // ---------------------------------------------------------------------------
@@ -34,14 +35,42 @@ type fakeInkDB struct {
 	pages   []*fakeInkRow
 	clock   int
 	queries []string
+	txDB    *sql.DB
 }
 
 func newFakeInkStore(t *testing.T) (*Store, *fakeDatumDB, *fakeInkDB) {
 	t.Helper()
 	store, db := newDatumAuthStore(t, nil)
-	ink := &fakeInkDB{fakeDatumDB: db}
+	txDB, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = txDB.Close() })
+	ink := &fakeInkDB{fakeDatumDB: db, txDB: txDB}
 	store.conn = ink
 	return store, db, ink
+}
+
+// The fake keeps the document bytes in memory, but still needs a real non-nil
+// *sql.Tx for BeginTx because InkRepo.SavePage's API takes one. Queries go back
+// through fakeInkDB.Query, so none of the dummy transaction's SQL is executed.
+func (f *fakeInkDB) BeginTx() *sql.Tx {
+	if f.txDB == nil {
+		return nil
+	}
+	tx, err := f.txDB.Begin()
+	if err != nil {
+		return nil
+	}
+	return tx
+}
+
+func (f *fakeInkDB) QueryWithTx(_ *sql.Tx, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	return f.Query(query, args...)
+}
+
+func (f *fakeInkDB) ExecWithTx(_ *sql.Tx, query string, args ...interface{}) (sql.Result, error) {
+	return f.Exec(query, args...)
 }
 
 func (f *fakeInkRow) row() map[string]interface{} {
@@ -70,7 +99,9 @@ func (f *fakeInkDB) Query(query string, args ...interface{}) ([]map[string]inter
 	defer f.inkMu.Unlock()
 	f.queries = append(f.queries, query)
 	switch {
-	case strings.Contains(query, "octet_length(content)"):
+	case strings.Contains(query, "pg_advisory_xact_lock"):
+		return []map[string]interface{}{{"pg_advisory_xact_lock": nil}}, nil
+	case strings.Contains(query, "content_bytes"):
 		var count, size int64
 		for _, page := range f.pages {
 			if page.userID == toDatumInt64(args[0]) && page.kind == toDatumString(args[1]) && page.key == toDatumString(args[2]) {
@@ -249,6 +280,8 @@ func TestDatumInkRequiresSession(t *testing.T) {
 	engine := datumEngine(t, store)
 	for _, target := range []struct{ method, path string }{
 		{http.MethodGet, "/datum/ink/list"},
+		{http.MethodGet, "/datum/ink/index?docKind=file&docKey=1"},
+		{http.MethodGet, "/datum/ink/page?docKind=file&docKey=1&pageNo=1"},
 		{http.MethodGet, "/datum/ink/document?docKind=file&docKey=1"},
 		{http.MethodDelete, "/datum/ink/document?docKind=file&docKey=1"},
 		{http.MethodPut, "/datum/ink/page"},
@@ -408,9 +441,8 @@ func TestDatumInkRejectsInvalidInput(t *testing.T) {
 		{"negative base", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "baseRevision": -1, "content": inkContent(1)}, http.StatusBadRequest},
 		{"string content", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": "<svg/>"}, http.StatusBadRequest},
 		{"future version", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": map[string]interface{}{"v": 2, "strokes": []interface{}{}}}, http.StatusBadRequest},
-		{"missing strokes", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": map[string]interface{}{"v": 1}}, http.StatusBadRequest},
-		{"content over 2MB", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": oversized}, http.StatusBadRequest},
-		{"body over limit", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": huge}, http.StatusRequestEntityTooLarge},
+		{"content over 2MB", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": oversized}, http.StatusUnprocessableEntity},
+		{"body over limit", map[string]interface{}{"docKind": "file", "docKey": "1", "pageNo": 1, "content": huge}, http.StatusUnprocessableEntity},
 	}
 	for _, tc := range cases {
 		if code, body := inkSave(t, engine, token, tc.body); code != tc.want {
@@ -419,6 +451,17 @@ func TestDatumInkRejectsInvalidInput(t *testing.T) {
 	}
 	if len(ink.pages) != 0 {
 		t.Fatalf("invalid saves must not write rows, got %d", len(ink.pages))
+	}
+	// v1 only requires the versioned JSON envelope; strokes/engine fields no
+	// longer have to match one exact shape on the server.
+	if code, body := inkSave(t, engine, token, map[string]interface{}{
+		"docKind": "file", "docKey": "1", "pageNo": 1, "baseRevision": 0,
+		"content": map[string]interface{}{"v": 1, "engine": map[string]interface{}{"opaque": true}},
+	}); code != http.StatusOK {
+		t.Fatalf("version-only content = %d %v, want 200", code, body)
+	}
+	if len(ink.pages) != 1 || ink.pages[0].strokeCount != 0 {
+		t.Fatalf("version-only content metadata = %+v", ink.pages)
 	}
 	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=local&docKey=../x", token, nil)
 	if recorder.Code != http.StatusBadRequest {
@@ -445,23 +488,188 @@ func TestDatumInkVersionedFileKey(t *testing.T) {
 	}
 }
 
-func TestDatumInkDocumentReadIsBoundedAndCorruptionIsNotNull(t *testing.T) {
+func TestDatumInkIndexAndConditionalPageReads(t *testing.T) {
+	store, db, _ := newFakeInkStore(t)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	seedDatumUser(t, db, "bob", "secret5", "1", false)
+	engine := datumEngine(t, store)
+	alice := datumBookmarkLogin(t, engine, store, "alice", "secret5")
+	bob := datumBookmarkLogin(t, engine, store, "bob", "secret5")
+
+	if code, body := inkSave(t, engine, alice, map[string]interface{}{
+		"docKind": "file", "docKey": "1007", "docTitle": "高数", "pageNo": 1,
+		"baseRevision": 0, "content": inkContent(2),
+	}); code != http.StatusOK {
+		t.Fatalf("save page 1 = %d %v", code, body)
+	}
+	if code, body := inkSave(t, engine, alice, map[string]interface{}{
+		"docKind": "file", "docKey": "1007", "docTitle": "高数", "pageNo": 1,
+		"baseRevision": 1, "content": inkContent(3),
+	}); code != http.StatusOK {
+		t.Fatalf("update page 1 = %d %v", code, body)
+	}
+	if code, body := inkSave(t, engine, alice, map[string]interface{}{
+		"docKind": "file", "docKey": "1007", "docTitle": "高数", "pageNo": 2,
+		"baseRevision": 0, "content": inkContent(1),
+	}); code != http.StatusOK {
+		t.Fatalf("save page 2 = %d %v", code, body)
+	}
+
+	indexRecorder := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/index?docKind=file&docKey=1007", alice, nil)
+	if indexRecorder.Code != http.StatusOK {
+		t.Fatalf("index = %d %s", indexRecorder.Code, indexRecorder.Body.String())
+	}
+	index := inkData(t, datumBody(t, indexRecorder))
+	if index["pageCount"].(float64) != 2 || index["totalBytes"].(float64) <= 0 {
+		t.Fatalf("index summary = %v", index)
+	}
+	metas := index["pages"].([]interface{})
+	if len(metas) != 2 {
+		t.Fatalf("index pages = %v", metas)
+	}
+	first := metas[0].(map[string]interface{})
+	second := metas[1].(map[string]interface{})
+	if first["pageNo"].(float64) != 1 || first["revision"].(float64) != 2 ||
+		second["pageNo"].(float64) != 2 || second["revision"].(float64) != 1 ||
+		first["size"].(float64) <= 0 || first["updateTime"] == "" {
+		t.Fatalf("index metadata = %v %v", first, second)
+	}
+	if _, leaked := first["content"]; leaked {
+		t.Fatal("index must not include page content")
+	}
+	bobIndex := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/index?docKind=file&docKey=1007", bob, nil)
+	if pages := inkData(t, datumBody(t, bobIndex))["pages"].([]interface{}); len(pages) != 0 {
+		t.Fatalf("bob sees alice's index: %v", pages)
+	}
+
+	pageRecorder := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1", alice, nil)
+	if pageRecorder.Code != http.StatusOK {
+		t.Fatalf("page read = %d %s", pageRecorder.Code, pageRecorder.Body.String())
+	}
+	etag := pageRecorder.Header().Get("ETag")
+	if etag == "" || pageRecorder.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("page conditional headers: ETag=%q Cache-Control=%q",
+			etag, pageRecorder.Header().Get("Cache-Control"))
+	}
+	page := inkData(t, datumBody(t, pageRecorder))
+	if page["revision"].(float64) != 2 || len(page["content"].(map[string]interface{})["strokes"].([]interface{})) != 3 ||
+		page["size"].(float64) <= 0 {
+		t.Fatalf("page data = %v", page)
+	}
+	notModified := datumJSONWithHeaders(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1", alice, nil,
+		map[string]string{"If-None-Match": etag})
+	if notModified.Code != http.StatusNotModified || notModified.Body.Len() != 0 {
+		t.Fatalf("If-None-Match = %d body=%q", notModified.Code, notModified.Body.String())
+	}
+	currentRevision := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1&revision=2", alice, nil)
+	if currentRevision.Code != http.StatusOK {
+		t.Fatalf("current revision read = %d", currentRevision.Code)
+	}
+	oldRevision := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1&revision=1", alice, nil)
+	if oldRevision.Code != http.StatusGone {
+		t.Fatalf("old revision read = %d, want 410", oldRevision.Code)
+	}
+	// "page" is accepted as an alias for the issue's query name; "pageNo" is
+	// the current client/index name.
+	aliasRead := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&page=2", alice, nil)
+	if aliasRead.Code != http.StatusOK {
+		t.Fatalf("page alias read = %d", aliasRead.Code)
+	}
+	missing := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=9", alice, nil)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing page = %d, want 404", missing.Code)
+	}
+	otherAccount := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1", bob, nil)
+	if otherAccount.Code != http.StatusNotFound {
+		t.Fatalf("other account page read = %d", otherAccount.Code)
+	}
+
+	if code, body := inkSave(t, engine, alice, map[string]interface{}{
+		"docKind": "file", "docKey": "1007", "pageNo": 1,
+		"baseRevision": 2, "content": inkContent(4),
+	}); code != http.StatusOK {
+		t.Fatalf("second update = %d %v", code, body)
+	}
+	changed := datumJSONWithHeaders(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1", alice, nil,
+		map[string]string{"If-None-Match": etag})
+	if changed.Code != http.StatusOK || changed.Header().Get("ETag") == etag {
+		t.Fatalf("stale ETag must return the new page, got %d ETag=%q",
+			changed.Code, changed.Header().Get("ETag"))
+	}
+	if page := inkData(t, datumBody(t, changed)); page["revision"].(float64) != 3 {
+		t.Fatalf("new revision = %v", page["revision"])
+	}
+	expired := datumJSON(t, engine, http.MethodGet,
+		"/datum/ink/page?docKind=file&docKey=1007&pageNo=1&revision=2", alice, nil)
+	if expired.Code != http.StatusGone {
+		t.Fatalf("expired revision read = %d, want 410", expired.Code)
+	}
+}
+
+func TestDatumInkWriteIsBoundedAndLegacyReadStillProtected(t *testing.T) {
 	store, db, ink := newFakeInkStore(t)
 	seedDatumUser(t, db, "alice", "secret5", "1", false)
 	engine := datumEngine(t, store)
 	token := datumBookmarkLogin(t, engine, store, "alice", "secret5")
 	payload := inkContent(1)
 	payload["pad"] = strings.Repeat("x", datumInkPageMaxBytes-512)
-	for pageNo := 1; pageNo <= 9; pageNo++ {
+	for pageNo := 1; pageNo <= 8; pageNo++ {
 		if code, body := inkSave(t, engine, token, map[string]interface{}{
 			"docKind": "file", "docKey": "1007", "pageNo": pageNo, "baseRevision": 0, "content": payload,
 		}); code != http.StatusOK {
 			t.Fatalf("seed page %d = %d %v", pageNo, code, body)
 		}
 	}
-	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=file&docKey=1007", token, nil)
-	if recorder.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized document read = %d, want 413", recorder.Code)
+	if code, body := inkSave(t, engine, token, map[string]interface{}{
+		"docKind": "file", "docKey": "1007", "pageNo": 9, "baseRevision": 0, "content": payload,
+	}); code != http.StatusUnprocessableEntity {
+		t.Fatalf("ninth full page = %d %v, want 422", code, body)
+	}
+	if len(ink.pages) != 8 {
+		t.Fatalf("rejected cumulative write still created a row: %d", len(ink.pages))
+	}
+	// Replacing an existing page only grows the total by the byte delta.
+	if code, body := inkSave(t, engine, token, map[string]interface{}{
+		"docKind": "file", "docKey": "1007", "pageNo": 1, "baseRevision": 1, "content": payload,
+	}); code != http.StatusOK {
+		t.Fatalf("same-size page replacement = %d %v, want 200", code, body)
+	}
+	// Simulate a legacy row written before the cumulative cap. The index must
+	// remain available, while the legacy full-document endpoint still refuses
+	// to materialize over 16 MiB.
+	legacy := `{"v":1,"pad":"` + strings.Repeat("x", datumInkPageMaxBytes-256) + `"}`
+	ink.inkMu.Lock()
+	ink.pages = append(ink.pages, &fakeInkRow{
+		userID: db.users["alice"].UserID, kind: "file", key: "1007", title: "legacy",
+		pageNo: 9, revision: 1, content: legacy, strokeCount: 1, updateSeq: 9,
+	})
+	ink.inkMu.Unlock()
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ink/index?docKind=file&docKey=1007", token, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy index = %d %s", recorder.Code, recorder.Body.String())
+	}
+	index := inkData(t, datumBody(t, recorder))
+	if pages := index["pages"].([]interface{}); len(pages) != 9 {
+		t.Fatalf("legacy index pages = %d, want 9", len(pages))
+	}
+	for _, raw := range index["pages"].([]interface{}) {
+		if _, leaked := raw.(map[string]interface{})["content"]; leaked {
+			t.Fatal("the metadata index must not include page content")
+		}
+	}
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=file&docKey=1007", token, nil)
+	if recorder.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("oversized document read = %d, want 422", recorder.Code)
 	}
 	oldSlots := datumInkDocumentReadSlots
 	datumInkDocumentReadSlots = make(chan struct{}, 1)

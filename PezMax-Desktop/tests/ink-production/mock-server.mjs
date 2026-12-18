@@ -6,7 +6,8 @@ const JSON_HEADERS = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Cache-Control, Pragma',
+    'Access-Control-Allow-Headers':
+        'Authorization, Content-Type, Cache-Control, Pragma, If-None-Match',
     'Access-Control-Allow-Methods': 'GET, PUT, DELETE, OPTIONS'
 }
 const build = (data) => ({ code: 0, msg: 'success', data })
@@ -40,7 +41,7 @@ export async function startInkMock({ pdfPath, output }) {
         })
     })
 
-    function json(req, res, status, body) {
+    function json(req, res, status, body, headers = {}) {
         const bytes = JSON.stringify(body)
         traffic.push({
             method: req.method,
@@ -49,9 +50,11 @@ export async function startInkMock({ pdfPath, output }) {
             revision: body?.data?.revision,
             strokeCount: body?.data?.strokeCount
         })
-        res.writeHead(status, JSON_HEADERS)
+        res.writeHead(status, { ...JSON_HEADERS, ...headers })
         res.end(bytes)
     }
+
+    const contentSize = (row) => Buffer.byteLength(JSON.stringify(row.content))
 
     async function serve(req, res) {
         const url = new URL(req.url, 'http://mock.invalid')
@@ -82,6 +85,81 @@ export async function startInkMock({ pdfPath, output }) {
             return
         }
         const pages = users.get(token)
+        if (req.method === 'GET' && path === '/datum/ink/index') {
+            const kind = url.searchParams.get('docKind'),
+                key = url.searchParams.get('docKey')
+            if (!validIdentity(kind, key)) {
+                json(req, res, 400, { code: 400, msg: '文档标识无效', data: null })
+                return
+            }
+            const document = pages.get(key) || new Map()
+            const indexPages = [...document.entries()]
+                .sort(([a], [b]) => a - b)
+                .map(([pageNo, row]) => ({
+                    pageNo,
+                    revision: row.revision,
+                    size: contentSize(row),
+                    strokeCount: row.content.strokes?.length || 0,
+                    updateTime: row.updateTime || ''
+                }))
+            json(
+                req,
+                res,
+                200,
+                build({
+                    docKind: kind,
+                    docKey: key,
+                    pageCount: indexPages.length,
+                    totalBytes: indexPages.reduce((sum, page) => sum + page.size, 0),
+                    pages: indexPages
+                })
+            )
+            return
+        }
+        if (req.method === 'GET' && path === '/datum/ink/page') {
+            const kind = url.searchParams.get('docKind'),
+                key = url.searchParams.get('docKey')
+            const rawPage = url.searchParams.get('pageNo') || url.searchParams.get('page')
+            const pageNo = Number(rawPage)
+            if (
+                !validIdentity(kind, key) ||
+                !Number.isInteger(pageNo) ||
+                pageNo < 1 ||
+                pageNo > 10000
+            ) {
+                json(req, res, 400, { code: 400, msg: '页码或文档标识无效', data: null })
+                return
+            }
+            const row = pages.get(key)?.get(pageNo)
+            if (!row) {
+                json(req, res, 404, { code: 404, msg: '批注页不存在', data: null })
+                return
+            }
+            const etag = `"r${row.revision}"`
+            if (
+                (req.headers['if-none-match'] || '').split(',').some((tag) => tag.trim() === etag)
+            ) {
+                traffic.push({ method: req.method, path, status: 304 })
+                res.writeHead(304, { ...JSON_HEADERS, ETag: etag })
+                res.end()
+                return
+            }
+            json(
+                req,
+                res,
+                200,
+                build({
+                    pageNo,
+                    revision: row.revision,
+                    size: contentSize(row),
+                    content: row.content,
+                    strokeCount: row.content.strokes?.length || 0,
+                    updateTime: row.updateTime || ''
+                }),
+                { ETag: etag, 'Cache-Control': 'private, no-store' }
+            )
+            return
+        }
         if (req.method === 'GET' && path === '/datum/ink/document') {
             const kind = url.searchParams.get('docKind'),
                 key = url.searchParams.get('docKey')
@@ -95,7 +173,7 @@ export async function startInkMock({ pdfPath, output }) {
                 0
             )
             if (total > 16 << 20) {
-                json(req, res, 413, { code: 413, msg: '整份笔记过大', data: null })
+                json(req, res, 422, { code: 422, msg: '整份文档的笔记总量超过 16MB', data: null })
                 return
             }
             const rows = [...(document?.entries() || [])]
@@ -105,8 +183,16 @@ export async function startInkMock({ pdfPath, output }) {
             return
         }
         if (req.method === 'PUT' && path === '/datum/ink/page') {
-            const body = await boundedBody(req, (2 << 20) + (64 << 10))
+            let body
+            try {
+                body = await boundedBody(req, (2 << 20) + (64 << 10))
+            } catch (error) {
+                if (error.status !== 413) throw error
+                json(req, res, 422, { code: 422, msg: '单页笔记过大：不能超过 2MB', data: null })
+                return
+            }
             const payload = JSON.parse(body)
+            const contentBytes = Buffer.byteLength(JSON.stringify(payload.content ?? null))
             if (
                 !validIdentity(payload.docKind, payload.docKey) ||
                 !Number.isInteger(payload.pageNo) ||
@@ -115,15 +201,31 @@ export async function startInkMock({ pdfPath, output }) {
                 !Number.isInteger(payload.baseRevision) ||
                 payload.baseRevision < 0 ||
                 payload.content?.v !== 1 ||
-                !Array.isArray(payload.content.strokes) ||
-                payload.content.strokes.length > 20000 ||
-                Buffer.byteLength(JSON.stringify(payload.content)) > 2 << 20
+                !payload.content ||
+                typeof payload.content !== 'object' ||
+                Array.isArray(payload.content)
             ) {
                 json(req, res, 400, { code: 400, msg: '笔记内容格式无效', data: null })
                 return
             }
-            const old = pages.get(payload.docKey)?.get(payload.pageNo)
+            if (contentBytes > 2 << 20) {
+                json(req, res, 422, { code: 422, msg: '单页笔记过大：不能超过 2MB', data: null })
+                return
+            }
             const document = pages.get(payload.docKey) || new Map()
+            const old = document.get(payload.pageNo)
+            const totalBytes = [...document.values()].reduce(
+                (sum, row) => sum + contentSize(row),
+                0
+            )
+            if (totalBytes - (old ? contentSize(old) : 0) + contentBytes > 16 << 20) {
+                json(req, res, 422, {
+                    code: 422,
+                    msg: '整份文档的笔记总量不能超过 16MB',
+                    data: null
+                })
+                return
+            }
             if ((old?.revision || 0) !== payload.baseRevision) {
                 json(req, res, 409, {
                     code: 409,
@@ -141,7 +243,8 @@ export async function startInkMock({ pdfPath, output }) {
                 content: payload.content,
                 docTitle: Array.from(String(payload.docTitle || ''))
                     .slice(0, 255)
-                    .join('')
+                    .join(''),
+                updateTime: new Date().toISOString()
             }
             document.set(payload.pageNo, row)
             pages.set(payload.docKey, document)
@@ -152,7 +255,7 @@ export async function startInkMock({ pdfPath, output }) {
                 build({
                     pageNo: payload.pageNo,
                     revision: row.revision,
-                    strokeCount: payload.content.strokes.length
+                    strokeCount: payload.content.strokes?.length || 0
                 })
             )
             return
@@ -161,7 +264,7 @@ export async function startInkMock({ pdfPath, output }) {
             const rows = [...pages.values()].map((document) => ({
                 pageCount: document.size,
                 strokeCount: [...document.values()].reduce(
-                    (n, row) => n + row.content.strokes.length,
+                    (n, row) => n + (row.content.strokes?.length || 0),
                     0
                 ),
                 updateTime: new Date().toISOString()

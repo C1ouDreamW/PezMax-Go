@@ -62,6 +62,52 @@ func (c *inkHTTPTestDB) Query(query string, args ...interface{}) ([]map[string]i
 	return result, rows.Err()
 }
 
+func (c *inkHTTPTestDB) BeginTx() *sql.Tx {
+	tx, err := c.database.Begin()
+	if err != nil {
+		return nil
+	}
+	return tx
+}
+
+func (c *inkHTTPTestDB) QueryWithTx(tx *sql.Tx, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	for index, count := 1, strings.Count(query, "?"); index <= count; index++ {
+		query = strings.Replace(query, "?", "$"+strconv.Itoa(index), 1)
+	}
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	result := []map[string]interface{}{}
+	for rows.Next() {
+		values, targets := make([]interface{}, len(columns)), make([]interface{}, len(columns))
+		for index := range values {
+			targets[index] = &values[index]
+		}
+		if err := rows.Scan(targets...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]interface{}, len(columns))
+		for index, column := range columns {
+			row[column] = values[index]
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+func (c *inkHTTPTestDB) ExecWithTx(tx *sql.Tx, query string, args ...interface{}) (sql.Result, error) {
+	for index, count := 1, strings.Count(query, "?"); index <= count; index++ {
+		query = strings.Replace(query, "?", "$"+strconv.Itoa(index), 1)
+	}
+	return tx.Exec(query, args...)
+}
+
 func inkHTTPTestRouter(t *testing.T) (*gin.Engine, *Store) {
 	t.Helper()
 	dsn := os.Getenv("KADMIN_TEST_MIGRATION_DSN")
@@ -95,6 +141,8 @@ func inkHTTPTestRouter(t *testing.T) (*gin.Engine, *Store) {
 	})
 	engine.GET("/datum/ink/document", store.datumInkDocument)
 	engine.GET("/datum/ink/list", store.datumInkList)
+	engine.GET("/datum/ink/index", store.datumInkIndex)
+	engine.GET("/datum/ink/page", store.datumInkPage)
 	engine.PUT("/datum/ink/page", store.datumInkSavePage)
 	engine.DELETE("/datum/ink/document", store.datumInkDeleteDocument)
 	return engine, store

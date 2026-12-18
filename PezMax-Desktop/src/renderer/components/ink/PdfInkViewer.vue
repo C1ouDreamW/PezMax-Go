@@ -221,6 +221,7 @@ let unregisterInkNavigation = null
 let pageObserver = null
 let resizeObserver = null
 let activePointer = null
+let pointerLoading = null
 let lossCancelFrame = 0
 // 原生文档不是 Vue 可追踪对象；按钮只保留其历史的显式布尔投影。
 const interacting = ref(false)
@@ -395,19 +396,36 @@ async function loadInk() {
                 status.value = event.status
                 statusError.value = event.error
             }
+            if (event.type === 'page') inkError.value = ''
             refreshInkControls()
             renderTick.value++
         }
     })
     try {
-        await store.load()
+        await store.loadIndex()
         if (disposed) return
         inkReady.value = true
+        for (const pageNo of nearPages) loadInkPage(pageNo)
     } catch (error) {
         if (disposed) return
         inkError.value = error?.message || '笔记读取失败'
         writing.value = false
     }
+}
+
+// 视口进入/渲染时只读取索引里真实存在的页；正文拉取完成会触发 onChange，
+// 再刷新 SVG 层。失败不静默：解除书写入口并保留同一页的重试机会。
+function loadInkPage(pageNo) {
+    if (!store?.hasIndexedPage(pageNo)) return
+    const dims = pages.value.find((page) => page.pageNo === pageNo)
+    const current = store
+    void current.ensurePageLoaded(pageNo, dims?.w, dims?.h).catch((error) => {
+        if (disposed || store !== current) return
+        inkError.value = error?.message || '笔记页读取失败'
+        writing.value = false
+        refreshInkControls()
+        renderTick.value++
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +462,7 @@ function onPagesIntersect(entries) {
         if (entry.isIntersecting) {
             nearPages.add(pageNo)
             void renderPage(pageNo)
+            loadInkPage(pageNo)
         } else {
             nearPages.delete(pageNo)
             releasePage(pageNo)
@@ -504,6 +523,7 @@ async function renderPage(pageNo) {
         canvas.width = offscreen.width
         canvas.height = offscreen.height
         canvas.getContext('2d').drawImage(offscreen, 0, 0)
+        loadInkPage(pageNo)
     } catch (error) {
         if (rendered.get(pageNo) === entry) rendered.delete(pageNo)
         if (error?.name !== 'RenderingCancelledException')
@@ -537,38 +557,66 @@ function pagePoint(sample) {
     return pointerPagePoint(sample, page, element.getBoundingClientRect())
 }
 
-function onPointerDown(event, page) {
-    if (!writing.value || !inkReady.value || activePointer) return
+async function onPointerDown(event, page) {
+    if (!writing.value || !inkReady.value || activePointer || pointerLoading !== null) return
     if (event.pointerType === 'pen') penSeen = true
     else if (event.pointerType === 'touch' && penSeen) return // 用过手写笔后忽略手掌 / 手指触碰
     if (event.pointerType === 'mouse' && event.button !== 0) return
     event.preventDefault()
-    event.currentTarget.setPointerCapture?.(event.pointerId)
-    store.ensurePage(page.pageNo, page.w, page.h)
+    const element = event.currentTarget
+    const pointerId = event.pointerId
+    const rawSamples = [...samplesOf(event)]
+    const rect = element.getBoundingClientRect()
     // buttons & 32：手写笔笔尾橡皮
     const eraser = tool.value === 'eraser' || (event.buttons & 32) !== 0
+    element.setPointerCapture?.(pointerId)
+    pointerLoading = pointerId
+    const currentStore = store
+    try {
+        // 索引中已有的页先按需拉取正文再落笔；新页由 ensurePageLoaded 建空页。
+        await currentStore.ensurePageLoaded(page.pageNo, page.w, page.h)
+    } catch (error) {
+        if (pointerLoading === pointerId) pointerLoading = null
+        if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture?.(pointerId)
+        if (!disposed) failPointer(error)
+        return
+    }
+    if (pointerLoading === pointerId) pointerLoading = null
+    if (
+        disposed ||
+        activePointer ||
+        store !== currentStore ||
+        !writing.value ||
+        !inkReady.value ||
+        !element.hasPointerCapture?.(pointerId)
+    ) {
+        if (element.hasPointerCapture?.(pointerId)) element.releasePointerCapture?.(pointerId)
+        return
+    }
     activePointer = {
-        id: event.pointerId,
+        id: pointerId,
         page,
-        element: event.currentTarget,
+        element,
         eraser,
         strokeId: null,
         ids: new Set()
     }
     interacting.value = true
     refreshInkControls()
-    if (eraser) {
-        erasing.value = { pageNo: page.pageNo, ids: new Set() }
-        eraseSamples(event)
-        return
-    }
-    const options =
-        tool.value === 'highlighter'
-            ? { tool: 'highlighter', color: markerColor.value, width: markerWidth.value }
-            : { tool: 'pen', color: penColor.value, width: penWidth.value }
     try {
+        if (eraser) {
+            erasing.value = { pageNo: page.pageNo, ids: new Set() }
+            erasePointerPoints(rawSamples.map((sample) => pointerPagePoint(sample, page, rect)))
+            return
+        }
+        const options =
+            tool.value === 'highlighter'
+                ? { tool: 'highlighter', color: markerColor.value, width: markerWidth.value }
+                : { tool: 'pen', color: penColor.value, width: penWidth.value }
         activePointer.strokeId = store.beginStroke(page.pageNo, createStroke(options))
-        addSamples(event)
+        // 已等待网络；初始采样按 pointerdown 当时的页面矩形换算，之后仍用
+        // 现有 activePointer + pointerup 的最后坐标。
+        appendPointerSamples(pointerSamples(rawSamples, page, () => rect))
         renderTick.value++
     } catch (error) {
         failPointer(error)
@@ -585,12 +633,17 @@ function onPointerMove(event) {
     }
 }
 
-function addSamples(event) {
-    const samples = pointerSamples(samplesOf(event), activePointer.page, () =>
-        activePointer.element.getBoundingClientRect()
-    )
+function appendPointerSamples(samples) {
     store.appendSamples(activePointer.page.pageNo, samples, activePointer.strokeId)
     if (!liveFrame) liveFrame = requestAnimationFrame(paintLive)
+}
+
+function addSamples(event) {
+    appendPointerSamples(
+        pointerSamples(samplesOf(event), activePointer.page, () =>
+            activePointer.element.getBoundingClientRect()
+        )
+    )
 }
 
 function paintLive() {
@@ -606,12 +659,11 @@ function paintLive() {
     }
 }
 
-function eraseSamples(event) {
+function erasePointerPoints(points) {
     const { page } = activePointer
     const radius = ERASER_RADIUS_PX / scale.value
     const hits = new Set(erasing.value.ids)
-    for (const sample of samplesOf(event)) {
-        const point = pagePoint(sample)
+    for (const point of points) {
         if (!point) continue
         // 宿主插值输入位置；距离命中交给 Strial，保留旧的快速拖擦意图。
         const previous = activePointer.lastErase
@@ -631,6 +683,10 @@ function eraseSamples(event) {
         activePointer.lastErase = point
     }
     if (hits.size !== erasing.value.ids.size) erasing.value = { pageNo: page.pageNo, ids: hits }
+}
+
+function eraseSamples(event) {
+    erasePointerPoints(samplesOf(event).map(pagePoint))
 }
 
 function onPointerUp(event) {
@@ -689,6 +745,7 @@ function clearInteraction() {
     if (liveFrame) cancelAnimationFrame(liveFrame)
     liveFrame = 0
     activePointer = null
+    pointerLoading = null
     erasing.value = null
     live.value = null
     interacting.value = false

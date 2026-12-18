@@ -2,13 +2,14 @@ package datum
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
 const InkDocumentMaxContentBytes int64 = 16 << 20
 
-var ErrInkDocumentTooLarge = errors.New("ink document content exceeds read limit")
+var ErrInkDocumentTooLarge = errors.New("ink document content exceeds limit")
 
 // InkRepo owns ptmj_ink_page: one row per (user, document, page) holding the
 // account-private handwriting layer drawn over a document. The server treats
@@ -48,6 +49,22 @@ type InkDocument struct {
 	UpdateTime  string
 }
 
+// InkPageMeta is the content-free view of a stored page used by the index and
+// lazy loaders. It deliberately has no Content field.
+type InkPageMeta struct {
+	PageNo      int64
+	Revision    int64
+	ContentSize int64
+	StrokeCount int64
+	UpdateTime  string
+}
+
+// InkDocumentIndex is the metadata-only index of a user's document.
+type InkDocumentIndex struct {
+	Pages      []InkPageMeta
+	TotalBytes int64
+}
+
 // InkPageWrite carries a conditional page save.
 type InkPageWrite struct {
 	UserID       int64
@@ -81,7 +98,7 @@ func scanInkPage(row map[string]interface{}) InkPage {
 // ListPages returns every stored page of one document owned by userID,
 // ordered by page number.
 func (r *InkRepo) ListPages(userID int64, docKind, docKey string) ([]InkPage, error) {
-	footprint, err := r.conn.Query(`SELECT count(*) AS page_count, coalesce(sum(octet_length(content)), 0) AS content_bytes
+	footprint, err := r.conn.Query(`SELECT count(*) AS page_count, coalesce(sum(content_size), 0) AS content_bytes
 		FROM ptmj_ink_page WHERE user_id = ? AND doc_kind = ? AND doc_key = ?`, userID, docKind, docKey)
 	if err != nil {
 		return nil, err
@@ -101,6 +118,32 @@ func (r *InkRepo) ListPages(userID int64, docKind, docKey string) ([]InkPage, er
 	return pages, nil
 }
 
+// ListPageIndex returns every stored page's metadata without selecting Content.
+// Reads do not reject a legacy row that already exceeds 16 MiB: the index stays
+// available so the client can still inspect the document and open individual
+// pages. New writes are bounded atomically in SavePage.
+func (r *InkRepo) ListPageIndex(userID int64, docKind, docKey string) (InkDocumentIndex, error) {
+	rows, err := r.conn.Query(`SELECT page_no, revision, content_size, stroke_count, update_time
+		FROM ptmj_ink_page WHERE user_id = ? AND doc_kind = ? AND doc_key = ?
+		ORDER BY page_no ASC`, userID, docKind, docKey)
+	if err != nil {
+		return InkDocumentIndex{}, err
+	}
+	index := InkDocumentIndex{Pages: make([]InkPageMeta, 0, len(rows))}
+	for _, row := range rows {
+		page := InkPageMeta{
+			PageNo:      ScanInt64(row["page_no"]),
+			Revision:    ScanInt64(row["revision"]),
+			ContentSize: ScanInt64(row["content_size"]),
+			StrokeCount: ScanInt64(row["stroke_count"]),
+			UpdateTime:  ScanString(row["update_time"]),
+		}
+		index.Pages = append(index.Pages, page)
+		index.TotalBytes += page.ContentSize
+	}
+	return index, nil
+}
+
 // FindPage loads one page of the owner; found is false when the row is absent.
 func (r *InkRepo) FindPage(userID int64, docKind, docKey string, pageNo int64) (InkPage, bool, error) {
 	rows, err := r.conn.Query(`SELECT `+inkPageColumns+` FROM ptmj_ink_page
@@ -114,16 +157,58 @@ func (r *InkRepo) FindPage(userID int64, docKind, docKey string, pageNo int64) (
 	return scanInkPage(rows[0]), true, nil
 }
 
-// SavePage writes a page only when the stored revision still equals
-// BaseRevision (0 = the page must not exist yet). ok is false on a revision
-// conflict; the caller then reads the current row and answers 409, so two
-// devices never silently overwrite each other.
+// SavePage writes a page only when the stored revision still equals BaseRevision
+// (0 = the page must not exist yet). ok is false on a revision conflict.
+//
+// A transaction-scoped PostgreSQL advisory lock keyed by user and document
+// serialises page saves for one document. The cumulative byte check and the
+// conditional write therefore cannot be interleaved by two pages/accounts:
+// total - replaced page + new page must stay within InkDocumentMaxContentBytes.
+// The transaction is rolled back when the limit is hit or the revision moved.
 func (r *InkRepo) SavePage(write InkPageWrite) (InkPage, bool, error) {
+	tx := r.conn.BeginTx()
+	if tx == nil {
+		return InkPage{}, false, errors.New("begin ink save transaction failed")
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err := r.conn.QueryWithTx(tx,
+		`SELECT pg_advisory_xact_lock(hashtext('ptmj_ink_page'), hashtext(?))`,
+		inkDocumentLockKey(write.UserID, write.DocKind, write.DocKey)); err != nil {
+		return InkPage{}, false, err
+	}
+	existingRows, err := r.conn.QueryWithTx(tx, `SELECT content_size FROM ptmj_ink_page
+		WHERE user_id = ? AND doc_kind = ? AND doc_key = ? AND page_no = ?`,
+		write.UserID, write.DocKind, write.DocKey, write.PageNo)
+	if err != nil {
+		return InkPage{}, false, err
+	}
+	var replaced int64
+	if len(existingRows) > 0 {
+		replaced = ScanInt64(existingRows[0]["content_size"])
+	}
+	totalRows, err := r.conn.QueryWithTx(tx, `SELECT coalesce(sum(content_size), 0) AS content_bytes
+		FROM ptmj_ink_page WHERE user_id = ? AND doc_kind = ? AND doc_key = ?`,
+		write.UserID, write.DocKind, write.DocKey)
+	if err != nil {
+		return InkPage{}, false, err
+	}
+	var total int64
+	if len(totalRows) > 0 {
+		total = ScanInt64(totalRows[0]["content_bytes"])
+	}
+	if total-replaced+int64(len(write.Content)) > InkDocumentMaxContentBytes {
+		return InkPage{}, false, ErrInkDocumentTooLarge
+	}
+
 	var rows []map[string]interface{}
-	var err error
 	if write.BaseRevision <= 0 {
 		// ON CONFLICT DO NOTHING：并发首存时只有一个成功，另一个拿到 0 行即冲突。
-		rows, err = r.conn.Query(`INSERT INTO ptmj_ink_page
+		rows, err = r.conn.QueryWithTx(tx, `INSERT INTO ptmj_ink_page
 			(user_id, doc_kind, doc_key, doc_title, page_no, revision, content, content_size, stroke_count, create_time, update_time)
 			VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 			ON CONFLICT (user_id, doc_kind, doc_key, page_no) DO NOTHING
@@ -131,7 +216,7 @@ func (r *InkRepo) SavePage(write InkPageWrite) (InkPage, bool, error) {
 			write.UserID, write.DocKind, write.DocKey, write.DocTitle, write.PageNo,
 			write.Content, int64(len(write.Content)), write.StrokeCount)
 	} else {
-		rows, err = r.conn.Query(`UPDATE ptmj_ink_page SET
+		rows, err = r.conn.QueryWithTx(tx, `UPDATE ptmj_ink_page SET
 			doc_title = ?, revision = revision + 1, content = ?, content_size = ?, stroke_count = ?, update_time = CURRENT_TIMESTAMP
 			WHERE user_id = ? AND doc_kind = ? AND doc_key = ? AND page_no = ? AND revision = ?
 			RETURNING `+inkPageColumns,
@@ -144,7 +229,16 @@ func (r *InkRepo) SavePage(write InkPageWrite) (InkPage, bool, error) {
 	if len(rows) == 0 {
 		return InkPage{}, false, nil
 	}
-	return scanInkPage(rows[0]), true, nil
+	saved := scanInkPage(rows[0])
+	if err := tx.Commit(); err != nil {
+		return InkPage{}, false, err
+	}
+	committed = true
+	return saved, true, nil
+}
+
+func inkDocumentLockKey(userID int64, docKind, docKey string) string {
+	return fmt.Sprintf("%d:%d:%s:%s", userID, len(docKind), docKind, docKey)
 }
 
 // DeleteDocument removes every page of one document owned by userID and
