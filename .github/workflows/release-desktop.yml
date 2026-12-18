@@ -181,9 +181,17 @@ jobs:
         # npmmirror 的 electron 目录并 404。删除该行后 Electron 仍由 electron-builder.yml
         # 的 electronDownload.mirror 走镜像，dmg-builder 回落到官方 release 地址。
         run: sed -i.bak -e '/electron_builder_binaries_mirror/d' -e '/^electron_mirror=/d' .npmrc
-      - name: Package macOS
+      - name: Package macOS (unified ad-hoc sign)
         working-directory: PezMax-Desktop
-        run: npx electron-builder --mac --arm64 --publish never
+        # 未配置苹果付费证书时（CSC_IDENTITY_AUTO_DISCOVERY=false），主程序与 Electron Framework
+        # 的 Team ID 会不一致并在 macOS 15 触发 dyld 闪退；先产出 .app 并统一执行 ad-hoc 深度重签与验签，
+        # 再基于已验签的 .app 打包 dmg/zip。
+        run: |
+          set -euo pipefail
+          npx electron-builder --mac --arm64 --dir --publish never
+          codesign --force --deep --sign - dist/mac-arm64/PezMax.app
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/PezMax.app
+          npx electron-builder --mac --arm64 --prepackaged dist/mac-arm64/PezMax.app --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: mac-arm64
