@@ -5,11 +5,13 @@ package bookmark
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/transport/httpx"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
@@ -91,7 +93,8 @@ func (h *handler) list(c *gin.Context) {
 		}
 		stats, err := h.repo.stats(filter, recentDays)
 		if err != nil {
-			httpx.Fail(c, http.StatusInternalServerError, err.Error())
+			log.Printf("kadmin: bookmarks stats query failed: %v", err)
+			httpx.Fail(c, http.StatusInternalServerError, "统计查询失败，请稍后重试")
 			return
 		}
 		httpx.Success(c, stats)
@@ -99,16 +102,25 @@ func (h *handler) list(c *gin.Context) {
 	}
 	page, err := h.repo.list(filter)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: bookmarks list query failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	httpx.Success(c, page)
 }
 
 func parseBookmarkListFilter(c *gin.Context) (BookmarkFilter, error) {
+	page, err := pagination.ParsePage(c.Query("page"))
+	if err != nil {
+		return BookmarkFilter{}, err
+	}
+	pageSize, err := pagination.ParseSize(c.Query("pageSize"), pagination.DefaultPageSize, pagination.MaxPageSize)
+	if err != nil {
+		return BookmarkFilter{}, err
+	}
 	filter := BookmarkFilter{
-		Page:         positiveInt(c.Query("page"), 1),
-		PageSize:     positiveInt(c.Query("pageSize"), 20),
+		Page:         page,
+		PageSize:     pageSize,
 		Keyword:      truncate(c.Query("keyword"), 100),
 		Url:          truncate(c.Query("url"), 100),
 		Title:        truncate(c.Query("title"), 100),
@@ -122,9 +134,6 @@ func parseBookmarkListFilter(c *gin.Context) (BookmarkFilter, error) {
 		UpdateBy:     truncate(c.Query("updateBy"), 100),
 		UpdateTime:   truncate(c.Query("updateTime"), 100),
 		Remark:       truncate(c.Query("remark"), 100),
-	}
-	if filter.PageSize > 100 {
-		filter.PageSize = 100
 	}
 	status, err := optionalFilterInt(c.Query("status"), "status")
 	if err != nil {

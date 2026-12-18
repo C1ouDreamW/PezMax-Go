@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -105,7 +106,12 @@ func (r *BookmarkRepo) FindByID(id int64) (Bookmark, bool, error) {
 }
 
 func (r *BookmarkRepo) List(filter BookmarkFilter) (Page, error) {
-	page, size := filter.page()
+	// Preserve the desktop 1000-row bookmark cap while sharing MaxPage bound.
+	page, size := pagination.NormalizePageWithMaxSize(filter.Page, filter.PageSize, 1000)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where, args := bookmarkFilterWhere(filter)
 
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark `+where, args...)
@@ -114,7 +120,7 @@ func (r *BookmarkRepo) List(filter BookmarkFilter) (Page, error) {
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT `+bookmarkColumns+` FROM ptmj_bookmark `+where+`
 		ORDER BY id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {

@@ -34,3 +34,7 @@ func (example *Example) initRouter(prefix string, srv service.List) *context.App
 func (example *Example) TestHandler(ctx *context.Context) {
 
 }
+
+// main keeps `go build ./...` working; this package is normally built with
+// -buildmode=plugin (see Makefile), where the exported Plugin is what matters.
+func main() {}

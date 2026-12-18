@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -119,6 +120,11 @@ func (r *FileRepo) FindByID(fileID int64) (File, bool, error) {
 // List filters and pages file rows. Anonymous browsing passes OnlyApproved.
 func (r *FileRepo) List(filter FileFilter) (Page, error) {
 	page, size := filter.page()
+	page, size = pagination.NormalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where, args := fileFilterWhere(filter)
 
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_file `+where, args...)
@@ -127,7 +133,7 @@ func (r *FileRepo) List(filter FileFilter) (Page, error) {
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT `+fileColumns+` FROM ptmj_file `+where+`
 		ORDER BY file_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {

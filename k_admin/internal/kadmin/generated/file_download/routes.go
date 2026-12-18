@@ -5,10 +5,12 @@ package file_download
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/transport/httpx"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
@@ -71,9 +73,14 @@ type handler struct {
 // @Failure 403 {object} object
 // @Router /file-downloads [get]
 func (h *handler) list(c *gin.Context) {
+	page, pageSize, err := pagination.Parse(c.Query("page"), c.Query("pageSize"), pagination.DefaultPageSize, pagination.MaxPageSize)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	filter := FileDownloadFilter{
-		Page:       positiveInt(c.Query("page"), 1),
-		PageSize:   positiveInt(c.Query("pageSize"), 20),
+		Page:       page,
+		PageSize:   pageSize,
 		Keyword:    truncate(c.Query("keyword"), 100),
 		CreatBy:    truncate(c.Query("creatBy"), 100),
 		CreatTime:  truncate(c.Query("creatTime"), 100),
@@ -81,15 +88,13 @@ func (h *handler) list(c *gin.Context) {
 		UpdateTime: truncate(c.Query("updateTime"), 100),
 		Remark:     truncate(c.Query("remark"), 100),
 	}
-	if filter.PageSize > 100 {
-		filter.PageSize = 100
-	}
-	page, err := h.repo.list(filter)
+	pageResult, err := h.repo.list(filter)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: file-downloads list query failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
-	httpx.Success(c, page)
+	httpx.Success(c, pageResult)
 }
 
 // swaggerGetFileDownload documents GET /file-downloads/{id}.
@@ -299,14 +304,6 @@ func pathID(c *gin.Context) (int64, bool) {
 		return 0, false
 	}
 	return id, true
-}
-
-func positiveInt(value string, fallback int) int {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || parsed <= 0 {
-		return fallback
-	}
-	return parsed
 }
 
 func truncate(value string, limit int) string {
