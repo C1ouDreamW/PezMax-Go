@@ -96,7 +96,8 @@ function logout() {
     cancelButtonText: '取消',
     type: 'warning'
   }).then(() => {
-    userStore.logOut().then(() => {
+    userStore.logOut().then((confirmed) => {
+      if (confirmed === false) return
       location.href = '/index'
     })
   }).catch(() => { })

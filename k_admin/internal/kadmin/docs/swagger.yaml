@@ -3262,7 +3262,7 @@ paths:
         name: docKind
         required: true
         type: string
-      - description: 文档标识
+      - description: 文档标识，格式同 GET
         in: query
         name: docKey
         required: true
@@ -3280,6 +3280,8 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
       summary: 删除一份文档的全部笔记（幂等）
       tags:
       - 桌面端手写笔记
@@ -3290,7 +3292,7 @@ paths:
         name: docKind
         required: true
         type: string
-      - description: file 为文件 ID；local 为内容 SHA-256（64 位十六进制）
+      - description: file 为文件 ID:实际 PDF 的 SHA-256；local 为内容 SHA-256（64 位十六进制）
         in: query
         name: docKey
         required: true
@@ -3308,6 +3310,16 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "413":
+          description: 整份文档超过 16MB 的读取保护
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "503":
+          description: 并发读取保护，稍后重试
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
       summary: 读取一份文档的全部笔记页
       tags:
       - 桌面端手写笔记
@@ -3331,6 +3343,8 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
       summary: 我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）
       tags:
       - 桌面端手写笔记
@@ -3367,6 +3381,8 @@ paths:
           description: Request Entity Too Large
           schema:
             $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
       summary: 条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）
       tags:
       - 桌面端手写笔记

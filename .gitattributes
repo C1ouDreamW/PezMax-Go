@@ -4,3 +4,6 @@ deploy/tests/*.sh text eol=lf
 deploy/cd/*.sh text eol=lf
 deploy/cd/*.service text eol=lf
 deploy/cd/*.timer text eol=lf
+
+# PDF 的 xref 偏移依赖原始字节，不能按文本规范行尾或尾随空格。
+PezMax-Desktop/tests/ink-ui/*.pdf binary

@@ -989,6 +989,7 @@ func swaggerDatumBookmarkReportAudit() {}
 // swaggerDatumInkList documents GET /datum/ink/list.
 // @Summary 我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）
 // @Tags 桌面端手写笔记
+// @Security BearerAuth
 // @Param pageNum query int false "页码"
 // @Param pageSize query int false "每页条数（≤100）"
 // @Success 200 {object} SwaggerTableDataResponse "rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime"
@@ -999,19 +1000,23 @@ func swaggerDatumInkList() {}
 // swaggerDatumInkDocument documents GET /datum/ink/document.
 // @Summary 读取一份文档的全部笔记页
 // @Tags 桌面端手写笔记
+// @Security BearerAuth
 // @Param docKind query string true "file（平台试卷文件）或 local（本地文件）"
-// @Param docKey query string true "file 为文件 ID；local 为内容 SHA-256（64 位十六进制）"
+// @Param docKey query string true "file 为文件 ID:实际 PDF 的 SHA-256；local 为内容 SHA-256（64 位十六进制）"
 // @Success 200 {object} SwaggerResponse "{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}"
 // @Failure 400 {object} SwaggerErrorResponse
 // @Failure 401 {object} SwaggerErrorResponse
+// @Failure 413 {object} SwaggerErrorResponse "整份文档超过 16MB 的读取保护"
+// @Failure 503 {object} SwaggerErrorResponse "并发读取保护，稍后重试"
 // @Router /datum/ink/document [get]
 func swaggerDatumInkDocument() {}
 
 // swaggerDatumInkDeleteDocument documents DELETE /datum/ink/document.
 // @Summary 删除一份文档的全部笔记（幂等）
 // @Tags 桌面端手写笔记
+// @Security BearerAuth
 // @Param docKind query string true "file 或 local"
-// @Param docKey query string true "文档标识"
+// @Param docKey query string true "文档标识，格式同 GET"
 // @Success 200 {object} SwaggerResponse "{deletedPages}"
 // @Failure 400 {object} SwaggerErrorResponse
 // @Failure 401 {object} SwaggerErrorResponse
@@ -1024,6 +1029,7 @@ func swaggerDatumInkDeleteDocument() {}
 // @Description 版本不符返回 409，data 携带服务端当前页（revision/content），客户端合并后重试。
 // @Tags 桌面端手写笔记
 // @Param payload body datumInkSaveRequest true "docKind/docKey/docTitle/pageNo/baseRevision/content"
+// @Security BearerAuth
 // @Success 200 {object} SwaggerResponse "{pageNo,revision,strokeCount,updateTime}"
 // @Failure 400 {object} SwaggerErrorResponse
 // @Failure 401 {object} SwaggerErrorResponse

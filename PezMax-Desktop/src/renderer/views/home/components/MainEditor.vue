@@ -693,7 +693,7 @@ const currentFileId = computed(() => getFileId(currentFileObj.value))
 const currentBookmarkId = computed(() => getBookmarkId(currentFileObj.value))
 const currentEbookId = computed(() => getEbookId(currentFileObj.value))
 
-// 手写笔记：平台 PDF / 已转 PDF 的 Word 以文件 ID 归档，本地 PDF 以内容指纹归档
+// 手写笔记：平台 PDF / 已转 PDF 的 Word 以文件 ID + 实际 PDF 指纹归档，本地 PDF 以内容指纹归档
 // （见 utils/ink/pdf-source.mjs）；电子书、图片等暂不支持。按标签记住是否处于笔记模式。
 const inkTabIds = ref(new Set())
 const currentInkSupported = computed(() => {

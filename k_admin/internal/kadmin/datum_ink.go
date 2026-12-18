@@ -3,6 +3,7 @@ package kadmin
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -28,12 +29,15 @@ const (
 	datumInkRequestMaxBytes = datumInkPageMaxBytes + 64<<10
 	datumInkMaxStrokes      = 20000
 	datumInkMaxPageNo       = 10000
+	datumInkDocumentReaders = 4
 	datumInkFormatVersion   = 1
 	datumInkTitleMaxRunes   = 255
 )
 
 // 本地文件以内容 SHA-256 作跨设备身份：本地路径与标签 ID 都不稳定。
 var datumInkLocalKeyPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var datumInkFileVersionKeyPattern = regexp.MustCompile(`^([1-9][0-9]{0,18}):([0-9a-f]{64})$`)
+var datumInkDocumentReadSlots = make(chan struct{}, datumInkDocumentReaders)
 
 // ---------------------------------------------------------------------------
 // routes
@@ -51,13 +55,20 @@ func (s *Store) registerDatumInkRoutes(datumGroup *gin.RouterGroup) {
 // validation helpers
 // ---------------------------------------------------------------------------
 
-// normalizeDatumInkDoc validates the document identity. Platform files use
-// their positive file id; local files use the lowercase content SHA-256.
+// normalizeDatumInkDoc validates document identity. New platform notes use
+// fileID:PDF-SHA256; legacy file IDs stay readable. Local notes use content SHA-256.
 func normalizeDatumInkDoc(kind, key string) (string, string, string) {
 	kind = strings.TrimSpace(kind)
 	key = strings.TrimSpace(key)
 	switch kind {
 	case "file":
+		key = strings.ToLower(key)
+		if match := datumInkFileVersionKeyPattern.FindStringSubmatch(key); match != nil {
+			if _, err := strconv.ParseInt(match[1], 10, 64); err != nil {
+				return "", "", "文件 ID 无效"
+			}
+			return kind, match[1] + ":" + match[2], ""
+		}
 		id, err := strconv.ParseInt(key, 10, 64)
 		if err != nil || id <= 0 {
 			return "", "", "文件 ID 无效"
@@ -111,11 +122,10 @@ func truncateDatumInkTitle(title string) string {
 	return title
 }
 
-func datumInkPagePayload(page datum.InkPage) gin.H {
+func datumInkPagePayload(page datum.InkPage) (gin.H, string) {
 	content := json.RawMessage(page.Content)
-	if !json.Valid(content) {
-		// 库里内容来自已校验的写入；万一被外部改坏，也不能让整个响应 JSON 失效。
-		content = json.RawMessage(`null`)
+	if _, message := validateDatumInkContent(content); message != "" {
+		return nil, "库内笔记内容校验失败"
 	}
 	return gin.H{
 		"pageNo":      page.PageNo,
@@ -123,7 +133,7 @@ func datumInkPagePayload(page datum.InkPage) gin.H {
 		"content":     content,
 		"strokeCount": page.StrokeCount,
 		"updateTime":  page.UpdateTime,
-	}
+	}, ""
 }
 
 // ---------------------------------------------------------------------------
@@ -166,15 +176,33 @@ func (s *Store) datumInkDocument(c *gin.Context) {
 		fail(c, http.StatusBadRequest, message)
 		return
 	}
+	// 总大小与内容读取共享有限并发；队满快速失败，不在 Gin 中无限排队。
+	select {
+	case datumInkDocumentReadSlots <- struct{}{}:
+		defer func() { <-datumInkDocumentReadSlots }()
+	default:
+		fail(c, http.StatusServiceUnavailable, "正在读取其他笔记，请稍后重试")
+		return
+	}
 	pages, err := datum.NewInkRepo(s.conn).ListPages(userID, kind, key)
 	if err != nil {
+		if errors.Is(err, datum.ErrInkDocumentTooLarge) {
+			fail(c, http.StatusRequestEntityTooLarge, "整份文档的笔记总量暂不能超过 16MB")
+			return
+		}
 		log.Printf("datum ink document read failed: %v", err)
 		fail(c, http.StatusInternalServerError, "笔记读取失败")
 		return
 	}
 	payload := make([]gin.H, 0, len(pages))
 	for _, page := range pages {
-		payload = append(payload, datumInkPagePayload(page))
+		entry, message := datumInkPagePayload(page)
+		if message != "" {
+			log.Printf("datum ink stored page failed validation: page=%d", page.PageNo)
+			fail(c, http.StatusInternalServerError, "笔记内容异常，已停止读取以保护原数据")
+			return
+		}
+		payload = append(payload, entry)
 	}
 	success(c, gin.H{"docKind": kind, "docKey": key, "pages": payload})
 }
@@ -260,7 +288,12 @@ func (s *Store) respondDatumInkConflict(c *gin.Context, repo *datum.InkRepo, use
 	}
 	data := gin.H{"pageNo": pageNo, "revision": int64(0), "content": nil, "strokeCount": int64(0), "updateTime": ""}
 	if found {
-		data = datumInkPagePayload(current)
+		var message string
+		data, message = datumInkPagePayload(current)
+		if message != "" {
+			fail(c, http.StatusInternalServerError, "笔记内容异常，已停止自动合并以保护原数据")
+			return
+		}
 	}
 	message := "笔记已在其他设备更新"
 	c.JSON(http.StatusConflict, gin.H{"code": http.StatusConflict, "message": message, "msg": message, "data": data})

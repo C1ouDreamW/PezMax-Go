@@ -6,7 +6,7 @@
 // - 409 时以 mergeStrokes 做三方合并，再以服务端版本重试；笔画不可变，合并无歧义。
 // - 不逐点上报：停笔 debounceMs 后才保存；保存期间的新改动在保存结束后补存。
 
-import { mergeStrokes, parsePage, serializePage, emptyPage, INK_MAX_STROKES } from './ink-model.mjs'
+import { mergeStrokes, parseStoredPage, serializePage, emptyPage, INK_MAX_STROKES } from './ink-model.mjs'
 
 const MAX_CONFLICT_RETRIES = 3
 const RETRY_DELAYS = [2000, 5000, 15000, 30000]
@@ -58,7 +58,7 @@ export class InkDocumentStore {
             for (const remote of result?.pages || []) {
                 const pageNo = Number(remote.pageNo)
                 if (!Number.isInteger(pageNo) || pageNo < 1) continue
-                const page = parsePage(remote.content)
+                const page = parseStoredPage(remote.content)
                 this.pages.set(pageNo, {
                     page,
                     revision: Number(remote.revision) || 0,
@@ -281,7 +281,7 @@ export class InkDocumentStore {
                 return
             } catch (error) {
                 if (!error?.conflict) throw error
-                const server = parsePage(error.conflict.content, entry.page.w, entry.page.h)
+                const server = parseStoredPage(error.conflict.content, entry.page.w, entry.page.h)
                 entry.page.strokes = mergeStrokes(entry.baseIds, entry.page.strokes, server.strokes)
                 entry.revision = Number(error.conflict.revision) || 0
                 entry.baseIds = new Set(server.strokes.map((stroke) => stroke.id))
@@ -304,13 +304,20 @@ export class InkDocumentStore {
         this.onChange({ type: 'reset' })
     }
 
-    /** 关闭前尽力保存；返回保存 Promise，调用方可选择不等待。 */
+    /** 调用方负责明示导航/卸载，并显示失败；不把失败吞成“已安全退出”。 */
     dispose() {
-        const pending = this.hasUnsaved() ? this.flush().catch(() => {}) : Promise.resolve()
+        if (this.disposed) return Promise.resolve()
+        const pending = this.hasUnsaved() ? this.flush() : Promise.resolve()
         this.disposed = true
         if (this.timer) this.timers.clearTimeout(this.timer)
         this.timer = null
         return pending
+    }
+
+    abandonUnsaved() {
+        this.disposed = true
+        if (this.timer) this.timers.clearTimeout(this.timer)
+        this.timer = null
     }
 
     setStatus(status, error = '') {

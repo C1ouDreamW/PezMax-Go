@@ -642,7 +642,8 @@ const submitPasswordEdit = () => passwordEditRef.value?.validate(async (valid) =
     passwordEditForm.newPassword = ''
     passwordEditForm.confirmNewPassword = ''
     ElMessage.success('密码已更新，请重新登录')
-    await userStore.logOut()
+    const loggedOut = await userStore.logOut()
+    if (loggedOut === false) return
     router.push(PTMJ_AUTH_ROUTES.login)
   } finally {
     savingPassword.value = false
@@ -656,7 +657,8 @@ const handleLogout = async () => {
     cancelButtonText: '继续使用',
     distinguishCancelAndClose: true
   })
-  await userStore.logOut()
+  const loggedOut = await userStore.logOut()
+  if (loggedOut === false) return
   router.push(PTMJ_AUTH_ROUTES.login)
 }
 
@@ -1290,5 +1292,4 @@ onMounted(async () => {
   }
 }
 </style>
-
 

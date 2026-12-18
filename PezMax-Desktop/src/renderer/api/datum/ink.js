@@ -18,6 +18,7 @@ export async function getInkDocument(docKind, docKey) {
         url: '/datum/ink/document',
         method: 'get',
         params: { docKind, docKey },
+        timeout: 30000,
         skipErrorMsg: true
     })
     return response?.data || { pages: [] }

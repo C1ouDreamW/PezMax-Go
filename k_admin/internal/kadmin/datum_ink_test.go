@@ -70,6 +70,15 @@ func (f *fakeInkDB) Query(query string, args ...interface{}) ([]map[string]inter
 	defer f.inkMu.Unlock()
 	f.queries = append(f.queries, query)
 	switch {
+	case strings.Contains(query, "octet_length(content)"):
+		var count, size int64
+		for _, page := range f.pages {
+			if page.userID == toDatumInt64(args[0]) && page.kind == toDatumString(args[1]) && page.key == toDatumString(args[2]) {
+				count++
+				size += int64(len(page.content))
+			}
+		}
+		return []map[string]interface{}{{"page_count": count, "content_bytes": size}}, nil
 	case strings.Contains(query, "INSERT INTO ptmj_ink_page"):
 		userID, kind, key, pageNo := toDatumInt64(args[0]), toDatumString(args[1]), toDatumString(args[2]), toDatumInt64(args[4])
 		if f.find(userID, kind, key, pageNo) != nil {
@@ -129,6 +138,7 @@ func (f *fakeInkDB) documents(userID int64) []map[string]interface{} {
 		kind, key, title string
 		pages, strokes   int64
 		latest           int
+		latestPage       int64
 	}
 	byDoc := map[string]*agg{}
 	order := []string{}
@@ -143,8 +153,9 @@ func (f *fakeInkDB) documents(userID int64) []map[string]interface{} {
 			byDoc[id] = doc
 			order = append(order, id)
 		}
-		if page.title > doc.title {
+		if page.updateSeq > doc.latest || (page.updateSeq == doc.latest && page.pageNo >= doc.latestPage) {
 			doc.title = page.title
+			doc.latestPage = page.pageNo
 		}
 		if page.strokeCount > 0 {
 			doc.pages++
@@ -412,5 +423,59 @@ func TestDatumInkRejectsInvalidInput(t *testing.T) {
 	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=local&docKey=../x", token, nil)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("bad document key status = %d", recorder.Code)
+	}
+}
+
+func TestDatumInkVersionedFileKey(t *testing.T) {
+	store, db, _ := newFakeInkStore(t)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	engine := datumEngine(t, store)
+	token := datumBookmarkLogin(t, engine, store, "alice", "secret5")
+	key := "1007:" + inkLocalKey
+	upper := "1007:" + strings.ToUpper(inkLocalKey)
+	code, _ := inkSave(t, engine, token, map[string]interface{}{
+		"docKind": "file", "docKey": upper, "pageNo": 1, "baseRevision": 0, "content": inkContent(1),
+	})
+	if code != http.StatusOK {
+		t.Fatalf("versioned file save = %d, want 200", code)
+	}
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=file&docKey="+key, token, nil)
+	if recorder.Code != http.StatusOK || len(inkData(t, datumBody(t, recorder))["pages"].([]interface{})) != 1 {
+		t.Fatalf("versioned file read = %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestDatumInkDocumentReadIsBoundedAndCorruptionIsNotNull(t *testing.T) {
+	store, db, ink := newFakeInkStore(t)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	engine := datumEngine(t, store)
+	token := datumBookmarkLogin(t, engine, store, "alice", "secret5")
+	payload := inkContent(1)
+	payload["pad"] = strings.Repeat("x", datumInkPageMaxBytes-512)
+	for pageNo := 1; pageNo <= 9; pageNo++ {
+		if code, body := inkSave(t, engine, token, map[string]interface{}{
+			"docKind": "file", "docKey": "1007", "pageNo": pageNo, "baseRevision": 0, "content": payload,
+		}); code != http.StatusOK {
+			t.Fatalf("seed page %d = %d %v", pageNo, code, body)
+		}
+	}
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=file&docKey=1007", token, nil)
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized document read = %d, want 413", recorder.Code)
+	}
+	oldSlots := datumInkDocumentReadSlots
+	datumInkDocumentReadSlots = make(chan struct{}, 1)
+	datumInkDocumentReadSlots <- struct{}{}
+	defer func() { datumInkDocumentReadSlots = oldSlots }()
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=file&docKey=1007", token, nil)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("busy document read = %d, want 503", recorder.Code)
+	}
+	datumInkDocumentReadSlots = oldSlots
+
+	ink.pages = []*fakeInkRow{{userID: db.users["alice"].UserID, kind: "file", key: "1007", pageNo: 1, revision: 1, content: `{"v":1`}}
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ink/document?docKind=file&docKey=1007", token, nil)
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("corrupt stored page read = %d, want 500", recorder.Code)
 	}
 }

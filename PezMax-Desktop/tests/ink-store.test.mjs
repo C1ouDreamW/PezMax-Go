@@ -248,3 +248,47 @@ test('dispose flushes pending edits and stops scheduling', async () => {
     store.addStroke(1, stroke('b'))
     assert.deepEqual(timers.delays(), [], '释放后不再排保存')
 })
+
+test('future cloud versions never degrade to an empty page or overwrite newer data', async () => {
+    const server = fakeServer()
+    const future = emptyPage(100, 100)
+    future.v = 2
+    future.strokes.push(stroke('future-stroke'))
+    server.pages.set(1, { revision: 7, content: future })
+    const store = newStore(server, manualTimers())
+    await assert.rejects(store.load(), /版本不受支持/)
+    assert.equal(server.calls.length, 0, '读取失败时不得尝试保存')
+
+    const current = emptyPage(100, 100)
+    current.strokes.push(stroke('base'))
+    server.pages.set(1, { revision: 1, content: serializePage(current) })
+    await store.load()
+    store.removeStrokes(1, new Set(['base']))
+    server.pages.set(1, { revision: 2, content: future })
+    await assert.rejects(store.flush(), /版本不受支持/)
+    assert.equal(server.calls.length, 1, '不识别 409 内容时禁止自动合并重试')
+    assert.equal(server.pages.get(1).content.v, 2, '未知版本原数据保持不变')
+})
+
+test('malformed supported cloud data also blocks reads instead of dropping strokes', async () => {
+    const server = fakeServer()
+    const content = serializePage(emptyPage(100, 100))
+    content.strokes.push({ id: 'truncated', pts: [1, 2] })
+    server.pages.set(1, { revision: 3, content })
+    await assert.rejects(newStore(server, manualTimers()).load(), /无法完整读取/)
+})
+
+test('dispose exposes save failures to the caller and stops retry scheduling', async () => {
+    const server = fakeServer()
+    const timers = manualTimers()
+    const store = newStore(server, timers)
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('a'))
+    server.savePage = async () => {
+        throw new Error('offline')
+    }
+    await assert.rejects(store.dispose(), /offline/)
+    assert.equal(store.hasUnsaved(), true, '失败不能被标成已保存')
+    assert.deepEqual(timers.delays(), [], '卸载后不能偷偷安排无人可见的重试')
+})

@@ -1,8 +1,14 @@
 package datum
 
 import (
+	"errors"
+
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
+
+const InkDocumentMaxContentBytes int64 = 16 << 20
+
+var ErrInkDocumentTooLarge = errors.New("ink document content exceeds read limit")
 
 // InkRepo owns ptmj_ink_page: one row per (user, document, page) holding the
 // account-private handwriting layer drawn over a document. The server treats
@@ -75,6 +81,14 @@ func scanInkPage(row map[string]interface{}) InkPage {
 // ListPages returns every stored page of one document owned by userID,
 // ordered by page number.
 func (r *InkRepo) ListPages(userID int64, docKind, docKey string) ([]InkPage, error) {
+	footprint, err := r.conn.Query(`SELECT count(*) AS page_count, coalesce(sum(octet_length(content)), 0) AS content_bytes
+		FROM ptmj_ink_page WHERE user_id = ? AND doc_kind = ? AND doc_key = ?`, userID, docKind, docKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(footprint) > 0 && ScanInt64(footprint[0]["content_bytes"]) > InkDocumentMaxContentBytes {
+		return nil, ErrInkDocumentTooLarge
+	}
 	rows, err := r.conn.Query(`SELECT `+inkPageColumns+` FROM ptmj_ink_page
 		WHERE user_id = ? AND doc_kind = ? AND doc_key = ? ORDER BY page_no ASC`, userID, docKind, docKey)
 	if err != nil {
@@ -165,7 +179,8 @@ func (r *InkRepo) ListDocuments(userID int64, page, size int) (Page, error) {
 	if len(countRows) > 0 {
 		total = ScanInt64(countRows[0]["count"])
 	}
-	rows, err := r.conn.Query(`SELECT doc_kind, doc_key, max(doc_title) AS doc_title,
+	rows, err := r.conn.Query(`SELECT doc_kind, doc_key,
+		(array_agg(doc_title ORDER BY update_time DESC, page_no DESC))[1] AS doc_title,
 		sum(CASE WHEN stroke_count > 0 THEN 1 ELSE 0 END) AS page_count,
 		sum(stroke_count) AS stroke_count, max(update_time) AS update_time
 		FROM ptmj_ink_page WHERE user_id = ?

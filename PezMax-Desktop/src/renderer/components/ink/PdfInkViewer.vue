@@ -104,14 +104,14 @@
                         <el-dropdown-item command="svg" :disabled="!currentPageHasInk"
                             >导出本页笔记 SVG</el-dropdown-item
                         >
-                        <el-dropdown-item command="delete" :disabled="!inkReady" divided
+                        <el-dropdown-item command="delete" :disabled="!identity || leaving" divided
                             >删除本文档全部笔记</el-dropdown-item
                         >
                     </el-dropdown-menu>
                 </template>
             </el-dropdown>
-            <button class="ink-btn ink-exit" title="回到原预览" @click="emit('exit')">
-                退出笔记
+            <button class="ink-btn ink-exit" title="回到原预览" :disabled="leaving" @click="requestExit">
+                {{ leaving ? '保存后退出…' : '退出笔记' }}
             </button>
         </div>
 
@@ -157,8 +157,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { InkDocumentStore } from '@/utils/ink/ink-store.mjs'
+import { appendPointerSamples, pointerPagePoint } from '@/utils/ink/ink-pointer.mjs'
 import {
-    appendPoint,
     createStroke,
     strokesHitAlong,
     pageToSvg,
@@ -166,6 +166,8 @@ import {
 } from '@/utils/ink/ink-model.mjs'
 import { fetchPdfBytes, readLocalPdfBytes, resolveInkDocument } from '@/utils/ink/pdf-source.mjs'
 import { inkApi } from '@/api/datum/ink'
+import { getToken } from '@/utils/auth'
+import { createInkFlushGuard, registerInkNavigationGuard } from '@/utils/ink/ink-lifecycle.mjs'
 
 // PDF.js 分页渲染 + 每页一层透明 SVG 笔迹。笔迹以 PDF 页坐标存取（见 ink-model.mjs），
 // 缩放只改变显示比例。原 iframe 预览保持不动，本组件只在用户进入「手写笔记」时挂载。
@@ -174,7 +176,9 @@ const props = defineProps({
     localPath: { type: String, default: '' }, // 本地文件路径（type === 'local'）
     type: { type: String, default: '' },
     fileId: { type: [String, Number], default: '' },
-    title: { type: String, default: '' }
+    title: { type: String, default: '' },
+    // 测试可注入内存 API；生产固定走 inkApi，不新增另一套接口。
+    api: { type: Object, default: () => inkApi }
 })
 const emit = defineEmits(['exit'])
 
@@ -202,6 +206,7 @@ const currentPage = ref(1)
 const renderTick = ref(0)
 const status = ref('idle')
 const statusError = ref('')
+const leaving = ref(false)
 const live = shallowRef(null) // 正在书写的一笔 { pageNo, attrs }
 const erasing = shallowRef(null) // 正在擦除 { pageNo, ids:Set }
 const scroller = ref(null)
@@ -212,6 +217,7 @@ let pdf = null
 let loadingTask = null
 let identity = null
 let disposed = false
+let unregisterInkNavigation = null
 let pageObserver = null
 let resizeObserver = null
 let activePointer = null
@@ -305,14 +311,20 @@ async function openDocument() {
     loading.value = true
     loadError.value = ''
     try {
-        const bytes =
-            props.type === 'local'
-                ? await readLocalPdfBytes(props.localPath)
-                : await fetchPdfBytes(props.source)
+        let bytes
+        if (props.type === 'local') bytes = await readLocalPdfBytes(props.localPath)
+        else {
+            const target = new URL(props.source, window.location.href)
+            const backendSource = import.meta.env.VITE_APP_TARGET_URL || import.meta.env.VITE_APP_BASE_API || window.location.href
+            const backend = new URL(backendSource, window.location.href)
+            const accessToken = [window.location.origin, backend.origin].includes(target.origin) ? getToken() : ''
+            bytes = await fetchPdfBytes(props.source, { accessToken })
+        }
         // 先算身份再交给 PDF.js：getDocument 会把 buffer 转移给 worker。
         identity = await resolveInkDocument({ type: props.type, fileId: props.fileId, bytes })
-        const pdfjs = await import('pdfjs-dist/build/pdf.mjs')
-        const { default: workerUrl } = await import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+        // Electron 39 尚无新 Map 提案方法；使用同版本官方 legacy 包及其配套 worker。
+        const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+        const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
         pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
         const task = pdfjs.getDocument({
             data: bytes,
@@ -358,9 +370,9 @@ async function loadInk() {
         writing.value = false
         return
     }
-    store?.dispose()
+    void store?.dispose().catch(() => {})
     store = new InkDocumentStore({
-        api: inkApi,
+        api: props.api,
         docKind: identity.docKind,
         docKey: identity.docKey,
         docTitle: props.title,
@@ -501,13 +513,10 @@ function samplesOf(event) {
     return coalesced && coalesced.length ? coalesced : [event]
 }
 
-// 合并事件没有 currentTarget：页矩形在落笔时取一次，整笔复用。
+// 合并事件没有 currentTarget；每个采样重新取矩形，滚动时也不沿用旧坐标。
 function pagePoint(sample) {
-    const { rect, page } = activePointer
-    return {
-        x: ((sample.clientX - rect.left) / rect.width) * page.w,
-        y: ((sample.clientY - rect.top) / rect.height) * page.h
-    }
+    const { element, page } = activePointer
+    return pointerPagePoint(sample, page, element.getBoundingClientRect())
 }
 
 function pressureOf(sample) {
@@ -527,7 +536,7 @@ function onPointerDown(event, page) {
     activePointer = {
         id: event.pointerId,
         page,
-        rect: event.currentTarget.getBoundingClientRect(),
+        element: event.currentTarget,
         eraser,
         stroke: null
     }
@@ -551,10 +560,13 @@ function onPointerMove(event) {
 }
 
 function addSamples(event) {
-    for (const sample of samplesOf(event)) {
-        const { x, y } = pagePoint(sample)
-        appendPoint(activePointer.stroke, x, y, pressureOf(sample))
-    }
+    appendPointerSamples(
+        activePointer.stroke,
+        samplesOf(event),
+        activePointer.page,
+        () => activePointer.element.getBoundingClientRect(),
+        pressureOf
+    )
     if (!liveFrame) liveFrame = requestAnimationFrame(paintLive)
 }
 
@@ -573,6 +585,7 @@ function eraseSamples(event) {
     const hits = new Set(erasing.value.ids)
     for (const sample of samplesOf(event)) {
         const point = pagePoint(sample)
+        if (!point) continue
         // 沿上一采样点到本采样点整段检测，快速扫过也不漏笔画。
         for (const id of strokesHitAlong(
             store.strokes(page.pageNo),
@@ -589,6 +602,11 @@ function eraseSamples(event) {
 function onPointerUp(event) {
     if (!activePointer || event.pointerId !== activePointer.id) return
     const { page, eraser, stroke } = activePointer
+    // lostpointercapture 没有可靠的末点，只有真正 pointerup 才补最后一段。
+    if (event.type === 'pointerup') {
+        if (eraser) eraseSamples(event)
+        else addSamples(event)
+    }
     activePointer = null
     if (eraser) {
         const ids = erasing.value?.ids || new Set()
@@ -603,7 +621,10 @@ function onPointerUp(event) {
     renderTick.value++
 }
 
-function onPointerCancel() {
+function onPointerCancel(event) {
+    if (!activePointer || event.pointerId !== activePointer.id) return
+    if (liveFrame) cancelAnimationFrame(liveFrame)
+    liveFrame = 0
     activePointer = null
     erasing.value = null
     live.value = null
@@ -663,6 +684,10 @@ async function deleteAllInk() {
     }
     try {
         await store.deleteAll()
+        // 整份笔记读取失败时仍允许显式重置，清空后直接回到可书写状态。
+        inkError.value = ''
+        inkReady.value = true
+        writing.value = true
         ElMessage.success('已删除本文档全部笔记')
     } catch (error) {
         ElMessage.error(error?.message || '笔记删除失败')
@@ -688,6 +713,43 @@ function onKeydown(event) {
     }
 }
 
+const leaveWithFlush = createInkFlushGuard(
+    () => store,
+    async () => {
+        try {
+            await ElMessageBox.confirm(
+                '本次修改尚未同步到账号。选择「继续编辑」可保留笔迹并重试；放弃修改后才会离开。',
+                '笔迹尚未保存',
+                {
+                    type: 'warning',
+                    confirmButtonText: '继续编辑',
+                    cancelButtonText: '放弃修改并离开'
+                }
+            )
+            return false
+        } catch (action) {
+            return action === 'cancel'
+        }
+    }
+)
+
+async function requestExit() {
+    leaving.value = true
+    try {
+        const allowed = await leaveWithFlush()
+        if (allowed) emit('exit')
+    } finally {
+        leaving.value = false
+    }
+}
+
+function onBeforeUnload(event) {
+    if (!store?.hasUnsaved()) return
+    event.preventDefault()
+    // Electron 用 returnValue=false 表示拒绝本次 beforeunload，提示由原生窗口呈现。
+    event.returnValue = false
+}
+
 // ---------------------------------------------------------------------------
 // 生命周期
 // ---------------------------------------------------------------------------
@@ -704,6 +766,8 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => updateFitScale())
     resizeObserver.observe(scroller.value)
     window.addEventListener('keydown', onKeydown)
+    window.addEventListener('beforeunload', onBeforeUnload)
+    unregisterInkNavigation = registerInkNavigationGuard(leaveWithFlush)
     void openDocument()
 })
 
@@ -716,14 +780,20 @@ watch(pages, async () => {
 onBeforeUnmount(() => {
     disposed = true
     window.removeEventListener('keydown', onKeydown)
+    window.removeEventListener('beforeunload', onBeforeUnload)
+    unregisterInkNavigation?.()
     pageObserver?.disconnect()
     ratioObserver?.disconnect()
     resizeObserver?.disconnect()
     clearTimeout(rerenderTimer)
     if (liveFrame) cancelAnimationFrame(liveFrame)
+    liveFrame = 0
+    activePointer = null
+    live.value = null
+    erasing.value = null
     for (const pageNo of [...rendered.keys()]) releasePage(pageNo)
     // 关闭标签 / 退出笔记时尽力保存未落库的笔画，不阻塞卸载。
-    void store?.dispose()
+    void store?.dispose().catch(() => {})
     void loadingTask?.destroy()
 })
 </script>
@@ -746,10 +816,16 @@ onBeforeUnmount(() => {
     background: var(--ide-panel-bg, #fff);
     color: var(--ide-text);
     font-size: 12px;
+    max-height: 42%;
+    overflow: auto;
+    align-content: flex-start;
+    scrollbar-width: thin;
 }
 .ink-group {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
     gap: 4px;
 }
 .ink-group.muted {
@@ -765,7 +841,7 @@ onBeforeUnmount(() => {
     flex: 1;
 }
 .ink-btn {
-    height: 26px;
+    min-height: 30px;
     padding: 0 10px;
     border: 1px solid var(--ide-border);
     border-radius: 6px;
@@ -812,7 +888,7 @@ onBeforeUnmount(() => {
 }
 .ink-status {
     color: var(--ide-text-light);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 .ink-status.error {
     color: #dc2626;
@@ -875,5 +951,30 @@ onBeforeUnmount(() => {
     font-size: 10px;
     color: var(--ide-text-light);
     user-select: none;
+}
+
+@media (max-width: 560px) {
+    .ink-toolbar {
+        gap: 6px;
+        padding: 6px 8px;
+    }
+    .ink-spacer {
+        display: none;
+    }
+    .ink-btn {
+        padding: 0 7px;
+    }
+}
+
+@media (pointer: coarse) {
+    .ink-btn {
+        min-height: 40px;
+        padding: 0 12px;
+        font-size: 13px;
+    }
+    .ink-swatch {
+        width: 28px;
+        height: 28px;
+    }
 }
 </style>

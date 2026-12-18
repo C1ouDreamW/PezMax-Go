@@ -10,7 +10,7 @@ export class PdfSourceError extends Error {}
 
 export async function fetchPdfBytes(
     source,
-    { fetcher = fetch, signal, limit = PDF_SOURCE_LIMIT } = {}
+    { fetcher = fetch, signal, limit = PDF_SOURCE_LIMIT, accessToken = '' } = {}
 ) {
     let url
     try {
@@ -26,7 +26,8 @@ export async function fetchPdfBytes(
         response = await fetcher(url.href, {
             signal,
             credentials: 'same-origin',
-            cache: 'no-cache'
+            cache: 'no-cache',
+            headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}
         })
     } catch (error) {
         if (signal?.aborted) throw error
@@ -37,21 +38,54 @@ export async function fetchPdfBytes(
         void response.body?.cancel().catch(() => {})
         throw new PdfSourceError('文档超过 100MB，暂不支持手写笔记')
     }
-    const buffer = new Uint8Array(await response.arrayBuffer())
-    if (buffer.byteLength > limit) throw new PdfSourceError('文档超过 100MB，暂不支持手写笔记')
-    return buffer
+    const chunks = []
+    let length = 0
+    try {
+        if (response.body?.getReader) {
+            const reader = response.body.getReader()
+            try {
+                while (true) {
+                    const { value, done } = await reader.read()
+                    if (done) break
+                    length += value.byteLength
+                    if (length > limit) throw new PdfSourceError('文档超过 100MB，暂不支持手写笔记')
+                    chunks.push(value)
+                }
+            } finally {
+                void reader.cancel().catch(() => {})
+            }
+        } else {
+            const value = new Uint8Array(await response.arrayBuffer())
+            length = value.byteLength
+            if (length > limit) throw new PdfSourceError('文档超过 100MB，暂不支持手写笔记')
+            chunks.push(value)
+        }
+        const buffer = new Uint8Array(length)
+        let offset = 0
+        for (const chunk of chunks) {
+            buffer.set(chunk, offset)
+            offset += chunk.byteLength
+        }
+        return buffer
+    } catch (error) {
+        if (error instanceof PdfSourceError || signal?.aborted) throw error
+        throw new PdfSourceError('文档下载失败，请检查网络')
+    }
 }
 
 export async function readLocalPdfBytes(
     localPath,
-    readFileBuffer = globalThis.window?.electronAPI?.readFileBuffer
+    readFileBuffer = globalThis.window?.electronAPI?.readFileBuffer,
+    { limit = PDF_SOURCE_LIMIT } = {}
 ) {
     if (!readFileBuffer) throw new PdfSourceError('当前环境不支持读取本地文件')
-    const result = await readFileBuffer(localPath)
+    const result = await readFileBuffer(localPath, { maxBytes: limit })
     if (!result?.success || !result.buffer)
         throw new PdfSourceError(result?.message || '本地文件读取失败')
     const { buffer } = result
-    return buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer)
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer)
+    if (bytes.byteLength > limit) throw new PdfSourceError('文档超过 100MB，暂不支持手写笔记')
+    return bytes
 }
 
 export async function sha256Hex(bytes, subtle = globalThis.crypto?.subtle) {
@@ -61,12 +95,14 @@ export async function sha256Hex(bytes, subtle = globalThis.crypto?.subtle) {
 }
 
 /**
- * 解析笔记归属：平台文件 → { docKind: 'file', docKey: 文件 ID }；
+ * 解析笔记归属：平台文件 → 文件 ID + 实际 PDF 内容 SHA-256，避免替换源文件后错套旧笔迹；
  * 本地文件 → { docKind: 'local', docKey: 内容 SHA-256 }。无法确定时返回 null。
  */
 export async function resolveInkDocument({ type, fileId, bytes }) {
     if (type === 'local') return { docKind: 'local', docKey: await sha256Hex(bytes) }
     const id = String(fileId ?? '').trim()
-    if (/^[1-9]\d{0,18}$/.test(id)) return { docKind: 'file', docKey: id }
+    if (/^[1-9]\d{0,18}$/.test(id)) {
+        return { docKind: 'file', docKey: `${id}:${await sha256Hex(bytes)}` }
+    }
     return null
 }

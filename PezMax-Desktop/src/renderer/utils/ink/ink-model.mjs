@@ -76,6 +76,30 @@ export function parsePage(content, width = 0, height = 0) {
     return page
 }
 
+// 云端可信边界：null 才是新页；非空未知版本、丢笔画或重复 ID 都必须停止保存。
+// 不能复用宽松的 parsePage 后继续整页覆盖，否则旧客户端会误删新版本数据。
+export function parseStoredPage(content, width = 0, height = 0) {
+    if (content === null || content === undefined) return emptyPage(width, height)
+    if (typeof content !== 'object' || Array.isArray(content) || content.v !== INK_FORMAT_VERSION) {
+        throw new Error('云端笔记版本不受支持，请升级客户端；原内容未被覆盖')
+    }
+    const w = content.w ?? width
+    const h = content.h ?? height
+    if (!isFiniteNumber(w) || !isFiniteNumber(h) || w <= 0 || h <= 0 || !Array.isArray(content.strokes)) {
+        throw new Error('云端笔记页面尺寸或笔画结构异常，已停止读取以保护原数据')
+    }
+    const page = parsePage(content, w, h)
+    if (page.strokes.length !== content.strokes.length) {
+        throw new Error('云端笔记含有无法完整读取的笔画，已停止读取以保护原数据')
+    }
+    const ids = new Set()
+    for (const stroke of page.strokes) {
+        if (ids.has(stroke.id)) throw new Error('云端笔记含有重复笔画标识，已停止自动合并')
+        ids.add(stroke.id)
+    }
+    return page
+}
+
 /** 生成上传用的页文档（深拷贝，之后本地继续编辑不影响已发出的快照）。 */
 export function serializePage(page) {
     return {
