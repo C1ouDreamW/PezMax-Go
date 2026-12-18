@@ -2,13 +2,16 @@ package platform_user
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -660,5 +663,119 @@ func TestPlatformUserStatusNarrowUpdateRoute(t *testing.T) {
 	}
 	if conn.rows[1].Status != "0" {
 		t.Fatalf("unauthorized status update mutated stored status to %q", conn.rows[1].Status)
+	}
+}
+
+func TestPlatformUserDefaultAvatarProvisionDegradeAndLegacyCompat(t *testing.T) {
+	t.Setenv("KADMIN_MINIO_ENABLED", "true")
+	t.Setenv("KADMIN_MINIO_ENDPOINT", "minio:9000")
+	t.Setenv("KADMIN_MINIO_BUCKET", "ptmj")
+	t.Setenv("KADMIN_MINIO_PUBLIC_BASE", "http://files.example.com:29000")
+
+	origPut, origDel := avatar.PutDefaultObject, avatar.DeleteDefaultObject
+	t.Cleanup(func() {
+		avatar.PutDefaultObject = origPut
+		avatar.DeleteDefaultObject = origDel
+	})
+
+	var uploadedKeys []string
+	avatar.PutDefaultObject = func(_ context.Context, objectKey string, content []byte, contentType string) (string, error) {
+		if len(content) == 0 || contentType != "image/png" {
+			t.Fatalf("unexpected avatar upload payload len=%d contentType=%q", len(content), contentType)
+		}
+		uploadedKeys = append(uploadedKeys, objectKey)
+		return "http://files.example.com:29000/ptmj/" + objectKey, nil
+	}
+	avatar.DeleteDefaultObject = func(_ context.Context, _ string) error { return nil }
+
+	legacyConcat := "http://127.0.0.1:8080/dev-api/http://minio:9000/ptmj/avatars/legacy.png"
+	conn := &fakePlatformDB{
+		rows: map[int64]*fakePlatformUserRow{
+			1: {
+				UserID:   1,
+				UserName: "legacy_user",
+				Password: "stored-password-hash",
+				Avatar:   legacyConcat,
+				Status:   "1",
+			},
+		},
+		nextID: 2,
+	}
+	engine, _ := newPlatformTestServer(t, conn)
+
+	// 1. 留空头像创建平台用户 -> 自动上传默认 PNG 头像并落库纯 MinIO URL。
+	rec := platformRequest(t, engine, http.MethodPost, "/api/platform-users", map[string]interface{}{
+		"userName": "avatar_auto", "password": "ValidPass1", "status": "1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create auto avatar status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	assertNoPasswordLeak(t, rec.Body.String(), "ValidPass1")
+	var autoResp struct {
+		Data PlatformUser `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &autoResp); err != nil {
+		t.Fatalf("decode autoResp: %v", err)
+	}
+	if !strings.HasPrefix(autoResp.Data.Avatar, "http://files.example.com:29000/ptmj/avatars/datum/default/") {
+		t.Fatalf("auto avatar=%q", autoResp.Data.Avatar)
+	}
+	if autoResp.Data.AvatarWarning != "" || len(uploadedKeys) != 1 {
+		t.Fatalf("unexpected warning=%q uploadedKeys=%v", autoResp.Data.AvatarWarning, uploadedKeys)
+	}
+	if conn.rows[autoResp.Data.UserId].Avatar != autoResp.Data.Avatar {
+		t.Fatalf("stored avatar=%q want %q", conn.rows[autoResp.Data.UserId].Avatar, autoResp.Data.Avatar)
+	}
+
+	// 2. MinIO 异常 -> 降级为空头像并返回 avatarWarning，不阻断建号。
+	avatar.PutDefaultObject = func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+		return "", errors.New("minio unavailable")
+	}
+	rec = platformRequest(t, engine, http.MethodPost, "/api/platform-users", map[string]interface{}{
+		"userName": "avatar_degraded", "password": "ValidPass1", "status": "1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create degraded avatar status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	assertNoPasswordLeak(t, rec.Body.String(), "ValidPass1")
+	var degResp struct {
+		Data PlatformUser `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &degResp); err != nil {
+		t.Fatalf("decode degResp: %v", err)
+	}
+	if degResp.Data.Avatar != "" || degResp.Data.AvatarWarning == "" {
+		t.Fatalf("expected degraded empty avatar + warning, got %+v", degResp.Data)
+	}
+
+	// 3. 历史「本地前缀 + MinIO 地址」拼接形态读取无损还原且不篡改数据库，编辑提交自动收敛为纯地址。
+	rec = platformRequest(t, engine, http.MethodGet, "/api/platform-users/1", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get legacy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	assertNoPasswordLeak(t, rec.Body.String(), "stored-password-hash")
+	var legacyResp struct {
+		Data PlatformUser `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &legacyResp); err != nil {
+		t.Fatalf("decode legacyResp: %v", err)
+	}
+	if legacyResp.Data.Avatar != "http://files.example.com:29000/ptmj/avatars/legacy.png" {
+		t.Fatalf("resolved legacy avatar=%q", legacyResp.Data.Avatar)
+	}
+	if conn.rows[1].Avatar != legacyConcat {
+		t.Fatalf("read path mutated stored legacy avatar: %q", conn.rows[1].Avatar)
+	}
+
+	rec = platformRequest(t, engine, http.MethodPut, "/api/platform-users/1", map[string]interface{}{
+		"userName": "legacy_user",
+		"avatar":   legacyConcat,
+		"status":   "1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update legacy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if conn.rows[1].Avatar != "http://files.example.com:29000/ptmj/avatars/legacy.png" {
+		t.Fatalf("write path did not normalize legacy avatar: %q", conn.rows[1].Avatar)
 	}
 }

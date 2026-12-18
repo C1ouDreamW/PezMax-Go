@@ -12,6 +12,7 @@ export interface PlatformUser {
   updateBy: string;
   updateTime: string;
   remark: string;
+  avatarWarning?: string;
 }
 
 export interface PlatformUserPayload {

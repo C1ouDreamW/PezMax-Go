@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/convert"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/fileurl"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/storage"
@@ -672,7 +673,7 @@ func datumRankRows(ranks []datum.UploaderRank, withCreateTime bool) []gin.H {
 	for _, rank := range ranks {
 		row := gin.H{
 			"userId": rank.UserID, "userName": rank.UserName,
-			"avatar": rank.Avatar, "count": rank.Uploads, "uploads": rank.Uploads,
+			"avatar": avatar.ResolveForRead(rank.Avatar), "count": rank.Uploads, "uploads": rank.Uploads,
 		}
 		if withCreateTime {
 			row["createTime"] = rank.CreateTime

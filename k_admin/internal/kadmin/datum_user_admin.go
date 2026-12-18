@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/plugins/admin/models"
 	"github.com/gin-gonic/gin"
 )
@@ -30,7 +31,7 @@ func datumUserAdminPayload(user *datumUser) gin.H {
 		"userId":     user.UserID,
 		"userName":   user.UserName,
 		"nickName":   user.UserName,
-		"avatar":     user.Avatar,
+		"avatar":     avatar.ResolveForRead(user.Avatar),
 		"count":      user.Count,
 		"status":     user.Status,
 		"createTime": user.CreateTime,
@@ -136,6 +137,10 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 			return
 		}
 	}
+	normalizedAvatar := ""
+	if !avatar.IsBlank(req.Avatar) {
+		normalizedAvatar = avatar.NormalizeForWrite(req.Avatar)
+	}
 	switch {
 	case req.UserName == "" || len([]rune(req.UserName)) > 64:
 		fail(c, http.StatusBadRequest, "用户名格式错误：需为 1-64 个字符")
@@ -146,7 +151,7 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 	case len(req.Password) < 5 || len(req.Password) > 64:
 		fail(c, http.StatusBadRequest, "密码格式错误：长度需在 5 到 64 位之间")
 		return
-	case len(req.Avatar) > 255:
+	case len(normalizedAvatar) > 255:
 		fail(c, http.StatusBadRequest, "头像地址不能超过 255 个字符")
 		return
 	case len([]rune(req.Remark)) > 500:
@@ -166,8 +171,15 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "用户创建失败")
 		return
 	}
-	userID, err := repo.createAdmin(req.UserName, passwordHash, strings.TrimSpace(req.Avatar), status, req.Count, strings.TrimSpace(req.Remark))
+	avatarURL := normalizedAvatar
+	avatarWarning := ""
+	cleanupAvatar := func() {}
+	if avatarURL == "" {
+		avatarURL, avatarWarning, cleanupAvatar = avatar.ProvisionDefaultWithCleanup(c.Request.Context(), req.UserName)
+	}
+	userID, err := repo.createAdmin(req.UserName, passwordHash, avatarURL, status, req.Count, strings.TrimSpace(req.Remark))
 	if err != nil {
+		cleanupAvatar()
 		if strings.Contains(err.Error(), "duplicate key") {
 			fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
 			return
@@ -177,7 +189,11 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 	}
 	// 创建时可能直接带入上传数，必须让排行榜缓存失效，否则新用户不会出现。
 	s.invalidateDatumRank()
-	success(c, gin.H{"userId": userID, "userName": req.UserName, "status": status})
+	resp := gin.H{"userId": userID, "userName": req.UserName, "avatar": avatarURL, "status": status}
+	if avatarWarning != "" {
+		resp["avatarWarning"] = avatarWarning
+	}
+	success(c, resp)
 }
 
 // datumUserUpdateRequest merges partial edits: unprovided fields keep their
@@ -249,12 +265,12 @@ func (s *Store) datumUserUpdate(c *gin.Context) {
 		update.PasswordHash = &passwordHash
 	}
 	if req.Avatar != nil {
-		avatar := strings.TrimSpace(*req.Avatar)
-		if len(avatar) > 255 {
+		avatarVal := avatar.NormalizeForWrite(*req.Avatar)
+		if len(avatarVal) > 255 {
 			fail(c, http.StatusBadRequest, "头像地址不能超过 255 个字符")
 			return
 		}
-		update.Avatar = &avatar
+		update.Avatar = &avatarVal
 	}
 	if req.Count != nil {
 		if *req.Count < 0 {
@@ -289,8 +305,8 @@ func (s *Store) datumUserUpdate(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "用户更新失败")
 		return
 	}
-	// 封禁/解封与上传数都会改变排行榜成员或名次，失效排行哈希缓存（同上传链路）
-	if update.Status != nil || update.Count != nil {
+	// 封禁/解封、上传数、头像与昵称变更均会影响排行榜成员或展示，失效排行哈希缓存（同上传链路）
+	if update.Status != nil || update.Count != nil || update.Avatar != nil || update.UserName != nil {
 		s.invalidateDatumRank()
 	}
 	success(c, true)

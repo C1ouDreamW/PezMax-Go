@@ -149,7 +149,7 @@ func (h *handler) create(c *gin.Context) {
 		httpx.Fail(c, http.StatusBadRequest, message)
 		return
 	}
-	item, err := h.repo.create(payload)
+	item, err := h.repo.create(c.Request.Context(), payload)
 	if err != nil {
 		respondPlatformUserError(c, err)
 		return

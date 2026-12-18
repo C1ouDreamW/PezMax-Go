@@ -3,6 +3,7 @@
 package platform_user
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -123,7 +125,7 @@ func (r *repository) mustFind(id int64) (PlatformUser, error) {
 	return item, nil
 }
 
-func (r *repository) create(payload PlatformUserPayload) (PlatformUser, error) {
+func (r *repository) create(ctx context.Context, payload PlatformUserPayload) (PlatformUser, error) {
 	userName := strings.TrimSpace(payload.UserName)
 	if userName == "" {
 		return PlatformUser{}, fmt.Errorf("%w: 用户名不能为空", errPlatformUserInvalid)
@@ -136,6 +138,13 @@ func (r *repository) create(payload PlatformUserPayload) (PlatformUser, error) {
 	if err != nil {
 		return PlatformUser{}, err
 	}
+	normalizedAvatar := ""
+	if !avatar.IsBlank(payload.Avatar) {
+		normalizedAvatar = avatar.NormalizeForWrite(payload.Avatar)
+		if len(normalizedAvatar) > 255 {
+			return PlatformUser{}, fmt.Errorf("%w: 头像地址不能超过 255 个字符", errPlatformUserInvalid)
+		}
+	}
 	exists, err := r.userNameExists(userName, 0)
 	if err != nil {
 		return PlatformUser{}, err
@@ -143,14 +152,27 @@ func (r *repository) create(payload PlatformUserPayload) (PlatformUser, error) {
 	if exists {
 		return PlatformUser{}, errPlatformUserDuplicate
 	}
-	rows, err := r.conn.Query(`INSERT INTO public.ptmj_user (user_name, password, avatar, count, status, creat_by, create_time, update_by, update_time, remark) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING user_id`, userName, passwordHash, payload.Avatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark)
+	avatarURL := normalizedAvatar
+	avatarWarning := ""
+	cleanupAvatar := func() {}
+	if avatarURL == "" {
+		avatarURL, avatarWarning, cleanupAvatar = avatar.ProvisionDefaultWithCleanup(ctx, userName)
+	}
+	rows, err := r.conn.Query(`INSERT INTO public.ptmj_user (user_name, password, avatar, count, status, creat_by, create_time, update_by, update_time, remark) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING user_id`, userName, passwordHash, avatarURL, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark)
 	if err != nil {
+		cleanupAvatar()
 		return PlatformUser{}, fmt.Errorf("create platform_user: %w", err)
 	}
 	if len(rows) == 0 {
+		cleanupAvatar()
 		return PlatformUser{}, errors.New("create platform_user: insert returned no user_id")
 	}
-	return r.mustFind(toInt64(rows[0]["user_id"]))
+	created, err := r.mustFind(toInt64(rows[0]["user_id"]))
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	created.AvatarWarning = avatarWarning
+	return created, nil
 }
 
 // findStoredPasswordHash 仅供敏感写路径内部判断是否需要覆盖密码，不得进入响应结构。
@@ -212,14 +234,18 @@ func (r *repository) update(id int64, payload PlatformUserPayload) (PlatformUser
 	if err != nil {
 		return PlatformUser{}, err
 	}
+	normalizedAvatar := avatar.NormalizeForWrite(payload.Avatar)
+	if len(normalizedAvatar) > 255 {
+		return PlatformUser{}, fmt.Errorf("%w: 头像地址不能超过 255 个字符", errPlatformUserInvalid)
+	}
 
 	var result interface {
 		RowsAffected() (int64, error)
 	}
 	if updatePassword {
-		result, err = r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, password = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, userName, passwordHash, payload.Avatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
+		result, err = r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, password = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, userName, passwordHash, normalizedAvatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
 	} else {
-		result, err = r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, userName, payload.Avatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
+		result, err = r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, userName, normalizedAvatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
 	}
 	if err != nil {
 		return PlatformUser{}, fmt.Errorf("update platform_user %d: %w", id, err)
@@ -291,7 +317,7 @@ func mapPlatformUser(row map[string]interface{}) PlatformUser {
 	return PlatformUser{
 		UserId:     toInt64(row["user_id"]),
 		UserName:   toString(row["user_name"]),
-		Avatar:     toString(row["avatar"]),
+		Avatar:     avatar.ResolveForRead(toString(row["avatar"])),
 		Count:      toInt64(row["count"]),
 		Status:     toString(row["status"]),
 		CreatBy:    toString(row["creat_by"]),
