@@ -140,10 +140,17 @@
             />
           </template>
           <template v-else-if="column.key === 'avatar'">
-            <a-typography-text
-              :content="record.avatar ?? '-'"
-              :ellipsis="{ tooltip: record.avatar ?? '-' }"
-            />
+            <div v-if="(record.avatar || '').trim()" class="avatar-cell">
+              <a-button
+                type="link"
+                size="small"
+                class="avatar-preview-btn"
+                @click="openAvatarPreview(record)"
+              >
+                <EyeOutlined />预览
+              </a-button>
+            </div>
+            <span v-else class="avatar-empty-placeholder">-</span>
           </template>
           <template v-else-if="column.key === 'count'">
             <a-typography-text
@@ -263,10 +270,13 @@
             @change="markDirty"
           />
         </a-form-item>
-        <a-form-item name="avatar" label="Avatar">
+        <a-form-item
+          name="avatar"
+          :label="editingId === null ? 'Avatar（留空自动生成默认头像）' : 'Avatar'"
+        >
           <a-input
             v-model:value="formState.avatar"
-            placeholder="请输入Avatar"
+            :placeholder="editingId === null ? '留空自动生成默认头像并写入 MinIO' : '请输入Avatar'"
             @change="markDirty"
           />
         </a-form-item>
@@ -368,6 +378,29 @@
         </a-form-item>
       </a-form>
     </a-modal>
+    <a-modal
+      :open="previewOpen"
+      :title="`头像预览 · ${previewUserName || '未知用户'}`"
+      :footer="null"
+      :destroy-on-close="true"
+      width="420px"
+      @cancel="closeAvatarPreview"
+    >
+      <div class="avatar-preview-box">
+        <img
+          v-if="previewUrl && !previewFailed"
+          :src="previewUrl"
+          :alt="previewUserName || 'avatar'"
+          class="avatar-preview-img"
+          loading="lazy"
+          @error="onPreviewError"
+        />
+        <div v-else class="avatar-preview-fallback">
+          <div class="avatar-preview-initial">{{ previewInitial }}</div>
+          <p class="avatar-preview-tip">头像加载失败或未设置</p>
+        </div>
+      </div>
+    </a-modal>
   </div>
 </template>
 
@@ -376,6 +409,7 @@ import {
   ClearOutlined,
   DeleteOutlined,
   EditOutlined,
+  EyeOutlined,
   LockOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -673,8 +707,11 @@ async function submit() {
       remark: formState.remark,
     } as PlatformUserPayload;
     if (editingId.value === null) {
-      await createPlatformUser(payload);
+      const created = await createPlatformUser(payload);
       message.success('新增成功');
+      if (created?.avatarWarning) {
+        message.warning(created.avatarWarning);
+      }
     } else {
       await updatePlatformUser(editingId.value, payload);
       message.success('修改成功');
@@ -774,8 +811,92 @@ async function submitPassword() {
   }
 }
 
+const previewOpen = ref(false);
+const previewUserName = ref('');
+const previewUrl = ref('');
+const previewFailed = ref(false);
+
+const previewInitial = computed(() => {
+  const name = previewUserName.value.trim();
+  return name ? name.slice(0, 1).toUpperCase() : 'U';
+});
+
+function openAvatarPreview(record: PlatformUser) {
+  previewUserName.value = record.userName || '';
+  previewUrl.value = (record.avatar || '').trim();
+  previewFailed.value = !previewUrl.value;
+  previewOpen.value = true;
+}
+
+function closeAvatarPreview() {
+  previewOpen.value = false;
+  previewUrl.value = '';
+  previewFailed.value = false;
+}
+
+function onPreviewError() {
+  previewFailed.value = true;
+}
+
 onMounted(() => {
   void loadStatusDictionary();
   void fetchList();
 });
 </script>
+
+<style scoped>
+.avatar-cell {
+  display: inline-flex;
+  align-items: center;
+}
+
+.avatar-preview-btn {
+  padding-inline: 0;
+}
+
+.avatar-empty-placeholder {
+  color: #9ca3af;
+}
+
+.avatar-preview-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  padding: 12px 0;
+}
+
+.avatar-preview-img {
+  max-width: 240px;
+  max-height: 240px;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.avatar-preview-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.avatar-preview-initial {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: #e5e7eb;
+  color: #374151;
+  font-size: 36px;
+  font-weight: 600;
+}
+
+.avatar-preview-tip {
+  margin: 0;
+  color: #6b7280;
+  font-size: 13px;
+}
+</style>
