@@ -31,6 +31,7 @@ func registerDatumRoutes(r *gin.Engine, s *Store) {
 	s.registerDatumNotificationRoutes(r, datum)
 	s.registerDatumEbookRoutes(datum)
 	s.registerDatumKnowledgeRoutes(datum)
+	s.registerAssistantRoutes(datum, s.assistantCore, s.assistantRunner, assistantEnabled())
 }
 
 // datumCaptchaImage implements GET /datum/user/captchaImage: the payload

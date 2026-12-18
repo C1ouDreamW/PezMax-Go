@@ -3,8 +3,11 @@ package kadmin
 import (
 	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/assistant"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/generated"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/codegen"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
@@ -24,29 +27,33 @@ const (
 )
 
 type Store struct {
-	conn           db.Connection
-	configMu       sync.Mutex
-	menuMutationMu sync.Mutex
-	datumStateMu   sync.Mutex
-	auth           *authService
-	security       *securityService
-	datum          *datumIdentity
+	conn            db.Connection
+	configMu        sync.Mutex
+	menuMutationMu  sync.Mutex
+	datumStateMu    sync.Mutex
+	auth            *authService
+	security        *securityService
+	datum           *datumIdentity
+	audit           *businessAuditRecorder
+	jobs            *jobs.Manager
+	loginLogs       *loginlogs.Manager
+	monitor         *monitor.Manager
+	loadRank        *loadrank.Sampler
+	datumConverter  *convert.Converter
+	converterOnce   sync.Once
+	assistantCore   *assistant.Store
+	assistantRunner assistantRunner
+	assistantClose  func()
+}
+
+type Runtime struct {
 	audit          *businessAuditRecorder
 	jobs           *jobs.Manager
 	loginLogs      *loginlogs.Manager
 	monitor        *monitor.Manager
 	loadRank       *loadrank.Sampler
-	datumConverter *convert.Converter
-	converterOnce  sync.Once
-}
-
-type Runtime struct {
-	audit       *businessAuditRecorder
-	jobs        *jobs.Manager
-	loginLogs   *loginlogs.Manager
-	monitor     *monitor.Manager
-	loadRank    *loadrank.Sampler
-	datumStates *datumStateWarmer
+	datumStates    *datumStateWarmer
+	assistantClose func()
 }
 
 func (r *Runtime) Close() {
@@ -64,6 +71,9 @@ func (r *Runtime) Close() {
 	}
 	if r.loadRank != nil {
 		r.loadRank.Close()
+	}
+	if r.assistantClose != nil {
+		r.assistantClose()
 	}
 	if r.jobs != nil {
 		r.jobs.Close()
@@ -89,11 +99,25 @@ func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	}
 	s.security = newSecurityService(s.auth)
 	s.datum = newDatumIdentity(s.auth.keyPrefix+":datum", s.auth.redis, datumSessionTTL())
-	// Business tables heal at startup so the datum handlers (and any
-	// migrated database) always find the fourteen ptmj_* tables ready.
+	// Legacy DDL stays in datum; its composition also prepares assistant storage.
 	if err := datum.EnsureSchema(s.conn); err != nil {
 		return nil, fmt.Errorf("初始化 datum 业务表失败: %w", err)
 	}
+	if assistantEnabled() {
+		if err := assistant.EnsureSchema(s.conn); err != nil {
+			return nil, fmt.Errorf("初始化助手数据表失败: %w", err)
+		}
+	}
+	var assistantOptions []assistant.Option
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("KADMIN_ASSISTANT_ALLOW_LOOPBACK")), "true") {
+		assistantOptions = append(assistantOptions, assistant.WithAllowLoopback())
+	}
+	core, err := assistant.NewStore(s.conn, assistantOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("初始化助手存储失败: %w", err)
+	}
+	s.assistantCore = core
+	s.assistantRunner, s.assistantClose = newAssistantRuntime(s.assistantCore)
 	if err := s.syncDefaultPermissions(); err != nil {
 		return nil, fmt.Errorf("同步默认权限失败: %w", err)
 	}
@@ -173,6 +197,7 @@ func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	return &Runtime{
 		audit: s.audit, jobs: manager, loginLogs: loginLogManager,
 		monitor: monitorManager, loadRank: loadRankSampler, datumStates: datumStates,
+		assistantClose: s.assistantClose,
 	}, nil
 }
 

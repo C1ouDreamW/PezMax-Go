@@ -23,7 +23,7 @@ import {
 
 // Execute the real SFC event handlers and lifecycle, without model credentials
 // or network access. Ant's visual internals are covered by the production build.
-async function mountAssistant(name, props = {}, imports = {}) {
+export async function mountAssistant(name, props = {}, imports = {}, options = {}) {
     const context = createContext({ console })
     const filename = new URL(`../src/renderer/components/assistant/${name}.vue`, import.meta.url)
     const { descriptor } = parse(await readFile(filename, 'utf8'), { filename: filename.pathname })
@@ -40,12 +40,14 @@ async function mountAssistant(name, props = {}, imports = {}) {
         'Input',
         'InputPassword',
         'InputNumber',
+        'Menu',
+        'MenuItem',
         'Select',
         'Modal',
         'Popconfirm',
         'Spin',
         'Tag',
-        'Textarea'
+        'Textarea', 'Dropdown'
     ]
     const iconNames = [
         'ArrowLeftOutlined',
@@ -66,7 +68,10 @@ async function mountAssistant(name, props = {}, imports = {}) {
         'SafetyCertificateOutlined',
         'SearchOutlined',
         'SettingOutlined',
-        'StopOutlined'
+        'StopOutlined',
+        'ProfileOutlined', 'ReadOutlined', 'MessageOutlined', 'UserOutlined',
+        'MenuFoldOutlined', 'MenuUnfoldOutlined', 'MoreOutlined', 'EditOutlined',
+        'CheckCircleOutlined', 'InfoCircleOutlined', 'SendOutlined'
     ]
     const exports = {
         vue: Vue,
@@ -74,6 +79,11 @@ async function mountAssistant(name, props = {}, imports = {}) {
         '@ant-design/icons-vue': Object.fromEntries(iconNames.map((name) => [name, {}])),
         './AssistantSettings.vue': { default: {} },
         './AssistantTheme.vue': { default: {} },
+        '@/utils/assistant-dlc-session.mjs': await import('../src/renderer/utils/assistant-dlc-session.mjs'),
+        '@/utils/assistant-dlc-session': await import('../src/renderer/utils/assistant-dlc-session.mjs'),
+        '@/utils/assistant-dlc-i18n.mjs': await import('../src/renderer/utils/assistant-dlc-i18n.mjs'),
+        '@/utils/assistant-dlc-i18n': await import('../src/renderer/utils/assistant-dlc-i18n.mjs'),
+        '@/api/assistantDlc': { assistantDlcApi: options.api, assistantErrorCode: (error) => error?.code || '' },
         '@/utils/assistant-session.mjs': { createAssistantSession, createAssistantState },
         '@/utils/upload-assistant-session.mjs': {
             createUploadAssistantSession,

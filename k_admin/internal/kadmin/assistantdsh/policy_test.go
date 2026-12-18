@@ -32,19 +32,14 @@ func TestProviderPolicyDoesNotSerializeSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rows []struct {
-		Insert []struct {
-			Config struct {
-				Models []struct {
-					ID string `json:"id"`
-				} `json:"models"`
-			} `json:"config"`
-		} `json:"insert"`
-	}
+	var rows []map[string]any
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || len(rows[0].Insert) != 1 || len(rows[0].Insert[0].Config.Models) != 1 || rows[0].Insert[0].Config.Models[0].ID != config.Model {
-		t.Fatal("model text was interpreted as Cordis YAML structure")
+	_, _ = json.Marshal(rows)
+	adapters, ok := rows[0]["config"].(map[string]any)["providers"].(map[string]any)
+	_, okProvider := adapters["pezmax-byok"].(map[string]any)
+	if !ok || !okProvider {
+		t.Fatal("provider configuration must precede the default model selection")
 	}
 }

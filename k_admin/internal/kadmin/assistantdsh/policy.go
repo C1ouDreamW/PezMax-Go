@@ -54,20 +54,21 @@ func ProviderPolicy(input ProviderConfig) ([]byte, error) {
 	if input.ContextWindow < 1 || input.ContextWindow > 1000000 || input.MaxTokens < 1 || input.MaxTokens > 65536 || input.MaxTokens > input.ContextWindow {
 		return nil, fmt.Errorf("model limits are invalid")
 	}
-	rows := []map[string]any{{
-		"insert": []map[string]any{{
-			"id":   "llm-pi-ai-pezmax-byok",
-			"name": "@deepseek-ai/dsh-llm-pi-ai/provider",
-			"config": map[string]any{
-				"provider":  input.Provider,
-				"api":       "openai-completions",
-				"baseURL":   input.BaseURL,
-				"apiKeyEnv": input.APIKeyEnv,
-				"models": []map[string]any{{
-					"id": input.Model, "contextWindow": input.ContextWindow, "maxTokens": input.MaxTokens,
-				}},
-			},
+	provider := map[string]any{
+		"displayName": "PezMax BYOK", "apiKeyEnv": input.APIKeyEnv,
+		"api": "openai-completions", "baseURL": input.BaseURL,
+		"models": []map[string]any{{
+			"id": input.Model, "name": input.Model,
+			"contextWindow": input.ContextWindow, "maxTokens": input.MaxTokens,
+			"reasoningEfforts": false,
 		}},
-	}}
+	}
+	rows := []map[string]any{
+		{"id": "llm-pi-ai", "config": map[string]any{"providers": map[string]any{input.Provider: provider}}},
+		{"insert": []map[string]any{{
+			"id": "agent-default-model", "name": "@deepseek-ai/dsh-agent-default-model",
+			"config": map[string]string{"provider": input.Provider, "model": input.Model},
+		}}},
+	}
 	return json.MarshalIndent(rows, "", "  ")
 }

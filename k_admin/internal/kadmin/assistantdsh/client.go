@@ -17,7 +17,7 @@ import (
 )
 
 const maxFrameBytes = 8 * 1024 * 1024
-const PinnedDSHVersion = "0.3.0-rc.2"
+const PinnedDSHVersion = "0.3.0-rc.4"
 
 // Config identifies one isolated runtime. The CLI and patch versions are
 // deployment-owned, never inferred from the receiver's own DSH profile.
@@ -46,13 +46,20 @@ type Runtime struct {
 	callMu  sync.Mutex
 	pending sync.Map
 	nextID  atomic.Uint64
-	done    chan error
+	done    chan struct{}
+	exitErr error
 	once    sync.Once
 }
 
 type rpcResult struct {
 	result json.RawMessage
 	err    error
+}
+
+// SetNotificationHandler is installed before the worker starts a turn. The
+// single reader goroutine keeps each event's write ordering.
+func (r *Runtime) SetNotificationHandler(handler func([]byte) error) {
+	r.OnNotification = handler
 }
 
 type rpcFrame struct {
@@ -76,7 +83,7 @@ func (c Config) validate() error {
 			return errors.New("DSH patch requires an absolute path")
 		}
 	}
-	if c.Profile != "" && c.Profile != "sdk-minimal" && c.Profile != "sdk-preset" {
+	if c.Profile != "" && c.Profile != "sdk-minimal" {
 		return errors.New("unsupported DSH profile")
 	}
 	for key, value := range c.Environment {
@@ -111,7 +118,7 @@ func Start(config Config) (*Runtime, error) {
 	for _, patch := range config.PatchPaths {
 		arguments = append(arguments, "--patch", patch)
 	}
-	runtime := &Runtime{config: config, done: make(chan error, 1)}
+	runtime := &Runtime{config: config, done: make(chan struct{})}
 	runtime.cmd = exec.Command(config.NodePath, arguments...)
 	runtime.cmd.Dir = config.Workspace
 	runtime.cmd.Env = runtime.environment()
@@ -132,8 +139,14 @@ func Start(config Config) (*Runtime, error) {
 	}
 	go runtime.read(stdout)
 	go io.Copy(io.Discard, stderr) // Never expose arbitrary provider diagnostics.
-	go func() { runtime.done <- runtime.cmd.Wait() }()
+	go func() { runtime.exitErr = runtime.cmd.Wait(); close(runtime.done) }()
 	return runtime, nil
+}
+
+// ProvisionEnvironment is the same scrubbed environment used for the worker;
+// it never exposes the controller's profile, tokens or provider credentials.
+func ProvisionEnvironment(home string) []string {
+	return (&Runtime{config: Config{Home: home}}).environment()
 }
 
 func (r *Runtime) environment() []string {
@@ -164,7 +177,11 @@ func VerifyDSHVersion(cliPath string) error {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	}
-	if json.Unmarshal(contents, &manifest) != nil || manifest.Name != "@deepseek-ai/dsh" || manifest.Version != PinnedDSHVersion {
+	if err := json.Unmarshal(contents, &manifest); err != nil {
+		return errors.New("DSH runtime does not match the pinned version")
+	}
+	knownPackage := manifest.Name == "@deepseek-ai/dsh" || manifest.Name == "@deepseek-ai/dsh-desktop-host"
+	if !knownPackage || manifest.Version != PinnedDSHVersion {
 		return errors.New("DSH runtime does not match the pinned version")
 	}
 	return nil
@@ -310,13 +327,19 @@ func (r *Runtime) Close(ctx context.Context) error {
 	closeErr := r.call(ctx, "shutdown", nil, nil)
 	r.once.Do(func() { _ = r.stdin.Close() })
 	select {
-	case err := <-r.done:
+	case <-r.done:
 		if closeErr != nil {
 			return closeErr
 		}
-		return err
+		return r.exitErr
 	case <-ctx.Done():
-		_ = r.cmd.Process.Kill()
+		if processErr := r.cmd.Process.Kill(); processErr != nil && !errors.Is(processErr, os.ErrProcessDone) {
+			return processErr
+		}
+		select {
+		case <-r.done:
+		case <-time.After(5 * time.Second):
+		}
 		return ctx.Err()
 	}
 }
@@ -325,10 +348,17 @@ func (r *Runtime) Interrupt() error {
 	r.once.Do(func() { _ = r.stdin.Close() })
 	var err error
 	if r.cmd != nil && r.cmd.Process != nil {
-		err = r.cmd.Process.Kill()
+		killErr := r.cmd.Process.Kill()
+		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			err = killErr
+		}
 	}
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
-	<-r.done
-	return err
+	select {
+	case <-r.done:
+		return err
+	case <-timer.C:
+		return errors.New("DSH worker did not exit after interruption")
+	}
 }

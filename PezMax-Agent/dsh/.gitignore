@@ -1,0 +1,4 @@
+node_modules/
+.smoke-tmp/
+.probe-home/
+*.log

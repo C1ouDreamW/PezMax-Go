@@ -1,0 +1,27 @@
+{
+  "name": "@pezmax/dsh-study",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PezMax read-only study catalog preset and SDK event projection for DSH 0.3.0-rc.4.",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dependencies": {},
+  "exports": {
+    ".": "./src/plugin.js",
+    "./config": "./src/config.js",
+    "./catalog": "./src/catalog.js",
+    "./projection": "./src/projection.js"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "src",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

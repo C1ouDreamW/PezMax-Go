@@ -1,0 +1,54 @@
+# PezMax study preset compatible with DSH ^0.3.0-rc.4.
+# Only the read-only catalog tool, persona/time/profile context, and compaction
+# are mounted. Each Agent composed under this preset gets search_resources in
+# its own scoped context plus an allow-empty restriction that masks all inherited
+# host tools while keeping that own read-only registration callable.
+- insert:
+    - id: agent-preset-registry
+      name: '@deepseek-ai/dsh-agent-preset-registry'
+      config:
+        default: pezmax-study
+
+    - id: preset-pezmax-study
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pezmax-study
+        name: PezMax Study
+        description: Read-only PezMax learning catalog assistant with no shell, filesystem, web fetch, workflow, subagent, schedule, or goal tools.
+        order: 20
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              includeRuntimeContext: true
+              prefix: |-
+                你是 PezMax 学习助手。仅在需要检索已上架资料目录时调用 search_resources；该工具只返回真实目录元数据，不读取文件正文。不要编造资源，不要声称做过 OCR、读取正文、出题或生成文档；检索失败或部分结果要如实说明，回答保持简洁并以学习建议和目录信息为界。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+            config:
+              timeZone: Asia/Shanghai
+              refreshIntervalMs: 600000
+          - id: study-tools
+            name: '@pezmax/dsh-study'
+            config:
+              configEnv: PEZMAX_DSH_CONFIG
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.7
+                  headroomTokens: 1024
+                  retainRatio: 0.16
+                  maxTokens: 512
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

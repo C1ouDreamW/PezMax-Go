@@ -382,3 +382,76 @@ CREATE INDEX IF NOT EXISTS idx_ebook_id        ON ptmj_ebook_report (ebook_id);
 CREATE INDEX IF NOT EXISTS idx_ebr_user_id     ON ptmj_ebook_report (user_id);
 CREATE INDEX IF NOT EXISTS idx_ebr_result      ON ptmj_ebook_report (result);
 CREATE INDEX IF NOT EXISTS idx_ebr_create_time ON ptmj_ebook_report (create_time);
+
+-- Assistant DLC：新增助手自有表，不修改上面的既有业务表。
+CREATE TABLE IF NOT EXISTS ptmj_assistant_profile (
+    user_id bigint PRIMARY KEY,
+    major varchar(80) NOT NULL DEFAULT '',
+    grade varchar(40) NOT NULL DEFAULT '',
+    subjects text NOT NULL DEFAULT '[]',
+    goal varchar(500) NOT NULL DEFAULT '',
+    preferences text NOT NULL DEFAULT '{}',
+    revision bigint NOT NULL DEFAULT 0,
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE ptmj_assistant_conversation ADD COLUMN IF NOT EXISTS workspace varchar(80) NOT NULL DEFAULT 'global';
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_conversation (
+    id varchar(64) PRIMARY KEY,
+    user_id bigint NOT NULL,
+    title varchar(120) NOT NULL DEFAULT '新会话',
+    workspace varchar(80) NOT NULL DEFAULT 'global',
+    state varchar(16) NOT NULL DEFAULT 'idle',
+    version bigint NOT NULL DEFAULT 1,
+    generation bigint NOT NULL DEFAULT 0,
+    last_seq bigint NOT NULL DEFAULT 0,
+    active_request_id varchar(128),
+    active_generation bigint,
+    dsh_session_id varchar(64) NOT NULL DEFAULT '',
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_assistant_conversation_state CHECK (state IN ('idle', 'running', 'archived'))
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_conversation_owner
+    ON ptmj_assistant_conversation (user_id, state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_request (
+    conversation_id varchar(64) NOT NULL,
+    request_id varchar(128) NOT NULL,
+    user_id bigint NOT NULL,
+    input_digest char(64) NOT NULL,
+    generation bigint NOT NULL,
+    accepted_version bigint NOT NULL DEFAULT 0,
+    state varchar(16) NOT NULL DEFAULT 'accepted',
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (conversation_id, request_id),
+    CONSTRAINT ck_assistant_request_state CHECK (state IN ('accepted', 'completed', 'failed', 'stopped'))
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_request_owner
+    ON ptmj_assistant_request (user_id, conversation_id);
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_event (
+    conversation_id varchar(64) NOT NULL,
+    seq bigint NOT NULL,
+    source_event_id varchar(128) NOT NULL,
+    kind varchar(16) NOT NULL,
+    payload text NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (conversation_id, seq),
+    CONSTRAINT uk_assistant_event_source UNIQUE (conversation_id, source_event_id),
+    CONSTRAINT ck_assistant_event_kind CHECK (kind IN ('message', 'progress', 'turn'))
+);
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_model (
+    user_id bigint PRIMARY KEY,
+    base_url varchar(512) NOT NULL DEFAULT '',
+    model varchar(128) NOT NULL DEFAULT '',
+    api_key_ciphertext text,
+    api_key_nonce varchar(64),
+    remember boolean NOT NULL DEFAULT FALSE,
+    major_preference varchar(80) NOT NULL DEFAULT '',
+    grade_preference varchar(40) NOT NULL DEFAULT '',
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
