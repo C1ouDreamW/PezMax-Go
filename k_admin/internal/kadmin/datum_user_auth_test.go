@@ -279,12 +279,23 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		return nil, nil
 	case strings.Contains(query, "FROM ptmj_report WHERE file_id = ? AND user_id = ?"):
-		// FindByFileAndReporter：必须同时按文件与举报人过滤，否则会被误判重复举报。
+		// FindByFileAndReporter：按文件+举报人+（可选）pending 过滤；已结案历史不阻断新举报。
 		rows := []map[string]interface{}{}
+		pendingOnly := strings.Contains(query, "result = '0'")
 		for _, report := range f.reports {
-			if toDatumInt64(report["file_id"]) == toDatumInt64(args[0]) && toDatumInt64(report["user_id"]) == toDatumInt64(args[1]) {
-				rows = append(rows, report)
+			if toDatumInt64(report["file_id"]) != toDatumInt64(args[0]) || toDatumInt64(report["user_id"]) != toDatumInt64(args[1]) {
+				continue
 			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			rows = append(rows, report)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "LIMIT 1") && len(rows) > 1 {
+			rows = rows[:1]
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_report WHERE file_id = ?") && strings.Contains(query, "result = '0'"):
@@ -309,6 +320,26 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			if report["file_id"] == toDatumInt64(args[0]) {
 				rows = append(rows, report)
 			}
+		}
+		return rows, nil
+	case strings.Contains(query, "FROM ptmj_report WHERE result = ?"):
+		want := toDatumString(args[0])
+		rows := []map[string]interface{}{}
+		for _, report := range f.reports {
+			if toDatumString(report["result"]) == want {
+				rows = append(rows, report)
+			}
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "count(*)") {
+			return []map[string]interface{}{{"count": int64(len(rows))}}, nil
+		}
+		if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+			size := toDatumInt64(args[len(args)-2])
+			offset := toDatumInt64(args[len(args)-1])
+			rows = paginateFakeRows(rows, offset, size)
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_report rp") && strings.Contains(query, "count(*)"):
@@ -346,12 +377,59 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			}
 		}
 		return nil, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE bookmark_id = ? AND user_id = ?"):
+		rows := []map[string]interface{}{}
+		pendingOnly := strings.Contains(query, "result = '0'")
+		for _, report := range f.bookmarkReports {
+			if toDatumInt64(report["bookmark_id"]) != toDatumInt64(args[0]) || toDatumInt64(report["user_id"]) != toDatumInt64(args[1]) {
+				continue
+			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			rows = append(rows, report)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "LIMIT 1") && len(rows) > 1 {
+			rows = rows[:1]
+		}
+		return rows, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE bookmark_id = ? AND result = '0'") && strings.Contains(query, "count(*)"):
+		total := int64(0)
+		for _, report := range f.bookmarkReports {
+			if toDatumInt64(report["bookmark_id"]) == toDatumInt64(args[0]) && toDatumString(report["result"]) == "0" {
+				total++
+			}
+		}
+		return []map[string]interface{}{{"count": total}}, nil
 	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE bookmark_id = ?"):
 		rows := []map[string]interface{}{}
 		for _, report := range f.bookmarkReports {
 			if report["bookmark_id"] == toDatumInt64(args[0]) {
 				rows = append(rows, report)
 			}
+		}
+		return rows, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE result = ?"):
+		want := toDatumString(args[0])
+		rows := []map[string]interface{}{}
+		for _, report := range f.bookmarkReports {
+			if toDatumString(report["result"]) == want {
+				rows = append(rows, report)
+			}
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "count(*)") {
+			return []map[string]interface{}{{"count": int64(len(rows))}}, nil
+		}
+		if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+			size := toDatumInt64(args[len(args)-2])
+			offset := toDatumInt64(args[len(args)-1])
+			rows = paginateFakeRows(rows, offset, size)
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_bookmark_report rp") && strings.Contains(query, "count(*)"):
@@ -382,9 +460,13 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_notification") && strings.Contains(query, "display_mode = '0'"):
-		return f.notificationRows("0"), nil
+		visUserID := int64(0)
+		if strings.Contains(query, "(notify_type <> '4' OR upload_user_id = ?)") && len(args) > 0 {
+			visUserID = toDatumInt64(args[len(args)-1])
+		}
+		return f.notificationRowsForDisplay("0", visUserID), nil
 	case strings.Contains(query, "FROM ptmj_notification") && strings.Contains(query, "display_mode = '1'"):
-		return f.notificationRows("1"), nil
+		return f.notificationRowsForDisplay("1", 0), nil
 	case strings.Contains(query, "FROM ptmj_notification WHERE notify_id = ?"):
 		for _, notification := range f.notifications {
 			if notification["notify_id"] == toDatumInt64(args[0]) {
@@ -393,26 +475,9 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		return nil, nil
 	case strings.Contains(query, "FROM ptmj_notification") && strings.Contains(query, "count(*)") && !strings.Contains(query, "WHERE notify_id"):
-		total := int64(len(f.notifications))
-		if strings.Contains(query, "notify_type = ?") && len(args) > 0 {
-			want := toDatumString(args[0])
-			total = 0
-			for _, notification := range f.notifications {
-				if toDatumString(notification["notify_type"]) == want {
-					total++
-				}
-			}
-		}
-		return []map[string]interface{}{{"count": total}}, nil
+		return []map[string]interface{}{{"count": int64(len(f.matchNotificationList(query, args)))}}, nil
 	case strings.Contains(query, "FROM ptmj_notification"):
-		rows := []map[string]interface{}{}
-		for _, notification := range f.notifications {
-			if strings.Contains(query, "notify_type = ?") && toDatumString(notification["notify_type"]) != toDatumString(args[0]) {
-				continue
-			}
-			rows = append(rows, notification)
-		}
-		return rows, nil
+		return f.matchNotificationList(query, args), nil
 	case strings.Contains(query, "FROM ptmj_file_download WHERE download_id = ?") || strings.Contains(query, "FROM ptmj_file_download WHERE download_id"):
 		for _, record := range f.downloads {
 			if record["download_id"] == toDatumInt64(args[0]) {
@@ -420,36 +485,12 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			}
 		}
 		return nil, nil
-	case strings.Contains(query, "FROM ptmj_file_download d") && strings.Contains(query, "count(*)"):
-		total := int64(0)
-		for _, record := range f.downloads {
-			if record["user_id"] == toDatumInt64(args[0]) {
-				total++
-			}
-		}
-		return []map[string]interface{}{{"count": total}}, nil
+	case strings.Contains(query, "count(DISTINCT file_id)") && strings.Contains(query, "FROM ptmj_file_download WHERE user_id"):
+		return []map[string]interface{}{{"count": f.downloadDistinctFileCount(toDatumInt64(args[0]))}}, nil
+	case strings.Contains(query, "FROM ptmj_file_download d") && (strings.Contains(query, "count(*)") || strings.Contains(query, "count(DISTINCT")):
+		return []map[string]interface{}{{"count": f.downloadDistinctFileCount(toDatumInt64(args[0]))}}, nil
 	case strings.Contains(query, "FROM ptmj_file_download d"):
-		rows := []map[string]interface{}{}
-		for _, record := range f.downloads {
-			if record["user_id"] != toDatumInt64(args[0]) {
-				continue
-			}
-			row := map[string]interface{}{}
-			for key, value := range record {
-				row[key] = value
-			}
-			for _, file := range f.files {
-				if file["file_id"] == record["file_id"] {
-					for key, value := range file {
-						if _, exists := row[key]; !exists {
-							row[key] = value
-						}
-					}
-				}
-			}
-			rows = append(rows, row)
-		}
-		return rows, nil
+		return f.downloadJoinedRows(query, args), nil
 	case strings.Contains(query, "SELECT 1 FROM ptmj_file_favorite WHERE"):
 		pair := [2]int64{toDatumInt64(args[0]), toDatumInt64(args[1])}
 		for _, existing := range f.fileFavs {
@@ -481,6 +522,31 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		return rows, nil
 	case strings.Contains(query, "SELECT count(*) AS count FROM ptmj_bookmark_favorite") && !strings.Contains(query, "WHERE"):
 		return []map[string]interface{}{{"count": int64(len(f.bookmarkFavs))}}, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_favorite bf") && strings.Contains(query, "count(*)"):
+		total := int64(0)
+		for pair := range f.bookmarkFavs {
+			if pair[1] == toDatumInt64(args[0]) {
+				total++
+			}
+		}
+		return []map[string]interface{}{{"count": total}}, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_favorite bf"):
+		rows := []map[string]interface{}{}
+		for pair := range f.bookmarkFavs {
+			if pair[1] != toDatumInt64(args[0]) {
+				continue
+			}
+			rows = append(rows, map[string]interface{}{"bookmark_id": pair[0], "user_id": pair[1]})
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["bookmark_id"]) > toDatumInt64(rows[j]["bookmark_id"])
+		})
+		if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+			size := toDatumInt64(args[len(args)-2])
+			offset := toDatumInt64(args[len(args)-1])
+			rows = paginateFakeRows(rows, offset, size)
+		}
+		return rows, nil
 	case strings.Contains(query, "SELECT bookmark_id, user_id FROM ptmj_bookmark_favorite"):
 		rows := []map[string]interface{}{}
 		for pair := range f.bookmarkFavs {
@@ -916,11 +982,18 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 			}
 		}
 	case strings.Contains(query, "INSERT INTO ptmj_file_download"):
+		fileID, userID := toDatumInt64(args[0]), toDatumInt64(args[1])
+		for _, record := range f.downloads {
+			if toDatumInt64(record["file_id"]) == fileID && toDatumInt64(record["user_id"]) == userID {
+				return fakeDatumResult{rows: 0}, nil
+			}
+		}
 		f.nextDownloadID++
 		f.downloads = append(f.downloads, map[string]interface{}{
-			"download_id": f.nextDownloadID, "file_id": toDatumInt64(args[0]), "user_id": toDatumInt64(args[1]),
+			"download_id": f.nextDownloadID, "file_id": fileID, "user_id": userID,
 			"creat_time": "2026-09-22 10:00:00",
 		})
+		return fakeDatumResult{rows: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_ebook SET del_flag"):
 		// 属主软删：args=(ebook_id, user_id)
 		affected := int64(0)
@@ -1137,16 +1210,22 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 	case strings.Contains(query, "INSERT INTO ptmj_security"):
 		f.security[toDatumInt64(args[0])] = [2]string{toDatumString(args[1]), toDatumString(args[2])}
 	case strings.Contains(query, "UPDATE ptmj_report SET result"):
+		affected := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.reports {
-			if report["report_id"] == toDatumInt64(args[3]) {
-				report["result"] = toDatumString(args[0])
-				report["update_by"] = toDatumString(args[1])
-				report["update_time"] = "2026-09-22 11:00:00"
-				if len(args) > 4 {
-					report["remark"] = toDatumString(args[2])
-				}
+			if report["report_id"] != toDatumInt64(args[3]) {
+				continue
 			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			report["result"] = toDatumString(args[0])
+			report["update_by"] = toDatumString(args[1])
+			report["update_time"] = "2026-09-22 11:00:00"
+			report["remark"] = toDatumString(args[2])
+			affected++
 		}
+		return fakeDatumResult{rows: affected}, nil
 	case strings.Contains(query, "UPDATE ptmj_report SET reason"):
 		updated := int64(0)
 		for _, report := range f.reports {
@@ -1158,12 +1237,22 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		}
 		return fakeDatumResult{rows: updated}, nil
 	case strings.Contains(query, "UPDATE ptmj_bookmark_report SET result"):
+		affected := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.bookmarkReports {
-			if report["report_id"] == toDatumInt64(args[3]) {
-				report["result"] = toDatumString(args[0])
-				report["update_time"] = "2026-09-22 11:00:00"
+			if report["report_id"] != toDatumInt64(args[3]) {
+				continue
 			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			report["result"] = toDatumString(args[0])
+			report["update_by"] = toDatumString(args[1])
+			report["update_time"] = "2026-09-22 11:00:00"
+			report["remark"] = toDatumString(args[2])
+			affected++
 		}
+		return fakeDatumResult{rows: affected}, nil
 	case strings.Contains(query, "UPDATE ptmj_bookmark_report SET reason"):
 		updated := int64(0)
 		for _, report := range f.bookmarkReports {
@@ -1177,8 +1266,10 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 	case strings.Contains(query, "DELETE FROM ptmj_report WHERE report_id"):
 		kept := []map[string]interface{}{}
 		removed := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.reports {
-			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) {
+			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) &&
+				(!pendingOnly || toDatumString(report["result"]) == "0") {
 				removed++
 				continue
 			}
@@ -1189,8 +1280,10 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 	case strings.Contains(query, "DELETE FROM ptmj_bookmark_report WHERE report_id"):
 		keptBR := []map[string]interface{}{}
 		removedBR := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.bookmarkReports {
-			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) {
+			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) &&
+				(!pendingOnly || toDatumString(report["result"]) == "0") {
 				removedBR++
 				continue
 			}
@@ -1453,6 +1546,10 @@ func paginateExamRows(query string, args []interface{}, rows []map[string]interf
 	}
 	size := toDatumInt64(args[len(args)-2])
 	offset := toDatumInt64(args[len(args)-1])
+	return paginateFakeRows(rows, offset, size)
+}
+
+func paginateFakeRows(rows []map[string]interface{}, offset, size int64) []map[string]interface{} {
 	if offset >= int64(len(rows)) {
 		return nil
 	}
@@ -2305,12 +2402,176 @@ func (f *fakeDatumDB) ExecWithTx(_ *sql.Tx, query string, args ...interface{}) (
 
 func (f *fakeDatumDB) Name() string { return "postgresql" }
 
-func (f *fakeDatumDB) notificationRows(displayMode string) []map[string]interface{} {
+func (f *fakeDatumDB) notificationRowsForDisplay(displayMode string, visibleToUserID int64) []map[string]interface{} {
 	rows := []map[string]interface{}{}
 	for _, notification := range f.notifications {
-		if toDatumString(notification["status"]) == "0" && toDatumString(notification["display_mode"]) == displayMode {
-			rows = append(rows, notification)
+		if toDatumString(notification["status"]) != "0" || toDatumString(notification["display_mode"]) != displayMode {
+			continue
 		}
+		if visibleToUserID > 0 && toDatumString(notification["notify_type"]) == "4" &&
+			toDatumInt64(notification["upload_user_id"]) != visibleToUserID {
+			continue
+		}
+		rows = append(rows, notification)
+	}
+	return rows
+}
+
+// matchNotificationList emulates NotificationRepo.List: predicate order and
+// placeholders mirror the repository, including the type-4 visibility clause.
+func (f *fakeDatumDB) matchNotificationList(query string, args []interface{}) []map[string]interface{} {
+	idx := 0
+	take := func() interface{} {
+		value := args[idx]
+		idx++
+		return value
+	}
+	var notifyType, title, status, displayMode string
+	var uploadUserID, materialID, visibleToUserID int64
+	if strings.Contains(query, "notify_type = ?") {
+		notifyType = toDatumString(take())
+	}
+	if strings.Contains(query, "title ILIKE ?") {
+		title = strings.Trim(toDatumString(take()), "%")
+	}
+	if strings.Contains(query, "status = ?") {
+		status = toDatumString(take())
+	}
+	if strings.Contains(query, "display_mode = ?") {
+		displayMode = toDatumString(take())
+	}
+	if strings.Contains(query, "AND upload_user_id = ?") {
+		uploadUserID = toDatumInt64(take())
+	}
+	if strings.Contains(query, "material_id = ?") {
+		materialID = toDatumInt64(take())
+	}
+	if strings.Contains(query, "(notify_type <> '4' OR upload_user_id = ?)") {
+		visibleToUserID = toDatumInt64(take())
+	}
+	rows := []map[string]interface{}{}
+	for _, notification := range f.notifications {
+		if notifyType != "" && toDatumString(notification["notify_type"]) != notifyType {
+			continue
+		}
+		if title != "" && !fakeContainsFold(toDatumString(notification["title"]), title) {
+			continue
+		}
+		if status != "" && toDatumString(notification["status"]) != status {
+			continue
+		}
+		if displayMode != "" && toDatumString(notification["display_mode"]) != displayMode {
+			continue
+		}
+		if uploadUserID > 0 && toDatumInt64(notification["upload_user_id"]) != uploadUserID {
+			continue
+		}
+		if materialID > 0 && toDatumInt64(notification["material_id"]) != materialID {
+			continue
+		}
+		if visibleToUserID > 0 && toDatumString(notification["notify_type"]) == "4" &&
+			toDatumInt64(notification["upload_user_id"]) != visibleToUserID {
+			continue
+		}
+		rows = append(rows, notification)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return toDatumInt64(rows[i]["notify_id"]) > toDatumInt64(rows[j]["notify_id"])
+	})
+	if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 2 {
+		size := toDatumInt64(args[len(args)-2])
+		offset := toDatumInt64(args[len(args)-1])
+		rows = paginateFakeRows(rows, offset, size)
+	}
+	return rows
+}
+
+func (f *fakeDatumDB) downloadDistinctFileCount(userID int64) int64 {
+	seen := map[int64]bool{}
+	for _, record := range f.downloads {
+		if toDatumInt64(record["user_id"]) != userID {
+			continue
+		}
+		fileID := toDatumInt64(record["file_id"])
+		if !f.hasActiveFile(fileID) || seen[fileID] {
+			continue
+		}
+		seen[fileID] = true
+	}
+	return int64(len(seen))
+}
+
+func (f *fakeDatumDB) hasActiveFile(fileID int64) bool {
+	for _, file := range f.files {
+		if toDatumInt64(file["file_id"]) == fileID && toDatumInt64(file["del_flag"]) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// downloadJoinedRows emulates the grouped "my downloads" join: one row per
+// file, ordered by the latest download_id, paginated by LIMIT/OFFSET.
+func (f *fakeDatumDB) downloadJoinedRows(query string, args []interface{}) []map[string]interface{} {
+	userID := toDatumInt64(args[0])
+	type groupedDownload struct {
+		row      map[string]interface{}
+		latest   int64
+		earliest string
+	}
+	grouped := map[int64]*groupedDownload{}
+	for _, record := range f.downloads {
+		if toDatumInt64(record["user_id"]) != userID {
+			continue
+		}
+		fileID := toDatumInt64(record["file_id"])
+		if !f.hasActiveFile(fileID) {
+			continue
+		}
+		group, exists := grouped[fileID]
+		if !exists {
+			row := map[string]interface{}{}
+			for key, value := range record {
+				row[key] = value
+			}
+			for _, file := range f.files {
+				if toDatumInt64(file["file_id"]) == fileID {
+					for key, value := range file {
+						if _, present := row[key]; !present {
+							row[key] = value
+						}
+					}
+					break
+				}
+			}
+			group = &groupedDownload{row: row, latest: toDatumInt64(record["download_id"]), earliest: toDatumString(record["creat_time"])}
+			grouped[fileID] = group
+		} else {
+			downloadID := toDatumInt64(record["download_id"])
+			if downloadID > group.latest {
+				group.latest = downloadID
+			}
+			if creatTime := toDatumString(record["creat_time"]); group.earliest == "" || creatTime < group.earliest {
+				group.earliest = creatTime
+			}
+		}
+	}
+	list := make([]*groupedDownload, 0, len(grouped))
+	for _, group := range grouped {
+		group.row["first_download_time"] = group.earliest
+		list = append(list, group)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].latest > list[j].latest
+	})
+	rows := make([]map[string]interface{}, 0, len(list))
+	for _, group := range list {
+		rows = append(rows, group.row)
+	}
+	if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+		size := toDatumInt64(args[len(args)-2])
+		offset := toDatumInt64(args[len(args)-1])
+		rows = paginateFakeRows(rows, offset, size)
 	}
 	return rows
 }

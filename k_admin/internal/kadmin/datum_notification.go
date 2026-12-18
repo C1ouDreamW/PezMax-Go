@@ -27,7 +27,9 @@ func (s *Store) registerDatumNotificationRoutes(r *gin.Engine, datumGroup *gin.R
 	// 管理写接口（新增/修改/删除）改走管理端 JWT + datum 通知管理权限。
 	notifications := datumGroup.Group("/notification")
 	// gin v1.3: 静态 "list" 与 :notifyId 并存冲突，GET 统一走通配分发器。
-	notifications.GET("/*rest", s.requireDatumAuth(), s.datumNotificationGet)
+	// 分发器自行区分普通 datum 会话（type-4 按 upload_user_id 收窄）与显式
+	// 管理端 JWT + datum:notification:manage（全量视图），不能统一挂 datum 认证。
+	notifications.GET("/*rest", s.datumNotificationGet)
 	notifications.POST("", s.requireAuth(), s.requirePermission(datumNotificationManagePermission), s.datumNotificationCreate)
 	notifications.PUT("", s.requireAuth(), s.requirePermission(datumNotificationManagePermission), s.datumNotificationUpdate)
 	notifications.DELETE("/:ids", s.requireAuth(), s.requirePermission(datumNotificationManagePermission), s.datumNotificationDelete)
@@ -93,6 +95,17 @@ func (s *Store) datumNotificationList(c *gin.Context) {
 		UploadUserID: datumQueryInt(c, "uploadUserId"),
 		MaterialID:   datumQueryInt(c, "materialId"),
 	}
+	if s.hasAdminAccessToken(c) {
+		if !s.requireAdminPermission(c, datumNotificationManagePermission) {
+			return
+		}
+	} else {
+		if !s.requireDatumSession(c) {
+			return
+		}
+		sessionUserID, _ := datumUserIDFrom(c)
+		filter.VisibleToUserID = sessionUserID
+	}
 	result, err := datum.NewNotificationRepo(s.conn).List(filter)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "通知列表查询失败")
@@ -112,6 +125,16 @@ func (s *Store) datumNotificationDetail(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "通知 ID 不正确")
 		return
 	}
+	isAdmin := s.hasAdminAccessToken(c)
+	if isAdmin {
+		if !s.requireAdminPermission(c, datumNotificationManagePermission) {
+			return
+		}
+	} else {
+		if !s.requireDatumSession(c) {
+			return
+		}
+	}
 	notification, found, err := datum.NewNotificationRepo(s.conn).FindByID(notifyID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "通知查询失败")
@@ -120,6 +143,14 @@ func (s *Store) datumNotificationDetail(c *gin.Context) {
 	if !found {
 		fail(c, http.StatusNotFound, "通知不存在")
 		return
+	}
+	if !isAdmin && notification.NotifyType == "4" {
+		sessionUserID, _ := datumUserIDFrom(c)
+		if notification.UploadUserID != sessionUserID {
+			// 他人下架通知按不存在处理，避免泄露内容/materialId/uploadUserId。
+			fail(c, http.StatusNotFound, "通知不存在")
+			return
+		}
 	}
 	success(c, datumNotificationPayload(notification))
 }
