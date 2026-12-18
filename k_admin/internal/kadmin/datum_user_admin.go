@@ -140,6 +140,9 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 	case req.UserName == "" || len([]rune(req.UserName)) > 64:
 		fail(c, http.StatusBadRequest, "用户名格式错误：需为 1-64 个字符")
 		return
+	case usernameContainsChinese(req.UserName):
+		fail(c, http.StatusBadRequest, "用户名不能包含中文字符")
+		return
 	case len(req.Password) < 5 || len(req.Password) > 64:
 		fail(c, http.StatusBadRequest, "密码格式错误：长度需在 5 到 64 位之间")
 		return
@@ -151,7 +154,7 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 		return
 	}
 	repo := &datumUserRepo{conn: s.conn}
-	if existing, err := repo.findByUserName(req.UserName); err == nil && existing != nil {
+	if existing, err := repo.findByUserNameFold(req.UserName, 0); err == nil && existing != nil {
 		fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
 		return
 	} else if err != nil && !errors.Is(err, errDatumUserNotFound) {
@@ -178,13 +181,13 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 // datumUserUpdateRequest merges partial edits: unprovided fields keep their
 // stored values. Ban/unban rides the same endpoint as status '0'/'1'.
 type datumUserUpdateRequest struct {
-	UserID   datumFlexID     `json:"userId"`
-	UserName *string         `json:"userName"`
-	Password *string         `json:"password"`
-	Avatar   *string         `json:"avatar"`
-	Count    *int64          `json:"count"`
+	UserID   datumFlexID      `json:"userId"`
+	UserName *string          `json:"userName"`
+	Password *string          `json:"password"`
+	Avatar   *string          `json:"avatar"`
+	Count    *int64           `json:"count"`
 	Status   *datumFlexStatus `json:"status"`
-	Remark   *string         `json:"remark"`
+	Remark   *string          `json:"remark"`
 }
 
 func (s *Store) datumUserUpdate(c *gin.Context) {
@@ -196,7 +199,8 @@ func (s *Store) datumUserUpdate(c *gin.Context) {
 		return
 	}
 	repo := &datumUserRepo{conn: s.conn}
-	if _, err := repo.findByUserID(userID); err != nil {
+	existing, err := repo.findByUserID(userID)
+	if err != nil {
 		if errors.Is(err, errDatumUserNotFound) {
 			fail(c, http.StatusNotFound, "用户不存在")
 			return
@@ -211,14 +215,23 @@ func (s *Store) datumUserUpdate(c *gin.Context) {
 			fail(c, http.StatusBadRequest, "用户名格式错误：需为 1-64 个字符")
 			return
 		}
-		if clash, err := repo.findByUserName(userName); err == nil && clash != nil && clash.UserID != userID {
-			fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
-			return
-		} else if err != nil && !errors.Is(err, errDatumUserNotFound) {
-			fail(c, http.StatusInternalServerError, "用户更新失败")
-			return
+		// Legacy Chinese accounts stay untouched, so an update that echoes the
+		// stored name unchanged may still modify other fields; any actual rename
+		// must satisfy the new name policy and case-insensitive uniqueness.
+		if userName != existing.UserName {
+			if usernameContainsChinese(userName) {
+				fail(c, http.StatusBadRequest, "用户名不能包含中文字符")
+				return
+			}
+			if clash, err := repo.findByUserNameFold(userName, userID); err == nil && clash != nil {
+				fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
+				return
+			} else if err != nil && !errors.Is(err, errDatumUserNotFound) {
+				fail(c, http.StatusInternalServerError, "用户更新失败")
+				return
+			}
+			update.UserName = &userName
 		}
-		update.UserName = &userName
 	}
 	if req.Password != nil && *req.Password != "" {
 		// 空字符串视为未提供，避免管理端整行回显时误清密码
