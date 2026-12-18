@@ -175,6 +175,8 @@ func (s *Store) datumUserCreate(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "用户创建失败")
 		return
 	}
+	// 创建时可能直接带入上传数，必须让排行榜缓存失效，否则新用户不会出现。
+	s.invalidateDatumRank()
 	success(c, gin.H{"userId": userID, "userName": req.UserName, "status": status})
 }
 

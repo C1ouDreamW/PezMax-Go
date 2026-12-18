@@ -58,6 +58,7 @@ const (
 const (
 	DatumUserManagePermission          = "datum:user:manage"
 	DatumFileManagePermission          = "datum:file:manage"
+	DatumRankCreateTimePermission      = "datum:rank:createTime"
 	DatumNotificationManagePermission  = "datum:notification:manage"
 	DatumReportAuditPermission         = "datum:report:audit"
 	DatumBookmarkReportAuditPermission = "datum:bookmarkReport:audit"
@@ -349,6 +350,10 @@ func DefaultPermissions() []PermissionSeed {
 		{
 			Name: "试卷文件缓存管理", Slug: DatumFileManagePermission, HTTPMethod: "DELETE", HTTPPath: "/datum/file-tree/cache",
 			PageURI: "/exam-files", PageTitle: "试卷文件", Scope: PermissionScopeButton, Button: "datum.file.manage",
+		},
+		{
+			Name: "查看排行榜账号创建时间", Slug: DatumRankCreateTimePermission, HTTPMethod: "GET", HTTPPath: "/datum/rank",
+			PageURI: "/rank", PageTitle: "排行榜", Scope: PermissionScopeButton, Button: "datum.rank.create-time",
 		},
 		{
 			Name: "通知管理", Slug: DatumNotificationManagePermission, HTTPMethod: "POST,PUT,DELETE", HTTPPath: "/datum/notification*",
