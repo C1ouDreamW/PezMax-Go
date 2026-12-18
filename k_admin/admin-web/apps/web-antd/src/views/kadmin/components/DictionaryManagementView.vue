@@ -3,7 +3,9 @@
     <section class="page-heading">
       <div>
         <h1>字典管理</h1>
-        <p>维护系统选项、状态和值域</p>
+        <p>
+          维护业务状态中文名称、取值、默认值与排序；平台用户封禁真源以用户状态字段为准，字典仅负责展示映射与选项绑定
+        </p>
       </div>
     </section>
 
@@ -86,8 +88,10 @@
                   statusText(item.status)
                 }}</a-tag>
               </div>
-              <div class="dictionary-code">{{ item.code }}</div>
-              <p>{{ item.description || '无描述' }}</p>
+              <p>{{ item.description || '暂无中文说明' }}</p>
+              <div class="dictionary-code">
+                类型编码：{{ item.code }} · 排序：{{ item.sort }}
+              </div>
               <div class="dictionary-type-actions" @click.stop>
                 <a-button
                   v-if="canUpdateType"
@@ -112,9 +116,13 @@
       <section class="panel dictionary-data-panel">
         <div class="table-toolbar">
           <div>
-            <strong>{{ selectedType?.name || '字典项' }}</strong>
+            <strong>{{ selectedType?.name || '字典项列表' }}</strong>
             <p class="muted-text">
-              {{ selectedType?.code || '请选择左侧字典类型' }}
+              {{
+                selectedType
+                  ? `${selectedType.description || '中文值域映射'}（类型编码：${selectedType.code}）`
+                  : '请先在左侧选择字典类型'
+              }}
             </p>
           </div>
           <a-space wrap>
@@ -146,18 +154,24 @@
         >
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'label'">
-              <a-space>
-                <a-tag :color="record.color || undefined">{{
-                  record.label
-                }}</a-tag>
-                <a-tag v-if="record.isDefault" color="blue">默认</a-tag>
-              </a-space>
+              <a-tag :color="record.color || undefined">{{
+                record.label
+              }}</a-tag>
+            </template>
+
+            <template v-else-if="column.key === 'isDefault'">
+              <a-tag v-if="record.isDefault" color="blue">默认</a-tag>
+              <span v-else class="muted-text">否</span>
             </template>
 
             <template v-else-if="column.key === 'status'">
               <a-tag :color="statusColor(record.status)">{{
                 statusText(record.status)
               }}</a-tag>
+            </template>
+
+            <template v-else-if="column.key === 'remark'">
+              <span>{{ record.remark || '-' }}</span>
             </template>
 
             <template v-else-if="column.key === 'action'">
@@ -196,12 +210,15 @@
         layout="vertical"
       >
         <a-form-item label="类型名称" name="name">
-          <a-input v-model:value="typeForm.name" placeholder="例如：性别" />
+          <a-input
+            v-model:value="typeForm.name"
+            placeholder="例如：平台用户状态"
+          />
         </a-form-item>
         <a-form-item label="类型编码" name="code">
           <a-input
             v-model:value="typeForm.code"
-            placeholder="例如：sys_gender"
+            placeholder="例如：ptmj_user_status（内部映射编码）"
           />
         </a-form-item>
         <a-form-item label="排序" name="sort">
@@ -211,17 +228,17 @@
             class="full-width"
           />
         </a-form-item>
-        <a-form-item label="状态" name="status">
+        <a-form-item label="启停状态" name="status">
           <a-radio-group v-model:value="typeForm.status">
             <a-radio-button :value="1">启用</a-radio-button>
             <a-radio-button :value="2">停用</a-radio-button>
           </a-radio-group>
         </a-form-item>
-        <a-form-item label="描述" name="description">
+        <a-form-item label="中文说明" name="description">
           <a-textarea
             v-model:value="typeForm.description"
             :rows="4"
-            placeholder="可选"
+            placeholder="请填写该字典在业务页面中的中文用途说明"
           />
         </a-form-item>
       </a-form>
@@ -251,31 +268,31 @@
         :rules="dataRules"
         layout="vertical"
       >
-        <a-form-item label="所属类型" name="dictType">
+        <a-form-item label="所属字典类型" name="dictType">
           <a-select
             v-model:value="dataForm.dictType"
             :options="typeOptions"
             placeholder="请选择字典类型"
           />
         </a-form-item>
-        <a-form-item label="标签" name="label">
-          <a-input v-model:value="dataForm.label" placeholder="例如：Male" />
+        <a-form-item label="字典项名称" name="label">
+          <a-input
+            v-model:value="dataForm.label"
+            placeholder="例如：正常 / 封禁"
+          />
         </a-form-item>
-        <a-form-item label="值" name="value">
-          <a-input v-model:value="dataForm.value" placeholder="例如：male" />
+        <a-form-item label="取值" name="value">
+          <a-input
+            v-model:value="dataForm.value"
+            placeholder="例如：1 / 0"
+          />
         </a-form-item>
-        <a-form-item label="颜色" name="color">
+        <a-form-item label="展示颜色" name="color">
           <a-select
             v-model:value="dataForm.color"
             allow-clear
             :options="colorOptions"
-            placeholder="选择标签颜色"
-          />
-        </a-form-item>
-        <a-form-item label="CSS 类" name="cssClass">
-          <a-input
-            v-model:value="dataForm.cssClass"
-            placeholder="可选，自定义前端样式类"
+            placeholder="可选，选择状态标签配色"
           />
         </a-form-item>
         <a-form-item label="排序" name="sort">
@@ -285,20 +302,24 @@
             class="full-width"
           />
         </a-form-item>
-        <a-form-item label="状态" name="status">
+        <a-form-item label="启停状态" name="status">
           <a-radio-group v-model:value="dataForm.status">
             <a-radio-button :value="1">启用</a-radio-button>
             <a-radio-button :value="2">停用</a-radio-button>
           </a-radio-group>
         </a-form-item>
-        <a-form-item label="默认项" name="isDefault">
-          <a-switch v-model:checked="dataForm.isDefault" />
+        <a-form-item label="默认值" name="isDefault">
+          <a-switch
+            v-model:checked="dataForm.isDefault"
+            checked-children="是"
+            un-checked-children="否"
+          />
         </a-form-item>
-        <a-form-item label="备注" name="remark">
+        <a-form-item label="中文说明" name="remark">
           <a-textarea
             v-model:value="dataForm.remark"
             :rows="4"
-            placeholder="可选"
+            placeholder="可选，说明该取值的业务含义"
           />
         </a-form-item>
       </a-form>
@@ -398,7 +419,6 @@ const dataForm = reactive({
   label: '',
   value: '',
   color: '',
-  cssClass: '',
   isDefault: false,
   sort: 0,
   status: 1,
@@ -412,11 +432,12 @@ const dataPagination = {
 };
 
 const dataColumns = [
-  { title: '标签', key: 'label', width: 180, fixed: 'left' },
-  { title: '值', dataIndex: 'value', key: 'value', width: 160 },
-  { title: '排序', dataIndex: 'sort', key: 'sort', width: 90 },
-  { title: '状态', key: 'status', width: 100 },
-  { title: '备注', dataIndex: 'remark', key: 'remark', width: 220 },
+  { title: '字典项名称', key: 'label', width: 150, fixed: 'left' },
+  { title: '取值', dataIndex: 'value', key: 'value', width: 120 },
+  { title: '启停状态', key: 'status', width: 100 },
+  { title: '默认值', key: 'isDefault', width: 90 },
+  { title: '排序', dataIndex: 'sort', key: 'sort', width: 80 },
+  { title: '中文说明', dataIndex: 'remark', key: 'remark', width: 240 },
   { title: '更新时间', dataIndex: 'updatedAt', key: 'updatedAt', width: 160 },
   { title: '操作', key: 'action', width: 140, fixed: 'right' },
 ];
@@ -427,18 +448,15 @@ const statusOptions = [
 ];
 
 const colorOptions = [
-  'blue',
-  'green',
-  'red',
-  'orange',
-  'purple',
-  'magenta',
-  'cyan',
-  'gold',
-].map((value) => ({
-  label: value,
-  value,
-}));
+  { label: '绿色（正常/启用）', value: 'green' },
+  { label: '红色（封禁/异常）', value: 'red' },
+  { label: '蓝色（默认/信息）', value: 'blue' },
+  { label: '橙色（警告/待处理）', value: 'orange' },
+  { label: '金色（提示）', value: 'gold' },
+  { label: '青色（辅助）', value: 'cyan' },
+  { label: '紫色（标记）', value: 'purple' },
+  { label: '洋红（强调）', value: 'magenta' },
+];
 
 const typeRules = {
   name: [{ required: true, message: '请输入类型名称' }],
@@ -446,9 +464,9 @@ const typeRules = {
 };
 
 const dataRules = {
-  dictType: [{ required: true, message: '请选择字典类型' }],
-  label: [{ required: true, message: '请输入标签' }],
-  value: [{ required: true, message: '请输入值' }],
+  dictType: [{ required: true, message: '请选择所属字典类型' }],
+  label: [{ required: true, message: '请输入字典项名称' }],
+  value: [{ required: true, message: '请输入取值' }],
 };
 
 const selectedType = computed(() =>
@@ -475,7 +493,10 @@ async function loadTypes() {
     });
     types.value = data.items || [];
     if (!types.value.some((item) => item.code === selectedTypeCode.value)) {
-      selectedTypeCode.value = types.value[0]?.code || '';
+      const preferred = types.value.find(
+        (item) => item.code === 'ptmj_user_status',
+      );
+      selectedTypeCode.value = preferred?.code || types.value[0]?.code || '';
     }
     await loadData();
   } catch (error) {
@@ -571,7 +592,6 @@ function openDataDrawer(record?: DictionaryData) {
   dataForm.label = record?.label || '';
   dataForm.value = record?.value || '';
   dataForm.color = record?.color || '';
-  dataForm.cssClass = record?.cssClass || '';
   dataForm.isDefault = Boolean(record?.isDefault);
   dataForm.sort = record?.sort || 0;
   dataForm.status = record?.status || 1;
@@ -583,12 +603,13 @@ async function submitData() {
   await dataFormRef.value?.validate();
   savingData.value = true;
   try {
+    // 抽屉已精简移除无消费方的 CSS 类输入框，编辑保存时透传原记录值以兼容存量数据。
     const payload = {
       dictType: dataForm.dictType.trim(),
       label: dataForm.label.trim(),
       value: dataForm.value.trim(),
       color: dataForm.color.trim(),
-      cssClass: dataForm.cssClass.trim(),
+      cssClass: editingData.value?.cssClass?.trim() || '',
       isDefault: dataForm.isDefault,
       sort: dataForm.sort,
       status: dataForm.status,
