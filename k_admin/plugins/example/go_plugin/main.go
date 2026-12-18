@@ -9,6 +9,10 @@ import (
 	"github.com/GoAdminGroup/go-admin/plugins"
 )
 
+// main 仅用于让 `go build ./...` 通过：该示例以 package main 编写并供
+// `-buildmode=plugin` 构建，普通链路构建需要 main 入口符号。
+func main() {}
+
 type Example struct {
 	*plugins.Base
 }
