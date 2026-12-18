@@ -205,16 +205,19 @@ func (r *NotificationRepo) DeleteByIDs(ids []int64) (int64, error) {
 	return result.RowsAffected()
 }
 
-// NotificationFilter narrows the desktop management list.
+// NotificationFilter narrows the desktop management list. VisibleToUserID
+// scopes type-4 (material takedown) rows to the target uploader for ordinary
+// datum sessions; 0 means the explicit admin view with no user narrowing.
 type NotificationFilter struct {
-	Page         int
-	PageSize     int
-	NotifyType   string
-	Title        string
-	Status       string
-	DisplayMode  string
-	UploadUserID int64
-	MaterialID   int64
+	Page            int
+	PageSize        int
+	NotifyType      string
+	Title           string
+	Status          string
+	DisplayMode     string
+	UploadUserID    int64
+	MaterialID      int64
+	VisibleToUserID int64
 }
 
 // List filters and pages notifications for the desktop management view.
@@ -245,6 +248,10 @@ func (r *NotificationRepo) List(filter NotificationFilter) (Page, error) {
 	if filter.MaterialID > 0 {
 		conditions = append(conditions, "material_id = ?")
 		args = append(args, filter.MaterialID)
+	}
+	if filter.VisibleToUserID > 0 {
+		conditions = append(conditions, "(notify_type <> '4' OR upload_user_id = ?)")
+		args = append(args, filter.VisibleToUserID)
 	}
 	where := "WHERE " + strings.Join(conditions, " AND ")
 

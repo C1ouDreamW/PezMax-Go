@@ -16,9 +16,13 @@ func NewDownloadRepo(conn db.Connection) *DownloadRepo {
 	return &DownloadRepo{conn: conn}
 }
 
+// Create records one download per (file, user). Repeated streams/range retries
+// converge on the same unique row instead of inflating count(*) and duplicating
+// the "my downloads" list.
 func (r *DownloadRepo) Create(fileID, userID int64) error {
 	_, err := r.conn.Exec(`INSERT INTO ptmj_file_download (file_id, user_id, creat_by, creat_time, update_by, update_time)
-		VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)`, fileID, userID, userID, userID)
+		VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT (file_id, user_id) DO NOTHING`, fileID, userID, userID, userID)
 	return err
 }
 
@@ -41,7 +45,7 @@ func (r *DownloadRepo) ListByUser(userID int64, page, size int) (Page, error) {
 	where := "WHERE d.user_id = ? AND f.del_flag = 0"
 	args := []interface{}{userID}
 
-	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_file_download d
+	countRows, err := r.conn.Query(`SELECT count(DISTINCT d.file_id) AS count FROM ptmj_file_download d
 		JOIN ptmj_file f ON f.file_id = d.file_id AND f.user_id = (SELECT min(user_id) FROM ptmj_file mf WHERE mf.file_id = d.file_id)
 		`+where, args...)
 	if err != nil {
@@ -76,7 +80,7 @@ func (r *DownloadRepo) ListByUser(userID int64, page, size int) (Page, error) {
 
 // CountByUser feeds the profile stats card.
 func (r *DownloadRepo) CountByUser(userID int64) (int64, error) {
-	rows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_file_download WHERE user_id = ?`, userID)
+	rows, err := r.conn.Query(`SELECT count(DISTINCT file_id) AS count FROM ptmj_file_download WHERE user_id = ?`, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -310,16 +314,16 @@ type BookmarkFavoriteRelation struct {
 	UserID     int64
 }
 
-// ListAll pages raw favorite relations; the desktop home view fetches the
-// whole set and marks which bookmarks the current user already favorited.
-func (r *BookmarkFavoriteRepo) ListAll(page, size int) (Page, error) {
+// ListByUserRelations pages only the session user's raw favorite relations;
+// total and rows both reflect the same user-scoped predicate.
+func (r *BookmarkFavoriteRepo) ListByUserRelations(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
-	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark_favorite`)
+	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark_favorite bf WHERE bf.user_id = ?`, userID)
 	if err != nil {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	rows, err := r.conn.Query(`SELECT bookmark_id, user_id FROM ptmj_bookmark_favorite ORDER BY bookmark_id DESC LIMIT ? OFFSET ?`, size, (page-1)*size)
+	rows, err := r.conn.Query(`SELECT bookmark_id, user_id FROM ptmj_bookmark_favorite bf WHERE bf.user_id = ? ORDER BY bookmark_id DESC LIMIT ? OFFSET ?`, userID, size, (page-1)*size)
 	if err != nil {
 		return Page{}, err
 	}
