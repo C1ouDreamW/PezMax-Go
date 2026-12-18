@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,8 +18,83 @@ import (
 	"github.com/GoAdminGroup/go-admin/modules/auth"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/GoAdminGroup/go-admin/modules/db/dialect"
+	"github.com/GoAdminGroup/go-admin/plugins/admin/models"
 	"github.com/gin-gonic/gin"
 )
+
+var errRoleAssignmentForbidden = errors.New("cannot grant role beyond own authority")
+
+func (s *Store) actingUser(c *gin.Context) (models.UserModel, bool) {
+	if raw, exists := c.Get("vben_user"); exists {
+		if user, ok := raw.(models.UserModel); ok && !user.IsEmpty() {
+			return user, true
+		}
+	}
+	return s.currentUser(c)
+}
+
+func (s *Store) validateRoleAssignments(actor models.UserModel, roleIDs []int64) error {
+	actorAuth, err := s.actorAuthority(actor)
+	if err != nil {
+		return err
+	}
+	if actorAuth.Privileged {
+		return nil
+	}
+	for _, roleID := range uniqueInt64(roleIDs) {
+		roleAuth, err := s.loadRoleAuthority(roleID)
+		if err != nil {
+			return err
+		}
+		if !roleAuth.Exists || roleAuth.Privileged {
+			return errRoleAssignmentForbidden
+		}
+		for slug := range roleAuth.PermissionSlugs {
+			if !actorAuth.PermissionSlugs[slug] {
+				return errRoleAssignmentForbidden
+			}
+		}
+	}
+	return nil
+}
+
+func respondRoleAssignmentError(c *gin.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errRoleAssignmentForbidden) {
+		fail(c, http.StatusForbidden, "cannot grant role beyond own authority")
+		return true
+	}
+	fail(c, http.StatusInternalServerError, err.Error())
+	return true
+}
+
+func sameRoleIDSet(left, right []int64) bool {
+	leftSet := make(map[int64]bool)
+	for _, id := range uniqueInt64(left) {
+		leftSet[id] = true
+	}
+	rightSet := make(map[int64]bool)
+	for _, id := range uniqueInt64(right) {
+		if !leftSet[id] {
+			return false
+		}
+		rightSet[id] = true
+	}
+	return len(leftSet) == len(rightSet)
+}
+
+func (s *Store) loadUserUsername(userID int64) (string, bool, error) {
+	rows, err := s.conn.Query(`SELECT username FROM goadmin_users WHERE id = ?`, userID)
+	if err != nil {
+		return "", false, err
+	}
+	if len(rows) == 0 {
+		return "", false, nil
+	}
+	return toString(rows[0]["username"]), true, nil
+}
 
 type managedUser struct {
 	ID            int64    `json:"id"`
@@ -162,8 +238,20 @@ func (s *Store) createManagedUser(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "username and password are required")
 		return
 	}
+	if usernameContainsChinese(req.Username) {
+		fail(c, http.StatusBadRequest, "username must not contain Chinese characters")
+		return
+	}
 	if err := validatePassword(req.Password); err != nil {
 		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	actor, ok := s.actingUser(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	if respondRoleAssignmentError(c, s.validateRoleAssignments(actor, req.RoleIDs)) {
 		return
 	}
 	if exists, err := s.usernameExists(req.Username, 0); err != nil {
@@ -228,6 +316,36 @@ func (s *Store) updateManagedUser(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid user payload")
 		return
 	}
+	actor, ok := s.actingUser(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	actorAuth, err := s.actorAuthority(actor)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	targetAuth, err := s.loadUserAuthority(userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	targetProtected := protectedAdminUser(userID) || targetAuth.Privileged
+	if targetProtected && !actorAuth.Privileged {
+		fail(c, http.StatusForbidden, "cannot manage administrator account")
+		return
+	}
+	existingUsername, found, err := s.loadUserUsername(userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		fail(c, http.StatusNotFound, "user not found")
+		return
+	}
+
 	normalizeUserPayload(&req)
 	if req.Username == "" {
 		fail(c, http.StatusBadRequest, "username is required")
@@ -237,6 +355,10 @@ func (s *Store) updateManagedUser(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "use reset password api to update password")
 		return
 	}
+	if usernameContainsChinese(req.Username) && req.Username != existingUsername {
+		fail(c, http.StatusBadRequest, "username must not contain Chinese characters")
+		return
+	}
 	if exists, err := s.usernameExists(req.Username, userID); err != nil {
 		fail(c, http.StatusInternalServerError, err.Error())
 		return
@@ -244,14 +366,26 @@ func (s *Store) updateManagedUser(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "username already exists")
 		return
 	}
+	if !targetProtected {
+		if actorAuth.Privileged {
+			// 超级管理员可以授予任意角色。
+		} else if actor.Id == userID {
+			if !sameRoleIDSet(targetAuth.RoleIDs, req.RoleIDs) {
+				fail(c, http.StatusForbidden, "cannot change own roles")
+				return
+			}
+		} else if respondRoleAssignmentError(c, s.validateRoleAssignments(actor, req.RoleIDs)) {
+			return
+		}
+	}
 	if req.Name == "" {
 		req.Name = req.Username
 	}
-	if protectedAdminUser(userID) {
+	if targetProtected {
 		req.Status = "enable"
 	}
 
-	_, err := db.WithDriver(s.conn).
+	_, err = db.WithDriver(s.conn).
 		Table("goadmin_users").
 		Where("id", "=", userID).
 		Update(dialect.H{
@@ -265,7 +399,7 @@ func (s *Store) updateManagedUser(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !protectedAdminUser(userID) {
+	if !targetProtected {
 		if err := s.replaceUserRoles(userID, req.RoleIDs); err != nil {
 			fail(c, http.StatusInternalServerError, err.Error())
 			return
@@ -285,7 +419,11 @@ func (s *Store) updateManagedUserStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminUser(userID) {
+	protectedTarget, handles := s.checkProtectedTargetAccess(c, userID)
+	if handles {
+		return
+	}
+	if protectedTarget {
 		fail(c, http.StatusBadRequest, "admin user cannot be disabled")
 		return
 	}
@@ -326,7 +464,11 @@ func (s *Store) deleteManagedUser(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if protectedAdminUser(userID) {
+	protectedTarget, handles := s.checkProtectedTargetAccess(c, userID)
+	if handles {
+		return
+	}
+	if protectedTarget {
 		fail(c, http.StatusBadRequest, "admin user cannot be deleted")
 		return
 	}
@@ -345,6 +487,25 @@ func (s *Store) resetManagedUserPassword(c *gin.Context) {
 	if !ok {
 		return
 	}
+	actor, actorOK := s.actingUser(c)
+	if !actorOK {
+		fail(c, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	actorAuth, err := s.actorAuthority(actor)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	targetAuth, err := s.loadUserAuthority(userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if (protectedAdminUser(userID) || targetAuth.Privileged) && !actorAuth.Privileged {
+		fail(c, http.StatusForbidden, "cannot reset administrator password")
+		return
+	}
 	var req resetPasswordPayload
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "invalid password payload")
@@ -356,7 +517,7 @@ func (s *Store) resetManagedUserPassword(c *gin.Context) {
 		return
 	}
 
-	_, err := db.WithDriver(s.conn).
+	_, err = db.WithDriver(s.conn).
 		Table("goadmin_users").
 		Where("id", "=", userID).
 		Update(dialect.H{
@@ -453,17 +614,29 @@ func (s *Store) importManagedUsers(c *gin.Context) {
 		return
 	}
 
+	actor, ok := s.actingUser(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, "invalid token")
+		return
+	}
 	imported := 0
 	for _, payload := range payloads {
 		normalizeUserPayload(&payload)
 		if payload.Username == "" {
 			continue
 		}
+		if usernameContainsChinese(payload.Username) {
+			fail(c, http.StatusBadRequest, fmt.Sprintf("%s: username must not contain Chinese characters", payload.Username))
+			return
+		}
 		if payload.Password == "" {
 			payload.Password = "Admin@123456"
 		}
 		if err := validatePassword(payload.Password); err != nil {
 			fail(c, http.StatusBadRequest, fmt.Sprintf("%s: %s", payload.Username, err.Error()))
+			return
+		}
+		if respondRoleAssignmentError(c, s.validateRoleAssignments(actor, payload.RoleIDs)) {
 			return
 		}
 		if payload.Name == "" {
@@ -475,7 +648,8 @@ func (s *Store) importManagedUsers(c *gin.Context) {
 			return
 		}
 		if exists {
-			continue
+			fail(c, http.StatusBadRequest, fmt.Sprintf("%s: username already exists", payload.Username))
+			return
 		}
 		id, err := db.WithDriver(s.conn).Table("goadmin_users").Insert(dialect.H{
 			"username": payload.Username,
@@ -604,16 +778,18 @@ func (s *Store) loadUserDepartments(roleIDsByUser map[int64][]int64) (map[int64]
 	return departmentIDsByUser, departmentNamesByUser, nil
 }
 
+// usernameExists 对所有用户做大小写不敏感重名检查，历史变体保留但禁止新变体。
 func (s *Store) usernameExists(username string, exceptID int64) (bool, error) {
-	rows, err := db.WithDriver(s.conn).
-		Table("goadmin_users").
-		Where("username", "=", username).
-		All()
+	rows, err := s.conn.Query(`SELECT id, username FROM goadmin_users`)
 	if err != nil {
 		return false, err
 	}
+	normalized := strings.TrimSpace(username)
 	for _, row := range rows {
-		if toInt64(row["id"]) != exceptID {
+		if toInt64(row["id"]) == exceptID {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(toString(row["username"])), normalized) {
 			return true, nil
 		}
 	}
@@ -638,6 +814,33 @@ func (s *Store) replaceUserRoles(userID int64, roleIDs []int64) error {
 
 func protectedAdminUser(userID int64) bool {
 	return userID == 1
+}
+
+// checkProtectedTargetAccess returns (targetProtected, handled). 高权限目标
+// （id==1 或持有 Administrator/`*` 角色权限）只允许超级管理员操作，否则直接 403。
+func (s *Store) checkProtectedTargetAccess(c *gin.Context, userID int64) (bool, bool) {
+	actor, ok := s.actingUser(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, "invalid token")
+		return false, true
+	}
+	actorAuth, err := s.actorAuthority(actor)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return false, true
+	}
+	targetAuth, err := s.loadUserAuthority(userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err.Error())
+		return false, true
+	}
+	targetProtected := protectedAdminUser(userID) || targetAuth.Privileged
+	if targetProtected && !actorAuth.Privileged {
+		fail(c, http.StatusForbidden, "cannot manage administrator account")
+		return false, true
+	}
+	// 高权限目标即使由超级管理员操作也不能被禁用/删除，保持历史保护。
+	return targetProtected, false
 }
 
 func normalizeUserPayload(req *userPayload) {

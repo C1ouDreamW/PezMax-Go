@@ -1087,7 +1087,7 @@ const openAssistantResource = async (node) => {
   forceChangeView(node.type === 'file' ? 'explorer' : node.type)
 }
 
-const handleNodeClick = (data, confirmed = false) => {
+const handleNodeClick = async (data, confirmed = false) => {
   if (confirmed !== true && ['file', 'ebook', 'bookmark'].includes(data?.type) && data.id !== activeTab.value) {
     return confirmInkNavigation().then(canLeave => {
       // 无预览 URL 等分支不会切换标签；只进入一次授权，避免递归守卫忙等。
@@ -1096,7 +1096,7 @@ const handleNodeClick = (data, confirmed = false) => {
       return true
     })
   }
-  // 0. 电子书：预览 URL 走 inline 内容流（带 token），按格式分流渲染
+  // 0. 电子书：先用会话换取短时签名预览票据，再走 inline 内容流
   if (data.type === 'ebook') {
     const ebookId = data.rawId ?? data.originalData?.ebookId
     if (!ebookId) {
@@ -1105,10 +1105,19 @@ const handleNodeClick = (data, confirmed = false) => {
     }
     const existingTab = openTabs.value.find(tab => tab.id === data.id)
     if (!existingTab) {
+      let previewUrl = data.url
+      if (!data.knowledgeRevision) {
+        try {
+          previewUrl = await ebookPreviewUrl(ebookId)
+        } catch (error) {
+          console.warn('电子书预览凭据获取失败:', error)
+          return
+        }
+      }
       openTabs.value.push({
         id: data.id,
         title: data.label,
-        url: data.knowledgeRevision ? data.url : ebookPreviewUrl(ebookId),
+        url: previewUrl,
         fileExt: String(data.fileExt || data.originalData?.ebookFormat || '').toLowerCase(),
         type: 'ebook',
         cover: data.cover,

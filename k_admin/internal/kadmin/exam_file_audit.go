@@ -2,6 +2,7 @@ package kadmin
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/bootstrap"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/transport/httpx"
 	"github.com/gin-gonic/gin"
 )
@@ -107,7 +109,11 @@ func (s *Store) examFileAuditPending(c *gin.Context) {
 		s.ebookAuditPending(c)
 		return
 	}
-	page, pageSize := examFileAuditPageParams(c)
+	page, pageSize, err := examFileAuditPageParams(c)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	where := ` WHERE f.file_status = 0 AND f.del_flag = 0`
 	args := []interface{}{}
 	if keyword := strings.TrimSpace(c.Query("fileName")); keyword != "" {
@@ -125,7 +131,8 @@ func (s *Store) examFileAuditPending(c *gin.Context) {
 
 	pageResult, err := s.examFileAuditList(where, args, page, pageSize)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: exam-file-audit pending list failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	httpx.Success(c, pageResult)
@@ -147,7 +154,16 @@ func (s *Store) examFileAuditReported(c *gin.Context) {
 		s.ebookAuditReported(c)
 		return
 	}
-	page, pageSize := examFileAuditPageParams(c)
+	page, pageSize, err := examFileAuditPageParams(c)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	offset, err := pagination.Offset(page, pageSize)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	join := ` JOIN LATERAL (
 		SELECT rp.report_id, rp.reason AS report_reason, rp.result AS report_result,
 			rp.user_id AS reporter_id, rp.create_time AS report_time
@@ -166,14 +182,15 @@ func (s *Store) examFileAuditReported(c *gin.Context) {
 
 	countRows, err := s.conn.Query(`SELECT count(*) AS count FROM ptmj_file f`+join+where, args...)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: exam-file-audit reported count failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	total := int64(0)
 	if len(countRows) > 0 {
 		total = datum.ScanInt64(countRows[0]["count"])
 	}
-	queryArgs := append(append([]interface{}{}, args...), pageSize, (page-1)*pageSize)
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
 	rows, err := s.conn.Query(`SELECT f.file_id, f.user_id, f.file_name, f.file_url, f.file_size, f.file_format,
 			f.file_year, f.file_type, f.file_school, f.file_subject, f.reviewer, f.file_status, f.create_by, f.create_time, f.remark,
 			COALESCE(NULLIF(u.user_name, ''), f.create_by) AS display_name,
@@ -184,7 +201,8 @@ func (s *Store) examFileAuditReported(c *gin.Context) {
 		ORDER BY rp.report_time DESC, f.file_id DESC
 		LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: exam-file-audit reported list failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	items := make([]examFileAuditReportedItem, 0, len(rows))
@@ -204,6 +222,10 @@ func (s *Store) examFileAuditReported(c *gin.Context) {
 
 // examFileAuditList 组装待审核队列的分页应答（reported 队列因需联查举报单单独实现）。
 func (s *Store) examFileAuditList(where string, args []interface{}, page, pageSize int) (examFileAuditPage, error) {
+	offset, err := pagination.Offset(page, pageSize)
+	if err != nil {
+		return examFileAuditPage{}, err
+	}
 	countRows, err := s.conn.Query(`SELECT count(*) AS count FROM ptmj_file f
 		LEFT JOIN ptmj_user u ON u.user_id = f.user_id`+where, args...)
 	if err != nil {
@@ -213,7 +235,7 @@ func (s *Store) examFileAuditList(where string, args []interface{}, page, pageSi
 	if len(countRows) > 0 {
 		total = datum.ScanInt64(countRows[0]["count"])
 	}
-	queryArgs := append(append([]interface{}{}, args...), pageSize, (page-1)*pageSize)
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
 	rows, err := s.conn.Query(`SELECT f.file_id, f.user_id, f.file_name, f.file_url, f.file_size, f.file_format,
 			f.file_year, f.file_type, f.file_school, f.file_subject, f.reviewer, f.file_status, f.create_by, f.create_time, f.remark,
 			COALESCE(NULLIF(u.user_name, ''), f.create_by) AS display_name
@@ -612,21 +634,8 @@ func (s *Store) ensureExamFileAuditMenu() error {
 // helpers
 // ---------------------------------------------------------------------------
 
-func examFileAuditPageParams(c *gin.Context) (int, int) {
-	page := examFileAuditPositiveInt(c.Query("page"), 1)
-	pageSize := examFileAuditPositiveInt(c.Query("pageSize"), 20)
-	if pageSize > 100 {
-		pageSize = 100
-	}
-	return page, pageSize
-}
-
-func examFileAuditPositiveInt(value string, fallback int) int {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || parsed <= 0 {
-		return fallback
-	}
-	return parsed
+func examFileAuditPageParams(c *gin.Context) (int, int, error) {
+	return pagination.Parse(c.Query("page"), c.Query("pageSize"), pagination.DefaultPageSize, pagination.MaxPageSize)
 }
 
 func examFileAuditInt64(value string) int64 {
@@ -683,6 +692,10 @@ func (s *Store) ebookAuditItemFromRow(row map[string]interface{}) examFileAuditI
 }
 
 func (s *Store) ebookAuditList(where string, args []interface{}, page, pageSize int) (examFileAuditPage, error) {
+	offset, err := pagination.Offset(page, pageSize)
+	if err != nil {
+		return examFileAuditPage{}, err
+	}
 	countRows, err := s.conn.Query(`SELECT count(*) AS count FROM ptmj_ebook e
 		LEFT JOIN ptmj_user u ON u.user_id = e.user_id`+where, args...)
 	if err != nil {
@@ -692,7 +705,7 @@ func (s *Store) ebookAuditList(where string, args []interface{}, page, pageSize 
 	if len(countRows) > 0 {
 		total = datum.ScanInt64(countRows[0]["count"])
 	}
-	queryArgs := append(append([]interface{}{}, args...), pageSize, (page-1)*pageSize)
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
 	rows, err := s.conn.Query(`SELECT e.ebook_id, e.user_id, e.ebook_name, e.ebook_url, e.ebook_size, e.ebook_format,
 			e.ebook_type, e.ebook_subject, e.reviewer, e.ebook_status, e.create_by, e.create_time, e.remark,
 			COALESCE(NULLIF(u.user_name, ''), e.create_by) AS display_name
@@ -711,7 +724,11 @@ func (s *Store) ebookAuditList(where string, args []interface{}, page, pageSize 
 }
 
 func (s *Store) ebookAuditPending(c *gin.Context) {
-	page, pageSize := examFileAuditPageParams(c)
+	page, pageSize, err := examFileAuditPageParams(c)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	where := ` WHERE e.ebook_status = 0 AND e.del_flag = 0`
 	args := []interface{}{}
 	if keyword := strings.TrimSpace(c.Query("fileName")); keyword != "" {
@@ -728,14 +745,24 @@ func (s *Store) ebookAuditPending(c *gin.Context) {
 	}
 	pageResult, err := s.ebookAuditList(where, args, page, pageSize)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: ebook-audit pending list failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	httpx.Success(c, pageResult)
 }
 
 func (s *Store) ebookAuditReported(c *gin.Context) {
-	page, pageSize := examFileAuditPageParams(c)
+	page, pageSize, err := examFileAuditPageParams(c)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	offset, err := pagination.Offset(page, pageSize)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	join := ` JOIN LATERAL (
 		SELECT rp.report_id, rp.reason AS report_reason, rp.result AS report_result,
 			rp.user_id AS reporter_id, rp.create_time AS report_time
@@ -754,14 +781,15 @@ func (s *Store) ebookAuditReported(c *gin.Context) {
 
 	countRows, err := s.conn.Query(`SELECT count(*) AS count FROM ptmj_ebook e`+join+where, args...)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: ebook-audit reported count failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	total := int64(0)
 	if len(countRows) > 0 {
 		total = datum.ScanInt64(countRows[0]["count"])
 	}
-	queryArgs := append(append([]interface{}{}, args...), pageSize, (page-1)*pageSize)
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
 	rows, err := s.conn.Query(`SELECT e.ebook_id, e.user_id, e.ebook_name, e.ebook_url, e.ebook_size, e.ebook_format,
 			e.ebook_type, e.ebook_subject, e.reviewer, e.ebook_status, e.create_by, e.create_time, e.remark,
 			COALESCE(NULLIF(u.user_name, ''), e.create_by) AS display_name,
@@ -772,7 +800,8 @@ func (s *Store) ebookAuditReported(c *gin.Context) {
 		ORDER BY rp.report_time DESC, e.ebook_id DESC
 		LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: ebook-audit reported list failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	items := make([]examFileAuditReportedItem, 0, len(rows))

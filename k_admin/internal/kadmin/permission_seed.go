@@ -80,7 +80,7 @@ func (s *Store) permissionRequired(resolveUser func(*gin.Context) (models.UserMo
 			c.Abort()
 			return
 		}
-		if user.IsSuperAdmin() || isAdminUser(user.UserName) || userHasPermission(user, codes...) {
+		if userModelIsSuperAdmin(user) || userHasPermission(user, codes...) {
 			c.Set("vben_user", user)
 			c.Next()
 			return

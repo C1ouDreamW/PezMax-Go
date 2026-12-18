@@ -85,14 +85,23 @@ func TestDatumFavoriteToggleOwnership(t *testing.T) {
 func TestDatumDownloadRecordCrud(t *testing.T) {
 	store, db, engine, token := seedActivityFixture(t)
 
-	recorder := datumJSON(t, engine, http.MethodPost, "/datum/download", token, map[string]interface{}{"fileId": 1001, "userId": 7})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("create status = %d body %s", recorder.Code, recorder.Body.String())
-	}
+	// 下载记录由下载流接口唯一写入；测试直接预置一条记录验证查询/更新/删除。
+	db.nextDownloadID = 1
+	db.downloads = append(db.downloads, map[string]interface{}{
+		"download_id": int64(1), "file_id": int64(1001), "user_id": int64(7),
+		"creat_time": "2026-09-22 10:00:00",
+	})
 	if len(db.downloads) != 1 {
 		t.Fatalf("records = %d", len(db.downloads))
 	}
 	downloadID := toDatumInt64(db.downloads[0]["download_id"])
+	recorder := datumJSON(t, engine, http.MethodPost, "/datum/download", token, map[string]interface{}{"fileId": 1001, "userId": 7})
+	if recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("retired create status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if len(db.downloads) != 1 {
+		t.Fatalf("retired POST must not append records: %v", db.downloads)
+	}
 
 	// 详情（属主）
 	recorder = datumJSON(t, engine, http.MethodGet, "/datum/download/"+toDatumString(downloadID), token, nil)
@@ -130,13 +139,14 @@ func TestDatumDownloadRecordCrud(t *testing.T) {
 func TestDatumMyDownloadsListsJoinedRows(t *testing.T) {
 	store, db, engine, token := seedActivityFixture(t)
 	_ = store
-	recorder := datumJSON(t, engine, http.MethodPost, "/datum/download", token, map[string]interface{}{"fileId": 1001, "userId": 7})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("create status = %d", recorder.Code)
-	}
+	db.nextDownloadID = 1
+	db.downloads = append(db.downloads, map[string]interface{}{
+		"download_id": int64(1), "file_id": int64(1001), "user_id": int64(7),
+		"creat_time": "2026-09-22 10:00:00",
+	})
 
 	// 他人 userId → 403
-	recorder = datumJSON(t, engine, http.MethodGet, "/datum/desktop/download/list/999?pageNum=1&pageSize=10", token, nil)
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/desktop/download/list/999?pageNum=1&pageSize=10", token, nil)
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("foreign list status = %d", recorder.Code)
 	}

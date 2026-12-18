@@ -182,3 +182,46 @@ func TestVerifyDatumCaptchaConsumesChallengeAndReportsStatusError(t *testing.T) 
 		t.Fatalf("valid captcha should pass, got status %d body %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestDatumCaptchaImageRateLimitedWithRetryAfterAndTTL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, redis := newDatumTestStore(t, map[string]string{
+		"security.captcha_image_rate_limit":      "5",
+		"security.sensitive_rate_window_seconds": "60",
+	})
+	engine := gin.New()
+	registerDatumRoutes(engine, store)
+
+	for attempt := 1; attempt <= 5; attempt++ {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/datum/user/captchaImage", nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("captcha request %d status = %d body %s", attempt, recorder.Code, recorder.Body.String())
+		}
+	}
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/datum/user/captchaImage", nil))
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-limit captcha status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("Retry-After") == "" {
+		t.Fatal("429 response must carry Retry-After")
+	}
+	foundTTL := false
+	for key := range redis.counters {
+		if !strings.Contains(key, "rate-limit:captcha-image:") {
+			continue
+		}
+		foundTTL = true
+		ttl, err := redis.do("TTL", key)
+		if err != nil {
+			t.Fatalf("read captcha rate-limit TTL: %v", err)
+		}
+		if parsed, ok := ttl.(int64); !ok || parsed <= 0 {
+			t.Fatalf("captcha rate-limit key TTL = %v, want positive", ttl)
+		}
+	}
+	if !foundTTL {
+		t.Fatal("captcha rate-limit Redis key was not written")
+	}
+}

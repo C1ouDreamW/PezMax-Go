@@ -125,9 +125,9 @@ func run() error {
 	})
 
 	// uploads 目录的对象键均为写入后不变的 UUID/哈希命名，可安全长缓存：
-	// 命中浏览器缓存的二次访问不再消耗上行带宽。
-	uploads := r.Group("/uploads", immutableUploadsCache)
-	uploads.Static("/", "./uploads")
+	// 命中浏览器缓存的二次访问不再消耗上行带宽。静态路由只服务具体文件，
+	// 目录请求（/uploads/）返回 404，避免暴露本地目录列表。
+	kadmin.RegisterUploadsStatic(r, "./uploads", immutableUploadsCache)
 
 	listener, err := listenHTTP(addr)
 	if err != nil {

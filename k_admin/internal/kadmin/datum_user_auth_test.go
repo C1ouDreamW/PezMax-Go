@@ -120,8 +120,8 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 	defer f.mu.Unlock()
 	switch {
 	case strings.Contains(query, "WITH created_user AS"):
-		userName := toDatumString(args[0])
-		if _, exists := f.users[strings.ToLower(userName)]; exists {
+		userName := strings.TrimSpace(toDatumString(args[0]))
+		if f.findUserByFoldName(userName) != nil {
 			return nil, errFakeDuplicateKey
 		}
 		if f.securityInsertErr != nil {
@@ -129,29 +129,29 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		f.nextID++
 		user := &datumUser{UserID: f.nextID, UserName: userName, Password: toDatumString(args[1]), Avatar: toDatumString(args[2]), Status: "1"}
-		f.users[strings.ToLower(userName)] = user
+		f.users[userName] = user
 		f.security[user.UserID] = [2]string{toDatumString(args[3]), toDatumString(args[4])}
 		return []map[string]interface{}{{"user_id": user.UserID}}, nil
 	case strings.Contains(query, "INSERT INTO ptmj_user") && strings.Contains(query, "remark"):
 		// createAdmin：携带 status/count/remark 的管理端建号
-		userName := toDatumString(args[0])
-		if _, exists := f.users[strings.ToLower(userName)]; exists {
+		userName := strings.TrimSpace(toDatumString(args[0]))
+		if f.findUserByFoldName(userName) != nil {
 			return nil, errFakeDuplicateKey
 		}
 		f.nextID++
 		user := &datumUser{UserID: f.nextID, UserName: userName, Password: toDatumString(args[1]),
 			Avatar: toDatumString(args[2]), Count: toDatumInt64(args[3]), Status: toDatumString(args[4]),
 			Remark: toDatumString(args[5]), CreateTime: "2026-09-23 10:00:00", UpdateTime: "2026-09-23 10:00:00"}
-		f.users[strings.ToLower(userName)] = user
+		f.users[userName] = user
 		return []map[string]interface{}{{"user_id": user.UserID}}, nil
 	case strings.Contains(query, "INSERT INTO ptmj_user"):
-		userName := toDatumString(args[0])
-		if _, exists := f.users[strings.ToLower(userName)]; exists {
+		userName := strings.TrimSpace(toDatumString(args[0]))
+		if f.findUserByFoldName(userName) != nil {
 			return nil, errFakeDuplicateKey
 		}
 		f.nextID++
 		user := &datumUser{UserID: f.nextID, UserName: userName, Password: toDatumString(args[1]), Avatar: toDatumString(args[2]), Status: "1"}
-		f.users[strings.ToLower(userName)] = user
+		f.users[userName] = user
 		return []map[string]interface{}{{"user_id": user.UserID}}, nil
 	case strings.Contains(query, "count(*)") && strings.Contains(query, "FROM ptmj_user"):
 		total := int64(0)
@@ -183,8 +183,20 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			}
 		}
 		return rows, nil
-	case strings.Contains(query, "FROM ptmj_user WHERE user_name"):
-		user, exists := f.users[strings.ToLower(toDatumString(args[0]))]
+	case strings.Contains(query, "LOWER(user_name) = LOWER(?)"):
+		name := strings.TrimSpace(toDatumString(args[0]))
+		excludeUserID := int64(0)
+		if len(args) > 1 {
+			excludeUserID = toDatumInt64(args[1])
+		}
+		for _, user := range f.users {
+			if user.UserID != excludeUserID && strings.EqualFold(user.UserName, name) {
+				return []map[string]interface{}{f.userRow(user)}, nil
+			}
+		}
+		return nil, nil
+	case strings.Contains(query, "FROM ptmj_user WHERE user_name = ?"):
+		user, exists := f.users[strings.TrimSpace(toDatumString(args[0]))]
 		if !exists {
 			return nil, nil
 		}
@@ -267,12 +279,23 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		return nil, nil
 	case strings.Contains(query, "FROM ptmj_report WHERE file_id = ? AND user_id = ?"):
-		// FindByFileAndReporter：必须同时按文件与举报人过滤，否则会被误判重复举报。
+		// FindByFileAndReporter：按文件+举报人+（可选）pending 过滤；已结案历史不阻断新举报。
 		rows := []map[string]interface{}{}
+		pendingOnly := strings.Contains(query, "result = '0'")
 		for _, report := range f.reports {
-			if toDatumInt64(report["file_id"]) == toDatumInt64(args[0]) && toDatumInt64(report["user_id"]) == toDatumInt64(args[1]) {
-				rows = append(rows, report)
+			if toDatumInt64(report["file_id"]) != toDatumInt64(args[0]) || toDatumInt64(report["user_id"]) != toDatumInt64(args[1]) {
+				continue
 			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			rows = append(rows, report)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "LIMIT 1") && len(rows) > 1 {
+			rows = rows[:1]
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_report WHERE file_id = ?") && strings.Contains(query, "result = '0'"):
@@ -297,6 +320,26 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			if report["file_id"] == toDatumInt64(args[0]) {
 				rows = append(rows, report)
 			}
+		}
+		return rows, nil
+	case strings.Contains(query, "FROM ptmj_report WHERE result = ?"):
+		want := toDatumString(args[0])
+		rows := []map[string]interface{}{}
+		for _, report := range f.reports {
+			if toDatumString(report["result"]) == want {
+				rows = append(rows, report)
+			}
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "count(*)") {
+			return []map[string]interface{}{{"count": int64(len(rows))}}, nil
+		}
+		if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+			size := toDatumInt64(args[len(args)-2])
+			offset := toDatumInt64(args[len(args)-1])
+			rows = paginateFakeRows(rows, offset, size)
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_report rp") && strings.Contains(query, "count(*)"):
@@ -334,12 +377,59 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			}
 		}
 		return nil, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE bookmark_id = ? AND user_id = ?"):
+		rows := []map[string]interface{}{}
+		pendingOnly := strings.Contains(query, "result = '0'")
+		for _, report := range f.bookmarkReports {
+			if toDatumInt64(report["bookmark_id"]) != toDatumInt64(args[0]) || toDatumInt64(report["user_id"]) != toDatumInt64(args[1]) {
+				continue
+			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			rows = append(rows, report)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "LIMIT 1") && len(rows) > 1 {
+			rows = rows[:1]
+		}
+		return rows, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE bookmark_id = ? AND result = '0'") && strings.Contains(query, "count(*)"):
+		total := int64(0)
+		for _, report := range f.bookmarkReports {
+			if toDatumInt64(report["bookmark_id"]) == toDatumInt64(args[0]) && toDatumString(report["result"]) == "0" {
+				total++
+			}
+		}
+		return []map[string]interface{}{{"count": total}}, nil
 	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE bookmark_id = ?"):
 		rows := []map[string]interface{}{}
 		for _, report := range f.bookmarkReports {
 			if report["bookmark_id"] == toDatumInt64(args[0]) {
 				rows = append(rows, report)
 			}
+		}
+		return rows, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE result = ?"):
+		want := toDatumString(args[0])
+		rows := []map[string]interface{}{}
+		for _, report := range f.bookmarkReports {
+			if toDatumString(report["result"]) == want {
+				rows = append(rows, report)
+			}
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["report_id"]) > toDatumInt64(rows[j]["report_id"])
+		})
+		if strings.Contains(query, "count(*)") {
+			return []map[string]interface{}{{"count": int64(len(rows))}}, nil
+		}
+		if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+			size := toDatumInt64(args[len(args)-2])
+			offset := toDatumInt64(args[len(args)-1])
+			rows = paginateFakeRows(rows, offset, size)
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_bookmark_report rp") && strings.Contains(query, "count(*)"):
@@ -370,9 +460,13 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		return rows, nil
 	case strings.Contains(query, "FROM ptmj_notification") && strings.Contains(query, "display_mode = '0'"):
-		return f.notificationRows("0"), nil
+		visUserID := int64(0)
+		if strings.Contains(query, "(notify_type <> '4' OR upload_user_id = ?)") && len(args) > 0 {
+			visUserID = toDatumInt64(args[len(args)-1])
+		}
+		return f.notificationRowsForDisplay("0", visUserID), nil
 	case strings.Contains(query, "FROM ptmj_notification") && strings.Contains(query, "display_mode = '1'"):
-		return f.notificationRows("1"), nil
+		return f.notificationRowsForDisplay("1", 0), nil
 	case strings.Contains(query, "FROM ptmj_notification WHERE notify_id = ?"):
 		for _, notification := range f.notifications {
 			if notification["notify_id"] == toDatumInt64(args[0]) {
@@ -381,26 +475,9 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		return nil, nil
 	case strings.Contains(query, "FROM ptmj_notification") && strings.Contains(query, "count(*)") && !strings.Contains(query, "WHERE notify_id"):
-		total := int64(len(f.notifications))
-		if strings.Contains(query, "notify_type = ?") && len(args) > 0 {
-			want := toDatumString(args[0])
-			total = 0
-			for _, notification := range f.notifications {
-				if toDatumString(notification["notify_type"]) == want {
-					total++
-				}
-			}
-		}
-		return []map[string]interface{}{{"count": total}}, nil
+		return []map[string]interface{}{{"count": int64(len(f.matchNotificationList(query, args)))}}, nil
 	case strings.Contains(query, "FROM ptmj_notification"):
-		rows := []map[string]interface{}{}
-		for _, notification := range f.notifications {
-			if strings.Contains(query, "notify_type = ?") && toDatumString(notification["notify_type"]) != toDatumString(args[0]) {
-				continue
-			}
-			rows = append(rows, notification)
-		}
-		return rows, nil
+		return f.matchNotificationList(query, args), nil
 	case strings.Contains(query, "FROM ptmj_file_download WHERE download_id = ?") || strings.Contains(query, "FROM ptmj_file_download WHERE download_id"):
 		for _, record := range f.downloads {
 			if record["download_id"] == toDatumInt64(args[0]) {
@@ -408,36 +485,12 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			}
 		}
 		return nil, nil
-	case strings.Contains(query, "FROM ptmj_file_download d") && strings.Contains(query, "count(*)"):
-		total := int64(0)
-		for _, record := range f.downloads {
-			if record["user_id"] == toDatumInt64(args[0]) {
-				total++
-			}
-		}
-		return []map[string]interface{}{{"count": total}}, nil
+	case strings.Contains(query, "count(DISTINCT file_id)") && strings.Contains(query, "FROM ptmj_file_download WHERE user_id"):
+		return []map[string]interface{}{{"count": f.downloadDistinctFileCount(toDatumInt64(args[0]))}}, nil
+	case strings.Contains(query, "FROM ptmj_file_download d") && (strings.Contains(query, "count(*)") || strings.Contains(query, "count(DISTINCT")):
+		return []map[string]interface{}{{"count": f.downloadDistinctFileCount(toDatumInt64(args[0]))}}, nil
 	case strings.Contains(query, "FROM ptmj_file_download d"):
-		rows := []map[string]interface{}{}
-		for _, record := range f.downloads {
-			if record["user_id"] != toDatumInt64(args[0]) {
-				continue
-			}
-			row := map[string]interface{}{}
-			for key, value := range record {
-				row[key] = value
-			}
-			for _, file := range f.files {
-				if file["file_id"] == record["file_id"] {
-					for key, value := range file {
-						if _, exists := row[key]; !exists {
-							row[key] = value
-						}
-					}
-				}
-			}
-			rows = append(rows, row)
-		}
-		return rows, nil
+		return f.downloadJoinedRows(query, args), nil
 	case strings.Contains(query, "SELECT 1 FROM ptmj_file_favorite WHERE"):
 		pair := [2]int64{toDatumInt64(args[0]), toDatumInt64(args[1])}
 		for _, existing := range f.fileFavs {
@@ -469,6 +522,31 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		return rows, nil
 	case strings.Contains(query, "SELECT count(*) AS count FROM ptmj_bookmark_favorite") && !strings.Contains(query, "WHERE"):
 		return []map[string]interface{}{{"count": int64(len(f.bookmarkFavs))}}, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_favorite bf") && strings.Contains(query, "count(*)"):
+		total := int64(0)
+		for pair := range f.bookmarkFavs {
+			if pair[1] == toDatumInt64(args[0]) {
+				total++
+			}
+		}
+		return []map[string]interface{}{{"count": total}}, nil
+	case strings.Contains(query, "FROM ptmj_bookmark_favorite bf"):
+		rows := []map[string]interface{}{}
+		for pair := range f.bookmarkFavs {
+			if pair[1] != toDatumInt64(args[0]) {
+				continue
+			}
+			rows = append(rows, map[string]interface{}{"bookmark_id": pair[0], "user_id": pair[1]})
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return toDatumInt64(rows[i]["bookmark_id"]) > toDatumInt64(rows[j]["bookmark_id"])
+		})
+		if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+			size := toDatumInt64(args[len(args)-2])
+			offset := toDatumInt64(args[len(args)-1])
+			rows = paginateFakeRows(rows, offset, size)
+		}
+		return rows, nil
 	case strings.Contains(query, "SELECT bookmark_id, user_id FROM ptmj_bookmark_favorite"):
 		rows := []map[string]interface{}{}
 		for pair := range f.bookmarkFavs {
@@ -827,7 +905,7 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		if target == nil {
 			return fakeDatumResult{rows: 0}, nil
 		}
-		delete(f.users, strings.ToLower(target.UserName))
+		delete(f.users, target.UserName)
 		return fakeDatumResult{rows: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_user SET") && strings.Contains(query, "update_by = ?"):
 		// updateAdmin：SET 子句按 handler 提供顺序拼接，逐列位置解析
@@ -836,6 +914,7 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		if target == nil {
 			return fakeDatumResult{rows: 0}, nil
 		}
+		oldName := target.UserName
 		columns := []string{"user_name", "password", "avatar", "count", "status", "remark"}
 		argIndex := 0
 		values := map[string]string{}
@@ -852,6 +931,10 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 				}
 			}
 			target.UserName = name
+			if name != oldName {
+				delete(f.users, oldName)
+				f.users[name] = target
+			}
 		}
 		if value, ok := values["password"]; ok {
 			target.Password = value
@@ -872,38 +955,45 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		target.UpdateTime = "2026-09-23 11:00:00"
 		return fakeDatumResult{rows: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_user"):
-		userID := toDatumInt64(args[len(args)-1])
-		for _, user := range f.users {
-			if user.UserID != userID {
-				continue
-			}
+		target := f.findUserByID(toDatumInt64(args[len(args)-1]))
+		if target != nil {
 			switch {
 			case strings.Contains(query, "SET user_name"):
-				newName := strings.ToLower(toDatumString(args[0]))
+				newName := strings.TrimSpace(toDatumString(args[0]))
 				for _, other := range f.users {
-					if other.UserID != userID && strings.ToLower(other.UserName) == newName {
+					if other.UserID != target.UserID && strings.EqualFold(other.UserName, newName) {
 						return nil, errFakeDuplicateKey
 					}
 				}
-				user.UserName = toDatumString(args[0])
+				oldName := target.UserName
+				target.UserName = newName
+				delete(f.users, oldName)
+				f.users[newName] = target
 			case strings.Contains(query, "SET avatar"):
-				user.Avatar = toDatumString(args[0])
+				target.Avatar = toDatumString(args[0])
 			case strings.Contains(query, "SET count = count + 1"):
-				user.Count++
+				target.Count++
 			case strings.Contains(query, "SET count"):
-				if user.Count > 0 {
-					user.Count--
+				if target.Count > 0 {
+					target.Count--
 				}
 			default:
-				user.Password = toDatumString(args[0])
+				target.Password = toDatumString(args[0])
 			}
 		}
 	case strings.Contains(query, "INSERT INTO ptmj_file_download"):
+		fileID, userID := toDatumInt64(args[0]), toDatumInt64(args[1])
+		for _, record := range f.downloads {
+			if toDatumInt64(record["file_id"]) == fileID && toDatumInt64(record["user_id"]) == userID {
+				return fakeDatumResult{rows: 0}, nil
+			}
+		}
 		f.nextDownloadID++
 		f.downloads = append(f.downloads, map[string]interface{}{
-			"download_id": f.nextDownloadID, "file_id": toDatumInt64(args[0]), "user_id": toDatumInt64(args[1]),
+			"download_id": f.nextDownloadID, "file_id": fileID, "user_id": userID,
 			"creat_time": "2026-09-22 10:00:00",
 		})
+		return fakeDatumResult{rows: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_ebook SET del_flag"):
 		// 属主软删：args=(ebook_id, user_id)
 		affected := int64(0)
@@ -1120,16 +1210,22 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 	case strings.Contains(query, "INSERT INTO ptmj_security"):
 		f.security[toDatumInt64(args[0])] = [2]string{toDatumString(args[1]), toDatumString(args[2])}
 	case strings.Contains(query, "UPDATE ptmj_report SET result"):
+		affected := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.reports {
-			if report["report_id"] == toDatumInt64(args[3]) {
-				report["result"] = toDatumString(args[0])
-				report["update_by"] = toDatumString(args[1])
-				report["update_time"] = "2026-09-22 11:00:00"
-				if len(args) > 4 {
-					report["remark"] = toDatumString(args[2])
-				}
+			if report["report_id"] != toDatumInt64(args[3]) {
+				continue
 			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			report["result"] = toDatumString(args[0])
+			report["update_by"] = toDatumString(args[1])
+			report["update_time"] = "2026-09-22 11:00:00"
+			report["remark"] = toDatumString(args[2])
+			affected++
 		}
+		return fakeDatumResult{rows: affected}, nil
 	case strings.Contains(query, "UPDATE ptmj_report SET reason"):
 		updated := int64(0)
 		for _, report := range f.reports {
@@ -1141,12 +1237,22 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		}
 		return fakeDatumResult{rows: updated}, nil
 	case strings.Contains(query, "UPDATE ptmj_bookmark_report SET result"):
+		affected := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.bookmarkReports {
-			if report["report_id"] == toDatumInt64(args[3]) {
-				report["result"] = toDatumString(args[0])
-				report["update_time"] = "2026-09-22 11:00:00"
+			if report["report_id"] != toDatumInt64(args[3]) {
+				continue
 			}
+			if pendingOnly && toDatumString(report["result"]) != "0" {
+				continue
+			}
+			report["result"] = toDatumString(args[0])
+			report["update_by"] = toDatumString(args[1])
+			report["update_time"] = "2026-09-22 11:00:00"
+			report["remark"] = toDatumString(args[2])
+			affected++
 		}
+		return fakeDatumResult{rows: affected}, nil
 	case strings.Contains(query, "UPDATE ptmj_bookmark_report SET reason"):
 		updated := int64(0)
 		for _, report := range f.bookmarkReports {
@@ -1160,8 +1266,10 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 	case strings.Contains(query, "DELETE FROM ptmj_report WHERE report_id"):
 		kept := []map[string]interface{}{}
 		removed := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.reports {
-			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) {
+			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) &&
+				(!pendingOnly || toDatumString(report["result"]) == "0") {
 				removed++
 				continue
 			}
@@ -1172,8 +1280,10 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 	case strings.Contains(query, "DELETE FROM ptmj_bookmark_report WHERE report_id"):
 		keptBR := []map[string]interface{}{}
 		removedBR := int64(0)
+		pendingOnly := strings.Contains(query, "AND result = '0'")
 		for _, report := range f.bookmarkReports {
-			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) {
+			if report["report_id"] == toDatumInt64(args[0]) && report["user_id"] == toDatumInt64(args[1]) &&
+				(!pendingOnly || toDatumString(report["result"]) == "0") {
 				removedBR++
 				continue
 			}
@@ -1280,8 +1390,21 @@ func (f *fakeDatumDB) findUserByID(userID int64) *datumUser {
 	return nil
 }
 
+func (f *fakeDatumDB) findUserByFoldName(name string) *datumUser {
+	name = strings.TrimSpace(name)
+	for _, user := range f.users {
+		if strings.EqualFold(user.UserName, name) {
+			return user
+		}
+	}
+	return nil
+}
+
 func (f *fakeDatumDB) seedUserID(name string) int64 {
-	if user, ok := f.users[strings.ToLower(name)]; ok {
+	if user, ok := f.users[name]; ok {
+		return user.UserID
+	}
+	if user := f.findUserByFoldName(name); user != nil {
 		return user.UserID
 	}
 	return 0
@@ -1423,6 +1546,10 @@ func paginateExamRows(query string, args []interface{}, rows []map[string]interf
 	}
 	size := toDatumInt64(args[len(args)-2])
 	offset := toDatumInt64(args[len(args)-1])
+	return paginateFakeRows(rows, offset, size)
+}
+
+func paginateFakeRows(rows []map[string]interface{}, offset, size int64) []map[string]interface{} {
 	if offset >= int64(len(rows)) {
 		return nil
 	}
@@ -1604,7 +1731,7 @@ func seedDatumUser(t *testing.T, db *fakeDatumDB, username, password, status str
 	t.Helper()
 	db.seedSeq++
 	user := &datumUser{UserID: int64(6 + db.seedSeq), UserName: username, Password: mustHashSecret(t, password), Avatar: "/a.png", Count: 3, Status: status}
-	db.users[strings.ToLower(username)] = user
+	db.users[username] = user
 	if withSecurity {
 		db.security[user.UserID] = [2]string{
 			"你小学的名字|你宠物名字|出生城市",
@@ -1921,6 +2048,333 @@ func TestDatumPasswordRecoveryFlow(t *testing.T) {
 	}
 }
 
+func seedDatumLegacySecurity(t *testing.T, db *fakeDatumDB, userID int64, questions string, answers [3]string) {
+	t.Helper()
+	hashes := make([]string, len(answers))
+	for index, answer := range answers {
+		hashed, err := hashDatumSecret(answer)
+		if err != nil {
+			t.Fatalf("hash legacy answer: %v", err)
+		}
+		hashes[index] = hashed
+	}
+	db.security[userID] = [2]string{questions, strings.Join(hashes, "|")}
+}
+
+func TestDatumRegisterRejectsChineseAndCaseVariantDuplicates(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	engine := datumEngine(t, store)
+	register := func(uuid, username string) *httptest.ResponseRecorder {
+		seedDatumCaptcha(t, store, uuid)
+		return datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+			"username": username, "password": "pass123", "confirmPassword": "pass123",
+			"securityQuestionOne": "q1", "securityAnswerOne": "a1",
+			"securityQuestionTwo": "q2", "securityAnswerTwo": "a2",
+			"securityQuestionThree": "q3", "securityAnswerThree": "a3",
+			"code": "123456", "uuid": uuid,
+		})
+	}
+	if recorder := register("cap-reg-cn", "张三"); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("chinese registration status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["张三"] != nil {
+		t.Fatal("chinese username account was created")
+	}
+	if recorder := register("cap-reg-mixed", "alice张"); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("mixed chinese registration status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := register("cap-reg-case", "ALICE"); recorder.Code != http.StatusConflict {
+		t.Fatalf("case-variant duplicate registration status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestDatumRecoveryTicketBindsUserIDAcrossHistoricalCaseVariants(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "Alice", "legacy-a-pass", "1", true)
+	seedDatumUser(t, db, "alice", "legacy-b-pass", "1", true)
+	aliceAID := db.seedUserID("Alice")
+	aliceBID := db.seedUserID("alice")
+	if aliceAID == aliceBID || aliceAID == 0 || aliceBID == 0 {
+		t.Fatalf("case-variant legacy accounts were not stored separately: %d/%d", aliceAID, aliceBID)
+	}
+	seedDatumLegacySecurity(t, db, aliceAID, "A问题1|A问题2|A问题3", [3]string{"alpha1", "alpha2", "alpha3"})
+	seedDatumLegacySecurity(t, db, aliceBID, "B问题1|B问题2|B问题3", [3]string{"beta1", "beta2", "beta3"})
+	engine := datumEngine(t, store)
+
+	tokenA := profileLogin(t, store, engine, "Alice", "legacy-a-pass", "cap-login-legacy-a")
+	tokenB := profileLogin(t, store, engine, "alice", "legacy-b-pass", "cap-login-legacy-b")
+	for name, token := range map[string]string{"Alice": tokenA, "alice": tokenB} {
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/getInfo", token, nil); recorder.Code != http.StatusOK {
+			t.Fatalf("legacy account %s getInfo status = %d body %s", name, recorder.Code, recorder.Body.String())
+		}
+	}
+
+	seedDatumCaptcha(t, store, "cap-ticket-a")
+	if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=Alice&code=123456&uuid=cap-ticket-a", "", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("ticket issuance for Alice status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	// Ticket minted for Alice's user_id must not authorize a reset against the
+	// case-variant account "alice", even when all of alice's answers are valid.
+	recorder := datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+		"username": "alice", "code": "123456", "uuid": "cap-ticket-a",
+		"securityAnswerOne": "beta1", "securityAnswerTwo": "beta2", "securityAnswerThree": "beta3",
+		"newPassword": "hijacked-pass-1", "confirmPassword": "hijacked-pass-1",
+	})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("cross-case ticket reuse status = %d, want 400 body %s", recorder.Code, recorder.Body.String())
+	}
+	if !verifyDatumSecret(db.users["alice"].Password, "legacy-b-pass") {
+		t.Fatal("cross-case ticket reuse changed the target account password")
+	}
+
+	seedDatumCaptcha(t, store, "cap-ticket-b")
+	if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-ticket-b", "", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("ticket issuance for alice status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	recorder = datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+		"username": "alice", "code": "123456", "uuid": "cap-ticket-b",
+		"securityAnswerOne": "beta1", "securityAnswerTwo": "beta2", "securityAnswerThree": "beta3",
+		"newPassword": "new-b-pass-1", "confirmPassword": "new-b-pass-1",
+	})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy account reset status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if !verifyDatumSecret(db.users["alice"].Password, "new-b-pass-1") {
+		t.Fatal("legacy account password was not updated")
+	}
+	if !verifyDatumSecret(db.users["Alice"].Password, "legacy-a-pass") {
+		t.Fatal("ticket for Alice unexpectedly affected Alice's password")
+	}
+}
+
+func TestDatumRecoveryStepRatesAndLocks(t *testing.T) {
+	t.Run("securityQuestions account limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_question_account_rate_limit": "1",
+			"security.security_question_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "secret5", "1", true)
+		engine := datumEngine(t, store)
+		seedDatumCaptcha(t, store, "cap-q1")
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-q1", "", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("first question request status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		seedDatumCaptcha(t, store, "cap-q2")
+		recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-q2", "", nil)
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second question request status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 securityQuestions response must carry Retry-After")
+		}
+	})
+
+	t.Run("securityQuestions IP limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_question_account_rate_limit": "50",
+			"security.security_question_ip_rate_limit":      "2",
+		})
+		seedDatumUser(t, db, "alice", "secret5", "1", true)
+		seedDatumUser(t, db, "bob", "secret5", "1", true)
+		engine := datumEngine(t, store)
+		for _, tc := range []struct {
+			uuid     string
+			username string
+			want     int
+		}{
+			{"cap-ip-q1", "alice", http.StatusOK},
+			{"cap-ip-q2", "alice", http.StatusOK},
+			{"cap-ip-q3", "bob", http.StatusTooManyRequests},
+		} {
+			seedDatumCaptcha(t, store, tc.uuid)
+			recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName="+tc.username+"&code=123456&uuid="+tc.uuid, "", nil)
+			if recorder.Code != tc.want {
+				t.Fatalf("%s status = %d, want %d body %s", tc.uuid, recorder.Code, tc.want, recorder.Body.String())
+			}
+			if tc.want == http.StatusTooManyRequests && recorder.Header().Get("Retry-After") == "" {
+				t.Fatal("429 IP limit response must carry Retry-After")
+			}
+		}
+	})
+
+	t.Run("resetPasswordBySecurity account limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.reset_password_account_rate_limit":    "1",
+			"security.reset_password_ip_rate_limit":         "50",
+			"security.security_question_account_rate_limit": "50",
+			"security.security_question_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "old-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		seedDatumCaptcha(t, store, "cap-reset-rl-1")
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-reset-rl-1", "", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("step1 status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		reset := func(uuid, newPassword string) *httptest.ResponseRecorder {
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": "alice", "code": "123456", "uuid": uuid,
+				"securityAnswerOne": "a1", "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := reset("cap-reset-rl-1", "new-pass-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("first reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-1") {
+			t.Fatal("first reset did not update password")
+		}
+		seedDatumCaptcha(t, store, "cap-reset-rl-2")
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-reset-rl-2", "", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("second step1 status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := reset("cap-reset-rl-2", "new-pass-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second reset status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 reset response must carry Retry-After")
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-1") {
+			t.Fatal("rate-limited reset changed the password")
+		}
+	})
+
+	t.Run("resetPasswordBySecurity IP limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.reset_password_account_rate_limit":    "50",
+			"security.reset_password_ip_rate_limit":         "2",
+			"security.security_question_account_rate_limit": "50",
+			"security.security_question_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "alice-pass-1", "1", true)
+		seedDatumUser(t, db, "bob", "bob-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		reset := func(uuid, username, newPassword string) *httptest.ResponseRecorder {
+			seedDatumCaptcha(t, store, uuid)
+			if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName="+username+"&code=123456&uuid="+uuid, "", nil); recorder.Code != http.StatusOK {
+				t.Fatalf("%s step1 status = %d body %s", uuid, recorder.Code, recorder.Body.String())
+			}
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": username, "code": "123456", "uuid": uuid,
+				"securityAnswerOne": "a1", "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := reset("cap-ip-reset-1", "alice", "alice-new-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("first IP reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder := reset("cap-ip-reset-2", "bob", "bob-new-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("second IP reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := reset("cap-ip-reset-3", "alice", "alice-new-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("third IP reset status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 IP reset response must carry Retry-After")
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "alice-new-1") {
+			t.Fatal("IP rate-limited reset changed the password")
+		}
+	})
+
+	t.Run("security answer failures lock account", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_answer_failure_threshold":      "2",
+			"security.security_answer_failure_window_minutes": "15",
+			"security.security_answer_lock_minutes":           "15",
+		})
+		seedDatumUser(t, db, "alice", "old-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		resetAttempt := func(uuid, answer string, newPassword string) *httptest.ResponseRecorder {
+			seedDatumCaptcha(t, store, uuid)
+			if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid="+uuid, "", nil); recorder.Code != http.StatusOK {
+				t.Fatalf("%s step1 status = %d body %s", uuid, recorder.Code, recorder.Body.String())
+			}
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": "alice", "code": "123456", "uuid": uuid,
+				"securityAnswerOne": answer, "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := resetAttempt("cap-lock-1", "wrong", "new-pass-1"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("first wrong answer status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := resetAttempt("cap-lock-2", "wrong", "new-pass-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second wrong answer status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("security answer lock 429 must carry Retry-After")
+		}
+		if recorder := resetAttempt("cap-lock-3", "a1", "new-pass-3"); recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("correct answer while locked status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "old-pass-1") {
+			t.Fatal("locked account password was modified")
+		}
+	})
+
+	t.Run("successful reset clears answer failures", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_answer_failure_threshold": "2",
+		})
+		seedDatumUser(t, db, "alice", "old-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		resetAttempt := func(uuid, answer, newPassword string) *httptest.ResponseRecorder {
+			seedDatumCaptcha(t, store, uuid)
+			if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid="+uuid, "", nil); recorder.Code != http.StatusOK {
+				t.Fatalf("%s step1 status = %d body %s", uuid, recorder.Code, recorder.Body.String())
+			}
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": "alice", "code": "123456", "uuid": uuid,
+				"securityAnswerOne": answer, "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := resetAttempt("cap-clear-1", "wrong", "new-pass-1"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("first wrong answer status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder := resetAttempt("cap-clear-2", "a1", "new-pass-2"); recorder.Code != http.StatusOK {
+			t.Fatalf("successful reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-2") {
+			t.Fatal("successful reset did not update password")
+		}
+		if recorder := resetAttempt("cap-clear-3", "wrong", "new-pass-3"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("post-success wrong answer status = %d, want 400 body %s", recorder.Code, recorder.Body.String())
+		}
+	})
+}
+
+func TestDatumLegacyChineseAccountStillLogsInAndReads(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "张三", "legacy-pass", "1", true)
+	engine := datumEngine(t, store)
+	seedDatumCaptcha(t, store, "cap-legacy-cn")
+	recorder := datumJSON(t, engine, http.MethodPost, "/datum/user/login", "", map[string]string{
+		"username": "张三", "password": "legacy-pass", "code": "123456", "uuid": "cap-legacy-cn",
+	})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy chinese login status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	token := datumBody(t, recorder)["data"].(map[string]interface{})["token"].(string)
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/user/getInfo", token, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy chinese getInfo status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	user := datumBody(t, recorder)["data"].(map[string]interface{})["user"].(map[string]interface{})
+	if user["userName"] != "张三" {
+		t.Fatalf("legacy chinese getInfo userName = %v", user["userName"])
+	}
+	seedDatumCaptcha(t, store, "cap-legacy-cn-sec")
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=张三&code=123456&uuid=cap-legacy-cn-sec", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy chinese securityQuestions status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 // 委托 With* 系列到 Query/Exec，满足查询构建器（db.WithDriver().Table().All()）。
 func (f *fakeDatumDB) QueryWithConnection(_ string, query string, args ...interface{}) ([]map[string]interface{}, error) {
 	return f.Query(query, args...)
@@ -1948,12 +2402,176 @@ func (f *fakeDatumDB) ExecWithTx(_ *sql.Tx, query string, args ...interface{}) (
 
 func (f *fakeDatumDB) Name() string { return "postgresql" }
 
-func (f *fakeDatumDB) notificationRows(displayMode string) []map[string]interface{} {
+func (f *fakeDatumDB) notificationRowsForDisplay(displayMode string, visibleToUserID int64) []map[string]interface{} {
 	rows := []map[string]interface{}{}
 	for _, notification := range f.notifications {
-		if toDatumString(notification["status"]) == "0" && toDatumString(notification["display_mode"]) == displayMode {
-			rows = append(rows, notification)
+		if toDatumString(notification["status"]) != "0" || toDatumString(notification["display_mode"]) != displayMode {
+			continue
 		}
+		if visibleToUserID > 0 && toDatumString(notification["notify_type"]) == "4" &&
+			toDatumInt64(notification["upload_user_id"]) != visibleToUserID {
+			continue
+		}
+		rows = append(rows, notification)
+	}
+	return rows
+}
+
+// matchNotificationList emulates NotificationRepo.List: predicate order and
+// placeholders mirror the repository, including the type-4 visibility clause.
+func (f *fakeDatumDB) matchNotificationList(query string, args []interface{}) []map[string]interface{} {
+	idx := 0
+	take := func() interface{} {
+		value := args[idx]
+		idx++
+		return value
+	}
+	var notifyType, title, status, displayMode string
+	var uploadUserID, materialID, visibleToUserID int64
+	if strings.Contains(query, "notify_type = ?") {
+		notifyType = toDatumString(take())
+	}
+	if strings.Contains(query, "title ILIKE ?") {
+		title = strings.Trim(toDatumString(take()), "%")
+	}
+	if strings.Contains(query, "status = ?") {
+		status = toDatumString(take())
+	}
+	if strings.Contains(query, "display_mode = ?") {
+		displayMode = toDatumString(take())
+	}
+	if strings.Contains(query, "AND upload_user_id = ?") {
+		uploadUserID = toDatumInt64(take())
+	}
+	if strings.Contains(query, "material_id = ?") {
+		materialID = toDatumInt64(take())
+	}
+	if strings.Contains(query, "(notify_type <> '4' OR upload_user_id = ?)") {
+		visibleToUserID = toDatumInt64(take())
+	}
+	rows := []map[string]interface{}{}
+	for _, notification := range f.notifications {
+		if notifyType != "" && toDatumString(notification["notify_type"]) != notifyType {
+			continue
+		}
+		if title != "" && !fakeContainsFold(toDatumString(notification["title"]), title) {
+			continue
+		}
+		if status != "" && toDatumString(notification["status"]) != status {
+			continue
+		}
+		if displayMode != "" && toDatumString(notification["display_mode"]) != displayMode {
+			continue
+		}
+		if uploadUserID > 0 && toDatumInt64(notification["upload_user_id"]) != uploadUserID {
+			continue
+		}
+		if materialID > 0 && toDatumInt64(notification["material_id"]) != materialID {
+			continue
+		}
+		if visibleToUserID > 0 && toDatumString(notification["notify_type"]) == "4" &&
+			toDatumInt64(notification["upload_user_id"]) != visibleToUserID {
+			continue
+		}
+		rows = append(rows, notification)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return toDatumInt64(rows[i]["notify_id"]) > toDatumInt64(rows[j]["notify_id"])
+	})
+	if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 2 {
+		size := toDatumInt64(args[len(args)-2])
+		offset := toDatumInt64(args[len(args)-1])
+		rows = paginateFakeRows(rows, offset, size)
+	}
+	return rows
+}
+
+func (f *fakeDatumDB) downloadDistinctFileCount(userID int64) int64 {
+	seen := map[int64]bool{}
+	for _, record := range f.downloads {
+		if toDatumInt64(record["user_id"]) != userID {
+			continue
+		}
+		fileID := toDatumInt64(record["file_id"])
+		if !f.hasActiveFile(fileID) || seen[fileID] {
+			continue
+		}
+		seen[fileID] = true
+	}
+	return int64(len(seen))
+}
+
+func (f *fakeDatumDB) hasActiveFile(fileID int64) bool {
+	for _, file := range f.files {
+		if toDatumInt64(file["file_id"]) == fileID && toDatumInt64(file["del_flag"]) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// downloadJoinedRows emulates the grouped "my downloads" join: one row per
+// file, ordered by the latest download_id, paginated by LIMIT/OFFSET.
+func (f *fakeDatumDB) downloadJoinedRows(query string, args []interface{}) []map[string]interface{} {
+	userID := toDatumInt64(args[0])
+	type groupedDownload struct {
+		row      map[string]interface{}
+		latest   int64
+		earliest string
+	}
+	grouped := map[int64]*groupedDownload{}
+	for _, record := range f.downloads {
+		if toDatumInt64(record["user_id"]) != userID {
+			continue
+		}
+		fileID := toDatumInt64(record["file_id"])
+		if !f.hasActiveFile(fileID) {
+			continue
+		}
+		group, exists := grouped[fileID]
+		if !exists {
+			row := map[string]interface{}{}
+			for key, value := range record {
+				row[key] = value
+			}
+			for _, file := range f.files {
+				if toDatumInt64(file["file_id"]) == fileID {
+					for key, value := range file {
+						if _, present := row[key]; !present {
+							row[key] = value
+						}
+					}
+					break
+				}
+			}
+			group = &groupedDownload{row: row, latest: toDatumInt64(record["download_id"]), earliest: toDatumString(record["creat_time"])}
+			grouped[fileID] = group
+		} else {
+			downloadID := toDatumInt64(record["download_id"])
+			if downloadID > group.latest {
+				group.latest = downloadID
+			}
+			if creatTime := toDatumString(record["creat_time"]); group.earliest == "" || creatTime < group.earliest {
+				group.earliest = creatTime
+			}
+		}
+	}
+	list := make([]*groupedDownload, 0, len(grouped))
+	for _, group := range grouped {
+		group.row["first_download_time"] = group.earliest
+		list = append(list, group)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].latest > list[j].latest
+	})
+	rows := make([]map[string]interface{}, 0, len(list))
+	for _, group := range list {
+		rows = append(rows, group.row)
+	}
+	if strings.Contains(query, "LIMIT ? OFFSET ?") && len(args) >= 3 {
+		size := toDatumInt64(args[len(args)-2])
+		offset := toDatumInt64(args[len(args)-1])
+		rows = paginateFakeRows(rows, offset, size)
 	}
 	return rows
 }

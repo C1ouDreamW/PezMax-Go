@@ -36,6 +36,7 @@ type metricSink interface {
 // RequestLogListener captures every Gin request and persists a sanitized event.
 type RequestLogListener struct {
 	auth      *authService
+	clientIP  *clientIPResolver
 	conn      db.Connection
 	events    chan models.OperationLogEvent
 	metrics   metricSink
@@ -46,9 +47,10 @@ type RequestLogListener struct {
 // NewRequestLogListener starts the bounded database writer queue.
 func NewRequestLogListener(conn db.Connection) *RequestLogListener {
 	listener := &RequestLogListener{
-		auth:   newAuthServiceFromEnv(),
-		conn:   conn,
-		events: make(chan models.OperationLogEvent, requestLogQueueSize),
+		auth:     newAuthServiceFromEnv(),
+		clientIP: newClientIPResolverFromEnv(),
+		conn:     conn,
+		events:   make(chan models.OperationLogEvent, requestLogQueueSize),
 	}
 	listener.workers.Add(requestLogWorkers)
 	for i := 0; i < requestLogWorkers; i++ {
@@ -149,7 +151,7 @@ func (l *RequestLogListener) requestEvent(
 	event := models.OperationLogEvent{
 		Path:       path,
 		Method:     truncateRunes(c.Request.Method, 16),
-		Ip:         truncateRunes(c.ClientIP(), 45),
+		Ip:         truncateRunes(resolveClientIP(c, l.clientIP), 45),
 		Input:      input,
 		EventId:    eventID,
 		EventType:  eventType,
@@ -205,7 +207,7 @@ func requestLogUserID(c *gin.Context, auth *authService) (int64, bool) {
 	if auth == nil {
 		return 0, false
 	}
-	claims, err := auth.parseAccessToken(tokenFromRequest(c))
+	claims, err := auth.validateAccessToken(tokenFromRequest(c))
 	if err != nil || claims.UserID <= 0 {
 		return 0, false
 	}

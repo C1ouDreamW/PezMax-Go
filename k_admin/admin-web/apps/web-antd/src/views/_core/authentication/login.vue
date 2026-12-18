@@ -47,11 +47,13 @@ const formSchema = computed((): VbenFormSchema[] => {
       componentProps: {
         autocomplete: 'off',
         maxlength: 6,
-        placeholder: '请输入图片中的 6 位数字',
+        placeholder: '请输入图片中的 6 位数字/字母',
       },
       fieldName: 'captchaAnswer',
       label: '验证码',
-      rules: z.string().regex(/^\d{6}$/, { message: '请输入 6 位数字验证码' }),
+      rules: z
+        .string()
+        .regex(/^[0-9a-zA-Z]{6}$/, { message: '请输入 6 位数字或字母验证码' }),
       suffix: () =>
         h(
           'button',

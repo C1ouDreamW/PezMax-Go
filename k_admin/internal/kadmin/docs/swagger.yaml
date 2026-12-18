@@ -6701,6 +6701,46 @@ paths:
       summary: 修改平台用户
       tags:
       - 生成业务
+  /platform-users/{id}/password:
+    put:
+      parameters:
+      - description: 记录 ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: 新密码明文
+        in: body
+        name: payload
+        required: true
+        schema:
+          type: object
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 修改平台用户密码（BCrypt DefaultCost）
+      tags:
+      - 生成业务
   /product:
     get:
       parameters:

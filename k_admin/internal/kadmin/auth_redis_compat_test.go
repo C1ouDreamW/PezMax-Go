@@ -169,11 +169,11 @@ func TestAuthRedisSingleUseIntegration(t *testing.T) {
 		}
 	}
 	auth := &authService{redis: client, keyPrefix: prefix}
-	if err := auth.storeRefreshToken("synthetic-refresh-token", 1, time.Now().Add(time.Minute)); err != nil {
+	if err := auth.storeSessionRefreshToken("synthetic-refresh-token", 1, "synthetic-session", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if id, err := auth.consumeRefreshToken("synthetic-refresh-token"); err != nil || id != 1 {
-		t.Fatalf("synthetic refresh record consumption failed: id=%d err=%v", id, err)
+	if id, sessionID, err := auth.consumeSessionRefreshToken("synthetic-refresh-token"); err != nil || id != 1 || sessionID != "synthetic-session" {
+		t.Fatalf("synthetic refresh record consumption failed: id=%d session=%q err=%v", id, sessionID, err)
 	}
 	if _, err := auth.consumeRefreshToken("synthetic-refresh-token"); !errors.Is(err, errInvalidRefreshToken) {
 		t.Fatal("synthetic refresh record must not be reusable")

@@ -626,8 +626,7 @@ func (s *Store) datumFileTextContent(c *gin.Context) {
 		fail(c, http.StatusRequestEntityTooLarge, "文本文件过大，无法预览")
 		return
 	}
-	c.Header("Cache-Control", "no-store")
-	c.Header("X-Content-Type-Options", "nosniff")
+	setDatumPreviewHeaders(c)
 	c.Data(http.StatusOK, "text/plain; charset=utf-8", content)
 }
 
@@ -762,8 +761,16 @@ func (s *Store) datumFileUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "科目不能为空且不超过 64 个字符")
 		return
 	}
+	if !validDatumObjectRoot(subject) {
+		fail(c, http.StatusBadRequest, "科目名称不合法")
+		return
+	}
 	if len(school) > 100 {
 		fail(c, http.StatusBadRequest, "学校名称不能超过 100 个字符")
+		return
+	}
+	if school != "" && !validDatumObjectSegment(school) {
+		fail(c, http.StatusBadRequest, "学校名称不合法")
 		return
 	}
 	if year < 1900 || year > 2100 {
@@ -782,10 +789,6 @@ func (s *Store) datumFileUpload(c *gin.Context) {
 	if !datumAllowedExts[ext] {
 		fail(c, http.StatusBadRequest, "不支持的文件格式：仅支持 doc/docx/pdf/jpg/png/webp/txt/md/ppt/pptx")
 		return
-	}
-	contentType := file.Header.Get("Content-Type")
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = mimeByExt(ext)
 	}
 	if ext == "txt" || ext == "md" {
 		valid, err := validDatumUTF8(opened)
@@ -821,7 +824,15 @@ func (s *Store) datumFileUpload(c *gin.Context) {
 		body = bytes.NewReader(pdf)
 		storedSize = int64(len(pdf))
 		ext = "pdf"
-		contentType = "application/pdf"
+	}
+
+	// 客户端 multipart part 的 Content-Type 完全不可信：曾把 text/html 原样写进
+	// 对象元数据并由 /api/uploads 内联回放，形成存储型 XSS。类型只从已校验的
+	// 扩展名派生，且生成结果必须落在服务端允许的安全类型集合中。
+	contentType, ok := safeDatumUploadContentType(ext)
+	if !ok {
+		fail(c, http.StatusBadRequest, "不支持的文件格式")
+		return
 	}
 
 	unique, err := randomHex(6)

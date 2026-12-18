@@ -20,7 +20,7 @@ type loginRequest struct {
 }
 
 type refreshTokenRequest struct {
-	RefreshToken string `json:"refreshToken" form:"refreshToken"`
+	RefreshToken string `json:"refreshToken"`
 }
 
 type loginResponse struct {
@@ -81,7 +81,7 @@ func (s *Store) login(c *gin.Context) {
 			return
 		}
 	}
-	locked, err := s.security.loginLocked(req.Username, c.ClientIP(), policy)
+	locked, err := s.security.loginLocked(req.Username, resolveClientIP(c, s.clientIP), policy)
 	if err != nil {
 		s.recordLoginAttempt(c, startedAt, req.Username, nil, loginlogs.ResultSystemError, "登录锁定状态检查失败")
 		fail(c, http.StatusServiceUnavailable, "login security storage unavailable")
@@ -114,7 +114,7 @@ func (s *Store) login(c *gin.Context) {
 			if knownUserID == nil {
 				result = loginlogs.ResultAccountNotFound
 			}
-			lockedNow, lockErr := s.security.recordLoginFailure(req.Username, c.ClientIP(), policy)
+			lockedNow, lockErr := s.security.recordLoginFailure(req.Username, resolveClientIP(c, s.clientIP), policy)
 			if lockErr != nil {
 				s.recordLoginAttempt(c, startedAt, req.Username, userID, loginlogs.ResultSystemError, "登录失败计数写入失败")
 				fail(c, http.StatusServiceUnavailable, "login security storage unavailable")
@@ -154,7 +154,7 @@ func (s *Store) login(c *gin.Context) {
 		return
 	}
 
-	if err := s.security.clearLoginFailures(req.Username, c.ClientIP()); err != nil {
+	if err := s.security.clearLoginFailures(req.Username, resolveClientIP(c, s.clientIP)); err != nil {
 		userID := user.Id
 		s.recordLoginAttempt(c, startedAt, req.Username, &userID, loginlogs.ResultSystemError, "登录失败计数清理失败")
 		fail(c, http.StatusServiceUnavailable, "login security storage unavailable")
@@ -188,7 +188,7 @@ func (s *Store) recordLoginAttempt(c *gin.Context, startedAt time.Time, account 
 	}
 	duration := time.Since(startedAt).Milliseconds()
 	if err := s.loginLogs.Record(loginlogs.Attempt{
-		Account: account, UserID: userID, IP: c.ClientIP(), UserAgent: c.GetHeader("User-Agent"),
+		Account: account, UserID: userID, IP: resolveClientIP(c, s.clientIP), UserAgent: c.GetHeader("User-Agent"),
 		Result: result, FailureReason: reason, DurationMs: duration, OccurredAt: time.Now(),
 	}); err != nil {
 		log.Printf("kadmin login audit write failed: %v", err)
@@ -202,7 +202,7 @@ func (s *Store) refreshToken(c *gin.Context) {
 		return
 	}
 
-	userID, err := s.auth.consumeRefreshToken(refreshToken)
+	userID, sessionID, err := s.auth.consumeSessionRefreshToken(refreshToken)
 	if err != nil {
 		if err == errInvalidRefreshToken {
 			fail(c, http.StatusUnauthorized, "invalid refresh token")
@@ -222,7 +222,7 @@ func (s *Store) refreshToken(c *gin.Context) {
 		return
 	}
 
-	tokens, err := s.auth.issueTokenPair(userID)
+	tokens, err := s.auth.issueTokenPairForSession(userID, sessionID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "create token failed")
 		return
@@ -239,7 +239,11 @@ func (s *Store) refreshToken(c *gin.Context) {
 
 func (s *Store) logout(c *gin.Context) {
 	if token := tokenFromRequest(c); token != "" {
-		if claims, err := s.auth.parseAccessToken(token); err == nil {
+		if claims, err := s.auth.parseAccessTokenForLogout(token); err == nil {
+			if err := s.auth.revokeSession(claims.SessionID); err != nil {
+				fail(c, http.StatusInternalServerError, "auth storage unavailable")
+				return
+			}
 			if err := s.auth.blacklistAccessToken(claims); err != nil {
 				fail(c, http.StatusInternalServerError, "auth storage unavailable")
 				return
@@ -247,25 +251,33 @@ func (s *Store) logout(c *gin.Context) {
 		}
 	}
 
-	if err := s.auth.revokeRefreshToken(refreshTokenFromRequest(c)); err != nil {
-		fail(c, http.StatusInternalServerError, "auth storage unavailable")
-		return
+	refreshToken := refreshTokenFromRequest(c)
+	if refreshToken != "" {
+		if sessionID, err := s.auth.refreshTokenSessionID(refreshToken); err == nil && sessionID != "" {
+			if err := s.auth.revokeSession(sessionID); err != nil {
+				fail(c, http.StatusInternalServerError, "auth storage unavailable")
+				return
+			}
+		}
+		if err := s.auth.revokeRefreshToken(refreshToken); err != nil {
+			fail(c, http.StatusInternalServerError, "auth storage unavailable")
+			return
+		}
 	}
 
 	success(c, true)
 }
 
+// refreshTokenFromRequest only reads the refresh token from a POST JSON body.
+// Query/header channels are deliberately rejected so tokens cannot leak into
+// URLs or be replayed through alternate transports.
 func refreshTokenFromRequest(c *gin.Context) string {
+	if c.Request.Method != http.MethodPost {
+		return ""
+	}
 	var req refreshTokenRequest
-	_ = c.ShouldBind(&req)
-	if token := strings.TrimSpace(req.RefreshToken); token != "" {
-		return token
+	if err := c.ShouldBindJSON(&req); err != nil {
+		return ""
 	}
-	if token := strings.TrimSpace(c.GetHeader("X-Refresh-Token")); token != "" {
-		return token
-	}
-	if token := strings.TrimSpace(c.Query("refreshToken")); token != "" {
-		return token
-	}
-	return ""
+	return strings.TrimSpace(req.RefreshToken)
 }

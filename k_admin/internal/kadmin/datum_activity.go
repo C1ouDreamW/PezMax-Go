@@ -30,7 +30,9 @@ func (s *Store) registerDatumActivityRoutes(datumGroup *gin.RouterGroup) {
 	// gin v1.3 下统一走通配分发器。
 	downloads := datumGroup.Group("/download", s.requireDatumAuth())
 	downloads.GET("/*rest", s.datumDownloadGet)
-	downloads.POST("", s.datumDownloadCreate)
+	// Retired write path must answer 405 regardless of session state; streaming
+	// endpoints are the only download-record writers.
+	datumGroup.POST("/download", s.datumDownloadCreate)
 	downloads.PUT("", s.datumDownloadUpdate)
 	downloads.DELETE("/:ids", s.datumDownloadDelete)
 
@@ -124,31 +126,11 @@ type datumDownloadCreateRequest struct {
 	Remark string `json:"remark"`
 }
 
+// datumDownloadCreate is a retired desktop write path: download records are
+// created only by the streaming endpoints. Returning 405 instead of silently
+// appending rows keeps old clients from inflating download counts.
 func (s *Store) datumDownloadCreate(c *gin.Context) {
-	var req datumDownloadCreateRequest
-	_ = c.ShouldBind(&req)
-	userID, ok := datumSessionUser(c, req.UserID)
-	if !ok {
-		return
-	}
-	if req.FileID <= 0 {
-		fail(c, http.StatusBadRequest, "文件 ID 不能为空")
-		return
-	}
-	file, found, err := datum.NewFileRepo(s.conn).FindByID(req.FileID)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "文件查询失败")
-		return
-	}
-	if !found || (file.FileStatus != 1 && file.UserID != userID) {
-		fail(c, http.StatusNotFound, "文件不存在或已删除")
-		return
-	}
-	if err := datum.NewDownloadRepo(s.conn).Create(req.FileID, userID); err != nil {
-		fail(c, http.StatusInternalServerError, "下载记录写入失败")
-		return
-	}
-	success(c, true)
+	fail(c, http.StatusMethodNotAllowed, "下载记录由下载流接口自动写入，不支持直接新增")
 }
 
 type datumDownloadUpdateRequest struct {
@@ -394,11 +376,14 @@ func (s *Store) datumBookmarkFavoriteAdd(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "书签 ID 不能为空")
 		return
 	}
-	// 书签必须存在且未被删除（匿名可见口径即可收藏）。
-	if _, found, err := datum.NewBookmarkRepo(s.conn).FindByID(req.BookmarkID); err != nil {
+	// 书签必须存在、未被删除，且对当前用户可见：匿名可见口径（status=1）或
+	// 本人书签。被举报待复审/下架的他人的书签与不存在一致，避免枚举。
+	bookmark, found, err := datum.NewBookmarkRepo(s.conn).FindByID(req.BookmarkID)
+	if err != nil {
 		fail(c, http.StatusInternalServerError, "书签查询失败")
 		return
-	} else if !found {
+	}
+	if !found || (bookmark.Status != 1 && bookmark.UserID != userID) {
 		fail(c, http.StatusNotFound, "书签不存在或已删除")
 		return
 	}
@@ -419,8 +404,9 @@ func (s *Store) datumBookmarkFavoriteAdd(c *gin.Context) {
 }
 
 func (s *Store) datumBookmarkFavoriteRelations(c *gin.Context) {
+	userID, _ := datumUserIDFrom(c)
 	page, size := datumPageParams(c)
-	result, err := datum.NewBookmarkFavoriteRepo(s.conn).ListAll(page, size)
+	result, err := datum.NewBookmarkFavoriteRepo(s.conn).ListByUserRelations(userID, page, size)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "收藏关系查询失败")
 		return
@@ -559,6 +545,7 @@ func (s *Store) datumDownloadStream(c *gin.Context) {
 	}
 	c.Header("Content-Disposition", disposition)
 	c.Header("Content-Type", contentType)
+	setDatumDownloadResponseHeaders(c)
 	// 强 ETag 支撑客户端 If-Range 断点续传：同一 fileId 的对象键含随机后缀、
 	// 内容写入后不变，id+size 足以标识字节表示。
 	if info.Size > 0 {
@@ -576,6 +563,16 @@ func (s *Store) datumDownloadStream(c *gin.Context) {
 		c.Header("Content-Length", strconv.FormatInt(info.Size, 10))
 	}
 	c.DataFromReader(http.StatusOK, info.Size, contentType, body, map[string]string{})
+}
+
+// setDatumDownloadResponseHeaders hardens blob download responses against
+// MIME sniffing, framing and caching; streaming (Range/206) may render the
+// downloaded binary inline, so these headers apply on every stream response.
+func setDatumDownloadResponseHeaders(c *gin.Context) {
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("X-Frame-Options", "DENY")
+	c.Header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
+	c.Header("Cache-Control", "private, no-store")
 }
 
 // openDatumObject reads an object via the server-configured storage. The
@@ -638,6 +635,7 @@ func (s *Store) datumEbookDownloadStream(c *gin.Context) {
 	}
 	c.Header("Content-Disposition", disposition)
 	c.Header("Content-Type", contentType)
+	setDatumDownloadResponseHeaders(c)
 	if info.Size > 0 {
 		c.Header("ETag", fmt.Sprintf(`"ebook-%d-%d"`, ebook.EbookID, info.Size))
 	}

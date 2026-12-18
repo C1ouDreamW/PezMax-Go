@@ -32,10 +32,20 @@ var menuPermissionSlugs = map[string][]string{
 	"/kadmin/resources":    {files.ReadPermission},
 }
 
+// explicitPermissionOnlyMenuURIs 中的菜单只控制导航可见性，不隐含任何读取权限；
+// 访问接口必须由角色/用户显式持有所需权限（平台用户菜单即此类）。
+var explicitPermissionOnlyMenuURIs = map[string]bool{
+	"/platform-users": true,
+}
+
 // menuPermissionSlugsForUser 返回用户角色已授权菜单对应的页面权限 slug 集合。
-// 与菜单可见性使用同一数据源（goadmin_role_menu），保证“菜单可见即接口可用”。
+// 与菜单可见性使用同一数据源（goadmin_role_menu），保证“菜单可见即接口可用”，
+// 但显式权限菜单（如 /platform-users）不会继承任何隐含权限。
 func (s *Store) menuPermissionSlugsForUser(user models.UserModel) (map[string]bool, error) {
-	roleIDs := user.GetAllRoleId()
+	return s.menuPermissionSlugsForRoleIDs(user.GetAllRoleId())
+}
+
+func (s *Store) menuPermissionSlugsForRoleIDs(roleIDs []interface{}) (map[string]bool, error) {
 	if len(roleIDs) == 0 {
 		return nil, nil
 	}
@@ -52,6 +62,9 @@ func (s *Store) menuPermissionSlugsForUser(user models.UserModel) (map[string]bo
 
 	for _, row := range rows {
 		uri := normalizeMenuURI(toString(row["uri"]))
+		if explicitPermissionOnlyMenuURIs[uri] {
+			continue
+		}
 		pageSlugs := menuPermissionSlugs[uri]
 		if len(pageSlugs) == 0 {
 			pageSlugs, err = s.generatedPagePermissionSlugs(uri)
