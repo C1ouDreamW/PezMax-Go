@@ -29,7 +29,7 @@ func Fail(c *gin.Context, status int, message string) {
 
 const (
 	corsAllowedOriginsEnv = "KADMIN_CORS_ALLOWED_ORIGINS"
-	securityCSP            = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+	securityCSP           = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 )
 
 // defaultCORSAllowedOrigins keeps local development (admin-web dev server,
@@ -48,14 +48,34 @@ var defaultCORSAllowedOrigins = []string{
 
 // SecurityHeaders adds baseline hardening headers to every response. The CSP
 // only permits none for resources, which keeps JSON API responses untouched.
+// Preview streams that must be embedded by the desktop client keep their own
+// handler-level CSP and deliberately omit X-Frame-Options/frame-ancestors:
+// the packaged Electron renderer is a file:// document and could not frame a
+// response carrying frame-ancestors 'none'.
 func SecurityHeaders() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		header := c.Writer.Header()
-		header.Set("X-Content-Type-Options", "nosniff")
-		header.Set("X-Frame-Options", "DENY")
-		header.Set("Referrer-Policy", "no-referrer")
-		header.Set("Content-Security-Policy", securityCSP)
+		applySecurityHeaders(c)
 		c.Next()
+	}
+}
+
+func applySecurityHeaders(c *gin.Context) {
+	header := c.Writer.Header()
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("Referrer-Policy", "no-referrer")
+	if framablePreviewPath(c.Request.URL.Path) {
+		return
+	}
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("Content-Security-Policy", securityCSP)
+}
+
+func framablePreviewPath(path string) bool {
+	switch path {
+	case "/datum/ebook/content", "/datum/file/content", "/datum/knowledge/content":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -87,21 +107,42 @@ func CORSWithOrigins(allowed []string) gin.HandlerFunc {
 		allowlist[normalized] = struct{}{}
 	}
 	return func(c *gin.Context) {
+		applySecurityHeaders(c)
 		addVaryOrigin(c.Writer.Header())
 		origin := strings.TrimSpace(c.GetHeader("Origin"))
 		if origin != "" {
+			if desktopPreviewOrigin(c, origin) {
+				setCORSHeaders(c, origin)
+				c.Next()
+				return
+			}
 			normalized, ok := normalizeCORSOrigin(origin)
 			if ok {
 				if _, allowed := allowlist[normalized]; allowed {
-					c.Header("Access-Control-Allow-Origin", normalized)
-					c.Header("Access-Control-Allow-Credentials", "true")
-					c.Header("Access-Control-Allow-Headers", "Authorization, Access-Token, X-Access-Token, Content-Type, Idempotency-Key, X-Requested-With")
-					c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					setCORSHeaders(c, normalized)
 				}
 			}
 		}
 		c.Next()
 	}
+}
+
+func setCORSHeaders(c *gin.Context, origin string) {
+	c.Header("Access-Control-Allow-Origin", origin)
+	c.Header("Access-Control-Allow-Credentials", "true")
+	c.Header("Access-Control-Allow-Headers", "Authorization, Access-Token, X-Access-Token, Content-Type, Idempotency-Key, X-Requested-With")
+	c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+}
+
+// desktopPreviewOrigin keeps the packaged PezMax desktop client working. It is
+// loaded from file:// and Chromium serializes that opaque origin as "null";
+// scripts on ordinary web origins cannot set Electron's User-Agent, so this
+// narrowly scoped exception does not reopen arbitrary-origin reflection.
+func desktopPreviewOrigin(c *gin.Context, origin string) bool {
+	if origin != "null" && origin != "file://" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(c.GetHeader("User-Agent")), "electron")
 }
 
 func normalizeCORSOrigin(value string) (string, bool) {

@@ -80,7 +80,6 @@ func run() error {
 	// 出站压缩在 QoS 之内挂载，go-admin 控制台资源、Swagger 与 JSON API 一并
 	// 生效；详见 internal/kadmin/gzip.go。
 	r.Use(kadmin.GzipMiddleware())
-	r.Use(kadmin.SecurityHeadersMiddleware())
 	e := engine.Default()
 	addr := net.JoinHostPort(getenv("KADMIN_APP_HOST", "127.0.0.1"), getenv("KADMIN_APP_PORT", "9033"))
 

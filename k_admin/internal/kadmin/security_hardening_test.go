@@ -304,6 +304,66 @@ func TestCORSDefaultAllowlistKeepsLocalAdminOrigins(t *testing.T) {
 	}
 }
 
+func TestCORSAllowsPackagedDesktopPreviewOriginOnlyForElectron(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(cors())
+	engine.GET("/datum/ping", func(c *gin.Context) {
+		success(c, gin.H{"desktop": true})
+	})
+	electronUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Electron/37.2.0 Safari/537.36"
+	for _, origin := range []string{"null", "file://"} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/datum/ping", nil)
+		request.Header.Set("Origin", origin)
+		request.Header.Set("User-Agent", electronUA)
+		engine.ServeHTTP(recorder, request)
+		if got := recorder.Header().Get("Access-Control-Allow-Origin"); got != origin {
+			t.Fatalf("Electron origin %q ACAO = %q", origin, got)
+		}
+		if got := recorder.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+			t.Fatalf("Electron origin %q credentials = %q", origin, got)
+		}
+		assertHasVaryOrigin(t, recorder)
+	}
+	for _, origin := range []string{"null", "file://"} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/datum/ping", nil)
+		request.Header.Set("Origin", origin)
+		request.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0) Chrome/136.0.0.0 Safari/537.36")
+		engine.ServeHTTP(recorder, request)
+		if got := recorder.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("browser origin %q must not be allowed; ACAO = %q", origin, got)
+		}
+	}
+}
+
+func TestSecurityHeadersKeepDesktopFramedPreviewEmbeddable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(SecurityHeadersMiddleware())
+	for _, path := range []string{"/datum/ebook/content", "/datum/file/content", "/datum/knowledge/content"} {
+		engine.GET(path, func(c *gin.Context) {
+			c.Header("Content-Security-Policy", datumPreviewCSP)
+			c.Header("X-Content-Type-Options", "nosniff")
+			c.Status(http.StatusOK)
+		})
+	}
+	for _, path := range []string{"/datum/ebook/content", "/datum/file/content", "/datum/knowledge/content"} {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if got := recorder.Header().Get("X-Frame-Options"); got != "" {
+			t.Fatalf("%s X-Frame-Options = %q, must not block the Electron iframe", path, got)
+		}
+		if got := recorder.Header().Get("Content-Security-Policy"); got != datumPreviewCSP {
+			t.Fatalf("%s Content-Security-Policy = %q, want handler CSP", path, got)
+		}
+		if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("%s X-Content-Type-Options = %q", path, got)
+		}
+	}
+}
+
 func TestSecurityHeadersApplyToAPIAndDatumJSONWithoutChangingBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()

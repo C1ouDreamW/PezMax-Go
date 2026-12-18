@@ -41,7 +41,7 @@ func registerDatumRoutes(r *gin.Engine, s *Store) {
 // login, so the switch is intentionally not consulted here.
 func (s *Store) datumCaptchaImage(c *gin.Context) {
 	policy := s.loadSecurityPolicy()
-	if !s.allowDatumRateLimit(c, "captcha-image", "ip:"+strings.TrimSpace(c.ClientIP()), policy.CaptchaImageRateLimit, policy.SensitiveRateWindow) {
+	if !s.allowDatumRateLimit(c, "captcha-image", "ip:"+strings.TrimSpace(resolveClientIP(c, s.clientIP)), policy.CaptchaImageRateLimit, policy.SensitiveRateWindow) {
 		return
 	}
 	challenge, err := s.security.issueCaptchaRendered(captchaJPEG, policy.CaptchaTTL)

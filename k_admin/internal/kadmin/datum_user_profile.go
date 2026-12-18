@@ -285,7 +285,7 @@ func (s *Store) datumResetPasswordBySecurity(c *gin.Context) {
 		return
 	}
 	policy := s.loadSecurityPolicy()
-	clientIP := strings.TrimSpace(c.ClientIP())
+	clientIP := strings.TrimSpace(resolveClientIP(c, s.clientIP))
 	if !s.allowDatumRateLimit(c, "reset-password-ip", "ip:"+clientIP, policy.ResetPasswordIPRateLimit, policy.SensitiveRateWindow) {
 		return
 	}
