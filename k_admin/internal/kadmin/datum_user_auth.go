@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -243,7 +244,29 @@ func (r *datumUserRepo) findByUserID(userID int64) (*datumUser, error) {
 	return r.scanUser(rows[0]), nil
 }
 
+var errDatumQuestionTooLong = errors.New("密保问题过长，请精简后重试")
+
+// encryptDatumSecurityQuestion 统一校验三组密保问题明文字符数与加密后落库长度，
+// 确保超出 ptmj_security.question varchar(2048) 上限时返回 400 校验错误而非数据库 500。
+func encryptDatumSecurityQuestion(question string) (string, error) {
+	if len([]rune(question)) > secrets.MaxPlainQuestionRunes {
+		return "", errDatumQuestionTooLong
+	}
+	stored, err := secrets.EncryptFromEnv(question)
+	if err != nil {
+		return "", err
+	}
+	if len(stored) > secrets.MaxEncryptedQuestionLen {
+		return "", errDatumQuestionTooLong
+	}
+	return stored, nil
+}
+
 func (r *datumUserRepo) createWithSecurity(userName, passwordHash, avatar, question, answer string) (int64, error) {
+	storedQuestion, err := encryptDatumSecurityQuestion(question)
+	if err != nil {
+		return 0, err
+	}
 	rows, err := r.conn.Query(`WITH created_user AS (
 		INSERT INTO ptmj_user (user_name, password, avatar, status, count, create_time, update_time)
 		VALUES (?, ?, ?, '1', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING user_id
@@ -252,7 +275,7 @@ func (r *datumUserRepo) createWithSecurity(userName, passwordHash, avatar, quest
 		SELECT user_id, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM created_user RETURNING user_id
 	)
 	SELECT user_id FROM created_security`,
-		strings.TrimSpace(userName), passwordHash, avatar, question, answer)
+		strings.TrimSpace(userName), passwordHash, avatar, storedQuestion, answer)
 	if err != nil {
 		return 0, err
 	}
@@ -290,17 +313,21 @@ func (r *datumUserRepo) updateAvatar(userID int64, avatar string) error {
 }
 
 // updateSecurity upserts the pipe-separated Q/A row (answers arrive
-// pre-hashed).
+// pre-hashed; questions are validated and encrypted via encryptDatumSecurityQuestion).
 func (r *datumUserRepo) updateSecurity(userID int64, question, answer string) error {
-	_, err := r.conn.Exec(`INSERT INTO ptmj_security (user_id, question, answer, create_time, update_time)
+	storedQuestion, err := encryptDatumSecurityQuestion(question)
+	if err != nil {
+		return err
+	}
+	_, err = r.conn.Exec(`INSERT INTO ptmj_security (user_id, question, answer, create_time, update_time)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT (user_id) DO UPDATE SET question = EXCLUDED.question, answer = EXCLUDED.answer, update_time = CURRENT_TIMESTAMP`,
-		userID, question, answer)
+		userID, storedQuestion, answer)
 	return err
 }
 
-// securityRow reads the pipe-separated Q/A row: question = q1|q2|q3,
-// answer = bcrypt(a1)|bcrypt(a2)|bcrypt(a3).
+// securityRow reads the pipe-separated Q/A row, transparently decrypting
+// AES-GCM question ciphertexts while remaining compatible with legacy plaintext rows.
 func (r *datumUserRepo) securityRow(userID int64) (question, answer string, found bool, err error) {
 	rows, err := r.conn.Query(`SELECT question, answer FROM ptmj_security WHERE user_id = ?`, userID)
 	if err != nil {
@@ -309,7 +336,12 @@ func (r *datumUserRepo) securityRow(userID int64) (question, answer string, foun
 	if len(rows) == 0 {
 		return "", "", false, nil
 	}
-	return toDatumString(rows[0]["question"]), toDatumString(rows[0]["answer"]), true, nil
+	rawQuestion := toDatumString(rows[0]["question"])
+	plainQuestion, decErr := secrets.DecryptFromEnv(rawQuestion)
+	if decErr != nil {
+		return "", "", false, decErr
+	}
+	return plainQuestion, toDatumString(rows[0]["answer"]), true, nil
 }
 
 func toDatumInt64(value interface{}) int64 {
@@ -632,6 +664,13 @@ func (s *Store) datumRegister(c *gin.Context) {
 	case strings.TrimSpace(req.SecurityQuestionOne) == "" || strings.TrimSpace(req.SecurityQuestionTwo) == "" || strings.TrimSpace(req.SecurityQuestionThree) == "":
 		fail(c, http.StatusBadRequest, "密保问题不能为空")
 		return
+	case len([]rune(strings.Join([]string{
+		strings.TrimSpace(req.SecurityQuestionOne),
+		strings.TrimSpace(req.SecurityQuestionTwo),
+		strings.TrimSpace(req.SecurityQuestionThree),
+	}, "|"))) > secrets.MaxPlainQuestionRunes:
+		fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
+		return
 	case strings.TrimSpace(req.SecurityAnswerOne) == "" || strings.TrimSpace(req.SecurityAnswerTwo) == "" || strings.TrimSpace(req.SecurityAnswerThree) == "":
 		fail(c, http.StatusBadRequest, "密保答案不能为空")
 		return
@@ -675,6 +714,10 @@ func (s *Store) datumRegister(c *gin.Context) {
 	answer := strings.Join(answerHashes, "|")
 	userID, err := repo.createWithSecurity(req.Username, passwordHash, strings.TrimSpace(req.Avatar), question, answer)
 	if err != nil {
+		if errors.Is(err, errDatumQuestionTooLong) {
+			fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
+			return
+		}
 		if strings.Contains(err.Error(), "duplicate key") {
 			fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
 			return

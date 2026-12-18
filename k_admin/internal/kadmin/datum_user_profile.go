@@ -388,6 +388,10 @@ func (s *Store) datumUpdateSecurity(c *gin.Context) {
 	}
 	repo := &datumUserRepo{conn: s.conn}
 	if err := repo.updateSecurity(userID, strings.Join(questions, "|"), strings.Join(hashes, "|")); err != nil {
+		if errors.Is(err, errDatumQuestionTooLong) {
+			fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
+			return
+		}
 		fail(c, http.StatusInternalServerError, "密保更新失败")
 		return
 	}
