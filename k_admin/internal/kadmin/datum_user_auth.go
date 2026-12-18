@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -645,6 +646,10 @@ func (s *Store) datumRegister(c *gin.Context) {
 	var req datumRegisterRequest
 	_ = c.ShouldBind(&req)
 	req.Username = strings.TrimSpace(req.Username)
+	normalizedAvatar := ""
+	if !avatar.IsBlank(req.Avatar) {
+		normalizedAvatar = avatar.NormalizeForWrite(req.Avatar)
+	}
 	switch {
 	case req.Username == "":
 		fail(c, http.StatusBadRequest, "用户名不能为空")
@@ -674,7 +679,7 @@ func (s *Store) datumRegister(c *gin.Context) {
 	case strings.TrimSpace(req.SecurityAnswerOne) == "" || strings.TrimSpace(req.SecurityAnswerTwo) == "" || strings.TrimSpace(req.SecurityAnswerThree) == "":
 		fail(c, http.StatusBadRequest, "密保答案不能为空")
 		return
-	case len(req.Avatar) > 255:
+	case len(normalizedAvatar) > 255:
 		fail(c, http.StatusBadRequest, "头像地址格式错误")
 		return
 	}
@@ -712,8 +717,15 @@ func (s *Store) datumRegister(c *gin.Context) {
 		strings.TrimSpace(req.SecurityQuestionThree),
 	}, "|")
 	answer := strings.Join(answerHashes, "|")
-	userID, err := repo.createWithSecurity(req.Username, passwordHash, strings.TrimSpace(req.Avatar), question, answer)
+	avatarURL := normalizedAvatar
+	avatarWarning := ""
+	cleanupAvatar := func() {}
+	if avatarURL == "" {
+		avatarURL, avatarWarning, cleanupAvatar = avatar.ProvisionDefaultWithCleanup(c.Request.Context(), req.Username)
+	}
+	userID, err := repo.createWithSecurity(req.Username, passwordHash, avatarURL, question, answer)
 	if err != nil {
+		cleanupAvatar()
 		if errors.Is(err, errDatumQuestionTooLong) {
 			fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
 			return
@@ -726,6 +738,12 @@ func (s *Store) datumRegister(c *gin.Context) {
 		return
 	}
 	result := gin.H{"userId": userID}
+	if avatarURL != "" {
+		result["avatar"] = avatarURL
+	}
+	if avatarWarning != "" {
+		result["avatarWarning"] = avatarWarning
+	}
 	if req.AutoLogin {
 		// The account is already committed; a session storage failure does
 		// not turn registration into a failure or invite a duplicate retry.
@@ -920,7 +938,7 @@ func (s *Store) datumGetInfo(c *gin.Context) {
 			"userId":   user.UserID,
 			"userName": user.UserName,
 			"nickName": user.UserName,
-			"avatar":   user.Avatar,
+			"avatar":   avatar.ResolveForRead(user.Avatar),
 			"count":    user.Count,
 			"status":   user.Status,
 		},

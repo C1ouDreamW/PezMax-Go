@@ -2,6 +2,7 @@ package kadmin
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
@@ -2732,5 +2735,82 @@ func TestRequestLogRedactsSecurityQuestionsAndAnswers(t *testing.T) {
 				t.Fatalf("expected [REDACTED] marker in captured input: %s", captured)
 			}
 		})
+	}
+}
+
+func TestDatumRegisterDefaultAvatarAndDegrade(t *testing.T) {
+	t.Setenv("KADMIN_MINIO_ENABLED", "true")
+	t.Setenv("KADMIN_MINIO_ENDPOINT", "minio:9000")
+	t.Setenv("KADMIN_MINIO_BUCKET", "ptmj")
+	t.Setenv("KADMIN_MINIO_PUBLIC_BASE", "http://files.example.com:29000")
+
+	origPut, origDel := avatar.PutDefaultObject, avatar.DeleteDefaultObject
+	t.Cleanup(func() {
+		avatar.PutDefaultObject = origPut
+		avatar.DeleteDefaultObject = origDel
+	})
+	avatar.PutDefaultObject = func(_ context.Context, objectKey string, _ []byte, _ string) (string, error) {
+		return "http://files.example.com:29000/ptmj/" + objectKey, nil
+	}
+	avatar.DeleteDefaultObject = func(_ context.Context, _ string) error { return nil }
+
+	store, db := newDatumAuthStore(t, nil)
+	engine := datumEngine(t, store)
+
+	// 1. 注册时未传头像 -> 自动生成默认头像并落库纯公网 MinIO URL。
+	seedDatumCaptcha(t, store, "cap-default-ava")
+	regRec := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+		"username": "ava_new", "password": "pass123", "confirmPassword": "pass123",
+		"securityQuestionOne": "q1", "securityAnswerOne": "a1",
+		"securityQuestionTwo": "q2", "securityAnswerTwo": "a2",
+		"securityQuestionThree": "q3", "securityAnswerThree": "a3",
+		"code": "123456", "uuid": "cap-default-ava",
+	})
+	if regRec.Code != http.StatusOK {
+		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+	created := db.users["ava_new"]
+	if created == nil || !strings.HasPrefix(created.Avatar, "http://files.example.com:29000/ptmj/avatars/datum/default/") {
+		t.Fatalf("created user avatar = %+v", created)
+	}
+
+	// 2. 注册时 MinIO 异常 -> 平滑降级为空头像，不阻断建号流程。
+	avatar.PutDefaultObject = func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+		return "", errors.New("minio offline")
+	}
+	seedDatumCaptcha(t, store, "cap-degraded-ava")
+	degRec := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+		"username": "ava_degraded", "password": "pass123", "confirmPassword": "pass123",
+		"securityQuestionOne": "q1", "securityAnswerOne": "a1",
+		"securityQuestionTwo": "q2", "securityAnswerTwo": "a2",
+		"securityQuestionThree": "q3", "securityAnswerThree": "a3",
+		"code": "123456", "uuid": "cap-degraded-ava",
+	})
+	if degRec.Code != http.StatusOK {
+		t.Fatalf("degraded register status=%d body=%s", degRec.Code, degRec.Body.String())
+	}
+	if db.users["ava_degraded"] == nil || db.users["ava_degraded"].Avatar != "" {
+		t.Fatalf("degraded user = %+v", db.users["ava_degraded"])
+	}
+
+	// 3. 历史「本地前缀 + MinIO 地址」拼接形态在用户详情与榜单读取时均无损还原，且不原地篡改库内行。
+	legacyAvatar := "http://127.0.0.1:8080/dev-api/http://minio:9000/ptmj/avatars/old.png"
+	db.users["ava_degraded"].Avatar = legacyAvatar
+	detailRec := datumJSON(t, engine, http.MethodGet, fmt.Sprintf("/datum/user/%d", db.users["ava_degraded"].UserID), "", nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("detail status=%d body=%s", detailRec.Code, detailRec.Body.String())
+	}
+	detailData := datumBody(t, detailRec)["data"].(map[string]interface{})
+	if detailData["avatar"] != "http://files.example.com:29000/ptmj/avatars/old.png" {
+		t.Fatalf("resolved legacy avatar = %v", detailData["avatar"])
+	}
+	rankRows := datumRankRows([]datum.UploaderRank{
+		{UserID: db.users["ava_degraded"].UserID, UserName: "ava_degraded", Avatar: legacyAvatar, Uploads: 5},
+	}, false)
+	if len(rankRows) != 1 || rankRows[0]["avatar"] != "http://files.example.com:29000/ptmj/avatars/old.png" {
+		t.Fatalf("resolved legacy rank avatar = %+v", rankRows)
+	}
+	if db.users["ava_degraded"].Avatar != legacyAvatar {
+		t.Fatalf("read path mutated stored legacy avatar: %q", db.users["ava_degraded"].Avatar)
 	}
 }

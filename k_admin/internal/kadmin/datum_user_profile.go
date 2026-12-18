@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/fileurl"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/storage"
 	"github.com/gin-gonic/gin"
@@ -58,7 +59,7 @@ func (s *Store) datumProfile(c *gin.Context) {
 		"userId":   user.UserID,
 		"userName": user.UserName,
 		"nickName": user.UserName,
-		"avatar":   user.Avatar,
+		"avatar":   avatar.ResolveForRead(user.Avatar),
 		"count":    user.Count,
 		"status":   user.Status,
 	})
@@ -125,17 +126,21 @@ func (s *Store) datumUpdateAvatar(c *gin.Context) {
 	userID, _ := datumUserIDFrom(c)
 	var req datumAvatarRequest
 	_ = c.ShouldBind(&req)
-	avatar := strings.TrimSpace(req.Avatar)
-	if avatar == "" || len(avatar) > 500 {
+	if avatar.IsBlank(req.Avatar) {
 		fail(c, http.StatusBadRequest, "头像地址格式错误")
 		return
 	}
-	if err := (&datumUserRepo{conn: s.conn}).updateAvatar(userID, avatar); err != nil {
+	normalized := avatar.NormalizeForWrite(req.Avatar)
+	if normalized == "" || len(normalized) > 255 {
+		fail(c, http.StatusBadRequest, "头像地址格式错误")
+		return
+	}
+	if err := (&datumUserRepo{conn: s.conn}).updateAvatar(userID, normalized); err != nil {
 		fail(c, http.StatusInternalServerError, "头像更新失败")
 		return
 	}
 	s.invalidateDatumRank()
-	success(c, gin.H{"avatar": avatar})
+	success(c, gin.H{"avatar": normalized})
 }
 
 // datumUploadAvatar accepts a multipart "file" (jpg/png/gif, ≤2MB), stores it
