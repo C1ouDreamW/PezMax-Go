@@ -34,7 +34,7 @@ type authService struct {
 	accessTTL  time.Duration
 	issuer     string
 	keyPrefix  string
-	redis      *authRedisClient
+	redis      redisDoer
 	refreshTTL time.Duration
 	secret     []byte
 }
@@ -51,6 +51,7 @@ type tokenPair struct {
 	AccessToken      string
 	RefreshExpiresAt time.Time
 	RefreshToken     string
+	SessionID        string
 }
 
 type accessTokenClaims struct {
@@ -58,6 +59,7 @@ type accessTokenClaims struct {
 	IssuedAt  int64  `json:"iat"`
 	Issuer    string `json:"iss,omitempty"`
 	JTI       string `json:"jti"`
+	SessionID string `json:"sid"`
 	Type      string `json:"typ"`
 	UserID    int64  `json:"userId"`
 }
@@ -93,18 +95,40 @@ func newAuthRedisClientFromEnv() *authRedisClient {
 }
 
 func (a *authService) issueTokenPair(userID int64) (tokenPair, error) {
+	sessionID, err := randomHex(16)
+	if err != nil {
+		return tokenPair{}, err
+	}
+	return a.issueTokenPairForSession(userID, sessionID)
+}
+
+// issueTokenPairForSession keeps every access/refresh token minted by a login
+// (including rotation successors) bound to one revocable session id.
+func (a *authService) issueTokenPairForSession(userID int64, sessionID string) (tokenPair, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return tokenPair{}, errInvalidAccessToken
+	}
+	accessTTL := a.accessTTL
+	if accessTTL <= 0 {
+		accessTTL = defaultAccessTokenTTL
+	}
+	refreshTTL := a.refreshTTL
+	if refreshTTL <= 0 {
+		refreshTTL = defaultRefreshTokenTTL
+	}
 	now := time.Now()
 	jti, err := randomHex(16)
 	if err != nil {
 		return tokenPair{}, err
 	}
 
-	accessExpiresAt := now.Add(a.accessTTL)
+	accessExpiresAt := now.Add(accessTTL)
 	claims := accessTokenClaims{
 		ExpiresAt: accessExpiresAt.Unix(),
 		IssuedAt:  now.Unix(),
 		Issuer:    a.issuer,
 		JTI:       jti,
+		SessionID: sessionID,
 		Type:      "access",
 		UserID:    userID,
 	}
@@ -119,8 +143,8 @@ func (a *authService) issueTokenPair(userID int64) (tokenPair, error) {
 		return tokenPair{}, err
 	}
 
-	refreshExpiresAt := now.Add(a.refreshTTL)
-	if err := a.storeRefreshToken(refreshToken, userID, refreshExpiresAt); err != nil {
+	refreshExpiresAt := now.Add(refreshTTL)
+	if err := a.storeSessionRefreshToken(refreshToken, userID, sessionID, refreshExpiresAt); err != nil {
 		return tokenPair{}, err
 	}
 
@@ -129,10 +153,22 @@ func (a *authService) issueTokenPair(userID int64) (tokenPair, error) {
 		AccessToken:      accessToken,
 		RefreshExpiresAt: refreshExpiresAt,
 		RefreshToken:     refreshToken,
+		SessionID:        sessionID,
 	}, nil
 }
 
 func (a *authService) parseAccessToken(token string) (accessTokenClaims, error) {
+	return a.parseAccessTokenWithExpiry(token, true)
+}
+
+// parseAccessTokenForLogout verifies the same signature/claim invariants but
+// tolerates an expired access token so logout can still revoke the session it
+// belongs to. It must never be used to authenticate a request.
+func (a *authService) parseAccessTokenForLogout(token string) (accessTokenClaims, error) {
+	return a.parseAccessTokenWithExpiry(token, false)
+}
+
+func (a *authService) parseAccessTokenWithExpiry(token string, checkExpiry bool) (accessTokenClaims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return accessTokenClaims{}, errInvalidAccessToken
@@ -174,13 +210,13 @@ func (a *authService) parseAccessToken(token string) (accessTokenClaims, error) 
 		return accessTokenClaims{}, errInvalidAccessToken
 	}
 
-	if claims.Type != "access" || claims.UserID <= 0 || claims.JTI == "" {
+	if claims.Type != "access" || claims.UserID <= 0 || claims.JTI == "" || strings.TrimSpace(claims.SessionID) == "" {
 		return accessTokenClaims{}, errInvalidAccessToken
 	}
 	if claims.Issuer != a.issuer {
 		return accessTokenClaims{}, errInvalidAccessToken
 	}
-	if claims.ExpiresAt <= time.Now().Unix() {
+	if checkExpiry && claims.ExpiresAt <= time.Now().Unix() {
 		return accessTokenClaims{}, errInvalidAccessToken
 	}
 
@@ -224,26 +260,96 @@ func (a *authService) storeRefreshToken(
 	return err
 }
 
+func (a *authService) storeSessionRefreshToken(
+	refreshToken string,
+	userID int64,
+	sessionID string,
+	expiresAt time.Time,
+) error {
+	ttl := int(time.Until(expiresAt).Seconds())
+	if ttl <= 0 {
+		return errInvalidRefreshToken
+	}
+
+	_, err := a.redis.do(
+		"SET",
+		a.refreshTokenKey(refreshToken),
+		strconv.FormatInt(userID, 10)+":"+sessionID,
+		"EX",
+		strconv.Itoa(ttl),
+	)
+	return err
+}
+
+// consumeRefreshToken is retained for compatibility; it delegates to the
+// session-bound path so legacy sid-less refresh records cannot bypass
+// revocation checks.
 func (a *authService) consumeRefreshToken(refreshToken string) (int64, error) {
+	userID, _, err := a.consumeSessionRefreshToken(refreshToken)
+	return userID, err
+}
+
+// consumeSessionRefreshToken accepts only session-bound refresh records. Legacy
+// records without a session id are rejected because logout could never revoke
+// them (and they would bypass the session-wide revocation watermark).
+func (a *authService) consumeSessionRefreshToken(refreshToken string) (int64, string, error) {
 	reply, err := a.redis.do("GETDEL", a.refreshTokenKey(refreshToken))
 	if err == errRedisNil {
-		return 0, errInvalidRefreshToken
+		return 0, "", errInvalidRefreshToken
 	}
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-
 	value, ok := reply.(string)
 	if !ok {
-		return 0, errInvalidRefreshToken
+		return 0, "", errInvalidRefreshToken
 	}
+	userID, sessionID, err := parseSessionRefreshRecord(value)
+	if err != nil {
+		return 0, "", err
+	}
+	revoked, err := a.isSessionRevoked(sessionID)
+	if err != nil {
+		return 0, "", err
+	}
+	if revoked {
+		return 0, "", errInvalidRefreshToken
+	}
+	return userID, sessionID, nil
+}
 
-	userID, err := strconv.ParseInt(value, 10, 64)
+func parseSessionRefreshRecord(value string) (int64, string, error) {
+	parts := strings.SplitN(value, ":", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[1]) == "" {
+		return 0, "", errInvalidRefreshToken
+	}
+	userID, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil || userID <= 0 {
-		return 0, errInvalidRefreshToken
+		return 0, "", errInvalidRefreshToken
 	}
+	return userID, parts[1], nil
+}
 
-	return userID, nil
+func (a *authService) refreshTokenSessionID(refreshToken string) (string, error) {
+	if strings.TrimSpace(refreshToken) == "" {
+		return "", errInvalidRefreshToken
+	}
+	reply, err := a.redis.do("GET", a.refreshTokenKey(refreshToken))
+	if err == errRedisNil {
+		return "", errInvalidRefreshToken
+	}
+	if err != nil {
+		return "", err
+	}
+	value, ok := reply.(string)
+	if !ok {
+		return "", errInvalidRefreshToken
+	}
+	_, sessionID, err := parseSessionRefreshRecord(value)
+	if err != nil {
+		return "", err
+	}
+	return sessionID, nil
 }
 
 func (a *authService) revokeRefreshToken(refreshToken string) error {
@@ -285,12 +391,91 @@ func (a *authService) isAccessTokenBlacklisted(jti string) (bool, error) {
 	return exists == 1, nil
 }
 
+// revokeSession marks a login session (all access tokens and refresh tokens
+// sharing its sid) as revoked until every token that could still be checked
+// has expired.
+func (a *authService) revokeSession(sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	refreshTTL := a.refreshTTL
+	if refreshTTL <= 0 {
+		refreshTTL = defaultRefreshTokenTTL
+	}
+	accessTTL := a.accessTTL
+	if accessTTL <= 0 {
+		accessTTL = defaultAccessTokenTTL
+	}
+	ttl := int(refreshTTL.Seconds())
+	accessSeconds := int(accessTTL.Seconds())
+	if accessSeconds > ttl {
+		ttl = accessSeconds
+	}
+	if ttl <= 0 {
+		ttl = int(defaultRefreshTokenTTL.Seconds())
+	}
+	_, err := a.redis.do(
+		"SET",
+		a.sessionRevokedKey(sessionID),
+		"1",
+		"EX",
+		strconv.Itoa(ttl),
+	)
+	return err
+}
+
+func (a *authService) isSessionRevoked(sessionID string) (bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return true, nil
+	}
+	reply, err := a.redis.do("EXISTS", a.sessionRevokedKey(sessionID))
+	if err != nil {
+		return false, err
+	}
+	exists, ok := reply.(int64)
+	if !ok {
+		return false, fmt.Errorf("unexpected redis EXISTS reply: %T", reply)
+	}
+	return exists == 1, nil
+}
+
+// validateAccessToken is the single JWT acceptance path. Every caller that
+// trusts bearer claims must use it so revoked/legacy tokens cannot bypass
+// checks by skipping a particular handler's blacklist lookup.
+func (a *authService) validateAccessToken(token string) (accessTokenClaims, error) {
+	claims, err := a.parseAccessToken(token)
+	if err != nil {
+		return accessTokenClaims{}, err
+	}
+	blacklisted, err := a.isAccessTokenBlacklisted(claims.JTI)
+	if err != nil {
+		return accessTokenClaims{}, err
+	}
+	if blacklisted {
+		return accessTokenClaims{}, errInvalidAccessToken
+	}
+	revoked, err := a.isSessionRevoked(claims.SessionID)
+	if err != nil {
+		return accessTokenClaims{}, err
+	}
+	if revoked {
+		return accessTokenClaims{}, errInvalidAccessToken
+	}
+	return claims, nil
+}
+
 func (a *authService) refreshTokenKey(refreshToken string) string {
 	return fmt.Sprintf("%s:refresh:%s", a.keyPrefix, tokenHash(refreshToken))
 }
 
 func (a *authService) blacklistKey(jti string) string {
 	return fmt.Sprintf("%s:blacklist:%s", a.keyPrefix, jti)
+}
+
+func (a *authService) sessionRevokedKey(sessionID string) string {
+	return fmt.Sprintf("%s:session-revoked:%s", a.keyPrefix, sessionID)
 }
 
 func signHS256(data []byte, secret []byte) []byte {
