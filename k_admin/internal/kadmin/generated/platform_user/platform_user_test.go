@@ -573,3 +573,92 @@ func TestPlatformUserPasswordEndpointHashesAndRequiresUpdatePermission(t *testin
 		t.Fatalf("missing target status=%d body=%s, want 404", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestPlatformUserStatusNarrowUpdateRoute(t *testing.T) {
+	conn := newFakePlatformDB()
+	conn.rows[1] = &fakePlatformUserRow{
+		UserID:   1,
+		UserName: "alice",
+		Password: "$2a$10$originalStoredHashDoNotLeak000000000000000000000000000",
+		Avatar:   "http://files.example.com:29000/ptmj/avatars/alice.png",
+		Count:    9,
+		Status:   "1",
+		Remark:   "keep-me",
+	}
+	conn.nextID = 2
+	engine, permissionCalls := newPlatformTestServer(t, conn)
+
+	// 1. 窄更新仅传 status，返回 200 且不含 password 字段或哈希，且不覆盖其他列。
+	rec := platformRequest(t, engine, http.MethodPut, "/api/platform-users/1?fields=status", map[string]string{
+		"status": "0",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("narrow status update code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	assertNoPasswordLeak(t, rec.Body.String(), conn.rows[1].Password)
+	if conn.rows[1].Status != "0" {
+		t.Fatalf("status=%q want 0", conn.rows[1].Status)
+	}
+	if conn.rows[1].Avatar != "http://files.example.com:29000/ptmj/avatars/alice.png" ||
+		conn.rows[1].Count != 9 ||
+		conn.rows[1].Remark != "keep-me" ||
+		conn.rows[1].Password != "$2a$10$originalStoredHashDoNotLeak000000000000000000000000000" {
+		t.Fatalf("narrow status update clobbered unrelated fields: %+v", conn.rows[1])
+	}
+
+	foundPerm := false
+	for _, call := range *permissionCalls {
+		if strings.Contains(call, "PUT /api/platform-users/1="+UpdatePermission) {
+			foundPerm = true
+		}
+	}
+	if !foundPerm {
+		t.Fatalf("status update route did not check %s; calls=%v", UpdatePermission, *permissionCalls)
+	}
+
+	// 2. 非法状态值必须返回 400 且不修改数据库。
+	for _, bad := range []string{"", "2", "enable", "banned"} {
+		rec = platformRequest(t, engine, http.MethodPut, "/api/platform-users/1?fields=status", map[string]string{
+			"status": bad,
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid status %q code=%d body=%s, want 400", bad, rec.Code, rec.Body.String())
+		}
+		if conn.rows[1].Status != "0" {
+			t.Fatalf("invalid status %q mutated stored status to %q", bad, conn.rows[1].Status)
+		}
+	}
+
+	// 3. 缺少 system:platform_user:update 权限时必须拒绝并返回 403。
+	gin.SetMode(gin.TestMode)
+	deniedEngine := gin.New()
+	api := deniedEngine.Group("/api")
+	if err := Register(api, Dependencies{
+		Connection:  conn,
+		RequireAuth: func(c *gin.Context) { c.Next() },
+		RequirePermission: func(codes ...string) gin.HandlerFunc {
+			return func(c *gin.Context) {
+				for _, code := range codes {
+					if code == UpdatePermission {
+						c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "message": "forbidden"})
+						return
+					}
+				}
+				c.Next()
+			}
+		},
+		RegisterAuditResource:   func(string, string, func(string) interface{}) {},
+		RegisterIdempotentRoute: func(string) {},
+	}); err != nil {
+		t.Fatalf("Register deniedEngine: %v", err)
+	}
+	deniedRec := platformRequest(t, deniedEngine, http.MethodPut, "/api/platform-users/1?fields=status", map[string]string{
+		"status": "1",
+	})
+	if deniedRec.Code != http.StatusForbidden {
+		t.Fatalf("missing update permission code=%d body=%s, want 403", deniedRec.Code, deniedRec.Body.String())
+	}
+	if conn.rows[1].Status != "0" {
+		t.Fatalf("unauthorized status update mutated stored status to %q", conn.rows[1].Status)
+	}
+}

@@ -262,6 +262,19 @@ func (r *repository) updatePassword(id int64, plainPassword string) error {
 	return nil
 }
 
+// updateStatus 仅针对唯一封号真源列 ptmj_user.status 执行局部原子更新，避免快捷封禁回写整行列表快照。
+func (r *repository) updateStatus(id int64, status string) (PlatformUser, error) {
+	result, err := r.conn.Exec(`UPDATE public.ptmj_user SET status = ?, update_time = ? WHERE user_id = ?`, status, nowText(), id)
+	if err != nil {
+		return PlatformUser{}, fmt.Errorf("update platform_user status %d: %w", id, err)
+	}
+	affected, _ := result.RowsAffected()
+	if affected == 0 {
+		return PlatformUser{}, errPlatformUserNotFound
+	}
+	return r.mustFind(id)
+}
+
 func (r *repository) delete(id int64) error {
 	result, err := r.conn.Exec(`DELETE FROM public.ptmj_user WHERE user_id = ?`, id)
 	if err != nil {
