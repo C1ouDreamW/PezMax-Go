@@ -88,6 +88,14 @@ export function updatePlatformUserPassword(id: number, password: string) {
   });
 }
 
+// 仅更新唯一封号真源列 ptmj_user.status，避免快捷封禁回写整行列表快照。
+export function updatePlatformUserStatus(id: number, status: string) {
+  return request<PlatformUser>(`/api/platform-users/${id}?fields=status`, {
+    method: 'PUT',
+    body: JSON.stringify({ status }),
+  });
+}
+
 export function deletePlatformUser(id: number) {
   return request<boolean>(`/api/platform-users/${id}`, { method: 'DELETE' });
 }

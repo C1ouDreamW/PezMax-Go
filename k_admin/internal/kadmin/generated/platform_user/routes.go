@@ -179,6 +179,20 @@ func (h *handler) update(c *gin.Context) {
 		httpx.Fail(c, http.StatusBadRequest, "invalid platform_user payload")
 		return
 	}
+	if strings.TrimSpace(c.Query("fields")) == "status" {
+		status := strings.TrimSpace(payload.Status)
+		if status != "0" && status != "1" {
+			httpx.Fail(c, http.StatusBadRequest, "账号状态仅支持 0（封禁）或 1（正常）")
+			return
+		}
+		item, err := h.repo.updateStatus(id, status)
+		if err != nil {
+			respondPlatformUserError(c, err)
+			return
+		}
+		httpx.Success(c, item)
+		return
+	}
 	if message := validatePlatformUserPayload(payload); message != "" {
 		httpx.Fail(c, http.StatusBadRequest, message)
 		return
