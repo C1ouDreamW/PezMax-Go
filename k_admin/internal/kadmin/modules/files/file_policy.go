@@ -23,6 +23,45 @@ const (
 	maxRequestSize  = maxFileSize + (1 << 20)
 )
 
+// 公开对象代理的安全响应：只允许图片内联，nosniff + CSP 阻止字节被当作
+// HTML/SVG/脚本解释执行。
+const publicUploadCSP = "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox"
+
+// publicUploadPrefixes 是 /api/uploads 匿名读取的完整公开前缀白名单。
+// 只有头像（avatars/）与书签封面（bookmarks/）是公开对象；datum 文件/电子书
+// 对象键（任意学科/ebook/）必须经过各自的内容端点鉴权与审核状态校验。
+var publicUploadPrefixes = []string{"avatars", "bookmarks"}
+
+func isPublicUploadObjectKey(objectKey string) bool {
+	segments := strings.Split(objectKey, "/")
+	if len(segments) < 2 {
+		return false
+	}
+	for _, prefix := range publicUploadPrefixes {
+		if segments[0] == prefix {
+			return true
+		}
+	}
+	return false
+}
+
+func publicUploadImageContentType(objectKey string) (string, bool) {
+	switch strings.ToLower(path.Ext(objectKey)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg", true
+	case ".png":
+		return "image/png", true
+	case ".gif":
+		return "image/gif", true
+	case ".webp":
+		return "image/webp", true
+	case ".bmp":
+		return "image/bmp", true
+	default:
+		return "", false
+	}
+}
+
 const (
 	filePurposeAvatar      = "avatar"
 	filePurposeEditorImage = "editor-image"
@@ -278,7 +317,9 @@ func validateAvatar(file *multipart.FileHeader) (validatedAvatar, error) {
 func safeImageExt(filename string, contentType string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch ext {
-	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg":
+	// SVG is intentionally excluded: http.DetectContentType never accepts it as
+	// an image, and the public proxy whitelist would reject the resulting key.
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp":
 		return ext
 	}
 	switch contentType {

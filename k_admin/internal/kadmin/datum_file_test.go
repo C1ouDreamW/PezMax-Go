@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"io"
-
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -251,5 +252,141 @@ func TestDatumFileDetailOwnerVisibility(t *testing.T) {
 	}
 	if datumBody(t, recorder)["data"].(map[string]interface{})["fileName"] != "待审.pdf" {
 		t.Fatal("detail payload mismatch")
+	}
+}
+
+func TestDatumFileUploadForcesContentTypeFromValidatedExtension(t *testing.T) {
+	for _, test := range []struct {
+		name, filename, declared, wantType string
+		content                            []byte
+	}{
+		{"md declared text/html", "notes.md", "text/html; charset=utf-8", "text/plain; charset=utf-8", []byte("<script>alert(1)</script>")},
+		{"txt declared text/html", "notes.txt", "text/html", "text/plain; charset=utf-8", []byte("<html><script>alert(1)</script></html>")},
+		{"pdf declared text/html", "evil.pdf", "text/html; charset=utf-8", "application/pdf", []byte("<script>alert(1)</script>")},
+		{"png declared text/html", "evil.png", "text/html", "image/png", []byte("<script>alert(1)</script>")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, db, engine, token := seedActivityFixture(t)
+			originalPut := datumFilePut
+			var storedTypes []string
+			datumFilePut = func(_ context.Context, objectKey string, body io.Reader, size int64, contentType string) (string, error) {
+				storedTypes = append(storedTypes, contentType)
+				data, err := io.ReadAll(body)
+				if err != nil || int64(len(data)) != size {
+					t.Fatalf("stored data size = %d, want %d, err = %v", len(data), size, err)
+				}
+				return "http://files.example.com/ptmj/" + objectKey, nil
+			}
+			t.Cleanup(func() { datumFilePut = originalPut })
+
+			payload, formType := datumMultipartWithContentType(t, test.filename, test.declared, test.content, map[string]string{
+				"fileName": test.filename, "fileSubject": "math", "fileSchool": "QLU", "fileYear": "2025", "fileType": "1",
+			})
+			request := httptest.NewRequest(http.MethodPost, "/datum/file", bytes.NewReader(payload.Bytes()))
+			request.Header.Set("Content-Type", formType)
+			request.Header.Set("Authorization", "Bearer "+token)
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("upload status = %d body %s", recorder.Code, recorder.Body.String())
+			}
+			if len(storedTypes) != 1 || storedTypes[0] != test.wantType {
+				t.Fatalf("stored content types = %v, want [%s]", storedTypes, test.wantType)
+			}
+			if len(db.files) != 2 {
+				t.Fatalf("files = %d, want 2", len(db.files))
+			}
+		})
+	}
+}
+
+// The datum object key starts with the user-supplied subject; it must never
+// collide with /api/uploads' public namespace (avatars/, bookmarks/) or escape
+// via path separators from the school field.
+func TestDatumFileUploadRejectsObjectKeysOutsideDatumNamespace(t *testing.T) {
+	for _, test := range []struct {
+		name, subject, school string
+	}{
+		{"avatars subject", "avatars", "QLU"},
+		{"bookmarks subject", "bookmarks", "QLU"},
+		{"case-folded avatars subject", "Avatars", "QLU"},
+		{"ebook subject", "ebook", "QLU"},
+		{"slash in subject", "avatars/pending", "QLU"},
+		{"dotdot subject", "..", "QLU"},
+		{"slash in school", "math", "../avatars"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, db, engine, token := seedActivityFixture(t)
+			originalPut := datumFilePut
+			putCalled := false
+			datumFilePut = func(_ context.Context, objectKey string, _ io.Reader, _ int64, _ string) (string, error) {
+				putCalled = true
+				return "", io.EOF
+			}
+			t.Cleanup(func() { datumFilePut = originalPut })
+
+			fields := map[string]string{
+				"fileName": "notes.md", "fileSubject": test.subject,
+				"fileYear": "2025", "fileType": "1",
+			}
+			if test.school != "" {
+				fields["fileSchool"] = test.school
+			}
+			payload, formType := datumMultipartWithContentType(t, "notes.md", "text/html", []byte("hello"), fields)
+			request := httptest.NewRequest(http.MethodPost, "/datum/file", bytes.NewReader(payload.Bytes()))
+			request.Header.Set("Content-Type", formType)
+			request.Header.Set("Authorization", "Bearer "+token)
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("upload status = %d body %s", recorder.Code, recorder.Body.String())
+			}
+			if putCalled {
+				t.Fatal("rejected upload still reached storage")
+			}
+			if len(db.files) != 1 {
+				t.Fatalf("files = %d, want only the seeded row", len(db.files))
+			}
+		})
+	}
+}
+
+func TestDatumFileTextPreviewSecurityHeaders(t *testing.T) {
+	_, db, engine, _ := seedActivityFixture(t)
+	db.files = nil
+	const content = "<script>alert(1)</script>"
+	seedApprovedFile(db, 1001, 7, "preview.md", "math", 4, 2024, 1)
+	row := db.files[len(db.files)-1]
+	row["file_url"] = "http://127.0.0.1:29000/ptmj/docs/preview.md"
+	row["file_format"] = "md"
+	row["file_size"] = int64(len(content))
+
+	localRoot := t.TempDir()
+	t.Setenv("KADMIN_MINIO_ENABLED", "false")
+	t.Setenv("KADMIN_FILE_LOCAL_ROOT", localRoot)
+	target := filepath.Join(localRoot, "docs", "preview.md")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/file/content?fileId=1001", "", nil)
+	if recorder.Code != http.StatusOK || recorder.Body.String() != content {
+		t.Fatalf("preview status = %d body = %q", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q", got)
+	}
+	if got := recorder.Header().Get("Content-Security-Policy"); got != datumPreviewCSP {
+		t.Fatalf("Content-Security-Policy = %q", got)
+	}
+	cacheControl := recorder.Header().Get("Cache-Control")
+	if !strings.Contains(cacheControl, "no-store") || strings.Contains(cacheControl, "immutable") || strings.Contains(cacheControl, "public") {
+		t.Fatalf("Cache-Control = %q", cacheControl)
 	}
 }

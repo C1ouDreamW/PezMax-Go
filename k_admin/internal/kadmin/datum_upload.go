@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -12,6 +13,59 @@ import (
 
 const datumMultipartMemory = 8 << 20
 const datumMultipartOverhead = 1 << 20
+
+// 预览内容只对当前会话有效，禁止公共长缓存；CSP + nosniff 双重阻断把
+// 文本/电子书字节当作 HTML 解释执行。
+const datumPreviewCSP = "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox"
+
+func setDatumPreviewHeaders(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", datumPreviewCSP)
+}
+
+// datumReservedObjectRoots are object-key roots owned by other namespaces.
+// datum file uploads compose their key from the user-supplied subject, so a
+// subject like "avatars" would publish pending datum uploads through the
+// anonymous /api/uploads proxy prefix whitelist.
+var datumReservedObjectRoots = map[string]bool{
+	"avatars": true, "bookmarks": true, "ebook": true,
+}
+
+func validDatumObjectSegment(value string) bool {
+	if value == "" || value == "." || value == ".." {
+		return false
+	}
+	return !strings.ContainsAny(value, "/\\\x00")
+}
+
+func validDatumObjectRoot(value string) bool {
+	return validDatumObjectSegment(value) && !datumReservedObjectRoots[strings.ToLower(value)]
+}
+
+// safeDatumUploadContentType maps a validated extension to the only content
+// type we are willing to persist. Client-supplied multipart Content-Type is
+// ignored: previously it was stored as object metadata and replayed inline.
+func safeDatumUploadContentType(ext string) (string, bool) {
+	switch ext {
+	case "pdf":
+		return "application/pdf", true
+	case "epub":
+		return "application/epub+zip", true
+	case "mobi", "azw3":
+		return "application/x-mobipocket-ebook", true
+	case "jpg", "jpeg":
+		return "image/jpeg", true
+	case "png":
+		return "image/png", true
+	case "webp":
+		return "image/webp", true
+	case "txt", "md":
+		return "text/plain; charset=utf-8", true
+	default:
+		return "", false
+	}
+}
 
 func datumMultipartFile(c *gin.Context, maxFileBytes int64, missingMessage string) (*multipart.FileHeader, bool) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxFileBytes+datumMultipartOverhead)

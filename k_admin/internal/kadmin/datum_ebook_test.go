@@ -98,8 +98,35 @@ func TestDatumEbookPreviewContent(t *testing.T) {
 	if recorder.Header().Get("ETag") == "" {
 		t.Fatal("ETag missing on preview stream")
 	}
+	if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q", got)
+	}
+	if got := recorder.Header().Get("Content-Security-Policy"); got != datumPreviewCSP {
+		t.Fatalf("Content-Security-Policy = %q", got)
+	}
+	cacheControl := recorder.Header().Get("Cache-Control")
+	if !strings.Contains(cacheControl, "no-store") || strings.Contains(cacheControl, "immutable") || strings.Contains(cacheControl, "public") {
+		t.Fatalf("Cache-Control = %q", cacheControl)
+	}
 	if db.ebookDownloads != 0 {
 		t.Fatalf("preview must not write download records, got %d", db.ebookDownloads)
+	}
+
+	// Range/ETag 协商在新增安全头后仍保持可用。
+	etag := recorder.Header().Get("ETag")
+	recorder = datumJSONWithHeaders(t, engine, http.MethodGet, "/datum/ebook/content?ebookId=2001", token, nil,
+		map[string]string{"Range": "bytes=2-"})
+	if recorder.Code != http.StatusPartialContent {
+		t.Fatalf("range preview status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Body.String(); got != payload[2:] {
+		t.Fatalf("range preview body = %q, want %q", got, payload[2:])
+	}
+	if recorder.Header().Get("ETag") != etag {
+		t.Fatalf("ETag changed between preview requests: %q vs %q", recorder.Header().Get("ETag"), etag)
+	}
+	if recorder.Header().Get("X-Content-Type-Options") != "nosniff" || recorder.Header().Get("Content-Security-Policy") != datumPreviewCSP {
+		t.Fatalf("security headers missing on range response: %v", recorder.Header())
 	}
 
 	// 未上架且非属主 → 404
@@ -370,6 +397,78 @@ func TestDatumEbookUploadAndDelete(t *testing.T) {
 	}
 	if user.Count != 5 {
 		t.Fatalf("count = %d, want 5（删除应回退计数器）", user.Count)
+	}
+}
+
+func TestDatumEbookUploadForcesContentTypeFromValidatedExtension(t *testing.T) {
+	for _, test := range []struct {
+		name, filename, declared, wantType string
+		content                            []byte
+	}{
+		{"pdf declared text/html", "evil.pdf", "text/html; charset=utf-8", "application/pdf", []byte("<script>alert(1)</script>")},
+		{"epub declared text/html", "book.epub", "text/html", "application/epub+zip", []byte("<script>alert(1)</script>")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, db, engine, token := seedActivityFixture(t)
+			originalPut := datumFilePut
+			var storedTypes []string
+			datumFilePut = func(_ context.Context, objectKey string, body io.Reader, size int64, contentType string) (string, error) {
+				storedTypes = append(storedTypes, contentType)
+				data, err := io.ReadAll(body)
+				if err != nil || int64(len(data)) != size {
+					t.Fatalf("stored data size = %d, want %d, err = %v", len(data), size, err)
+				}
+				return "http://files.example.com/ptmj/" + objectKey, nil
+			}
+			t.Cleanup(func() { datumFilePut = originalPut })
+
+			payload, formType := datumMultipartWithContentType(t, test.filename, test.declared, test.content, map[string]string{
+				"ebookName": test.filename, "ebookSubject": "编程", "ebookType": "1",
+			})
+			request := httptest.NewRequest(http.MethodPost, "/datum/ebook/upload", bytes.NewReader(payload.Bytes()))
+			request.Header.Set("Content-Type", formType)
+			request.Header.Set("Authorization", "Bearer "+token)
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("upload status = %d body %s", recorder.Code, recorder.Body.String())
+			}
+			if len(storedTypes) != 1 || storedTypes[0] != test.wantType {
+				t.Fatalf("stored content types = %v, want [%s]", storedTypes, test.wantType)
+			}
+			if len(db.ebooks) != 1 {
+				t.Fatalf("ebooks = %d, want 1", len(db.ebooks))
+			}
+		})
+	}
+}
+
+func TestDatumEbookUploadRejectsPathSubject(t *testing.T) {
+	for _, subject := range []string{"../avatars", "编程/../avatars", ".."} {
+		t.Run(subject, func(t *testing.T) {
+			_, db, engine, token := seedActivityFixture(t)
+			originalPut := datumFilePut
+			putCalled := false
+			datumFilePut = func(_ context.Context, objectKey string, _ io.Reader, _ int64, _ string) (string, error) {
+				putCalled = true
+				return "", io.EOF
+			}
+			t.Cleanup(func() { datumFilePut = originalPut })
+			payload, formType := datumMultipartWithContentType(t, "book.epub", "text/html", []byte("PK.epub"), map[string]string{
+				"ebookName": "book.epub", "ebookSubject": subject, "ebookType": "1",
+			})
+			request := httptest.NewRequest(http.MethodPost, "/datum/ebook/upload", bytes.NewReader(payload.Bytes()))
+			request.Header.Set("Content-Type", formType)
+			request.Header.Set("Authorization", "Bearer "+token)
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("upload status = %d body %s", recorder.Code, recorder.Body.String())
+			}
+			if putCalled || len(db.ebooks) != 0 {
+				t.Fatalf("rejected upload reached storage=%v ebooks=%d", putCalled, len(db.ebooks))
+			}
+		})
 	}
 }
 

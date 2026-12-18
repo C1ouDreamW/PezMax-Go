@@ -417,6 +417,10 @@ func (s *Store) datumEbookUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "学科分类不能为空且不超过 64 个字符")
 		return
 	}
+	if !validDatumObjectSegment(subject) {
+		fail(c, http.StatusBadRequest, "学科分类不合法")
+		return
+	}
 	ebookType := toDatumInt64(strings.TrimSpace(c.PostForm("ebookType")))
 	if _, known := datumEbookTypeNames[ebookType]; !known {
 		fail(c, http.StatusBadRequest, "电子书类型不正确")
@@ -428,9 +432,12 @@ func (s *Store) datumEbookUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "不支持的电子书格式：仅支持 pdf/epub/mobi/azw3")
 		return
 	}
-	contentType := file.Header.Get("Content-Type")
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = mimeByExt(ext)
+	// 不信任 multipart part 声明的 Content-Type（曾导致 text/html 写入对象
+	// 元数据）；内容类型只由校验通过的电子书扩展名派生。
+	contentType, ok := safeDatumUploadContentType(ext)
+	if !ok {
+		fail(c, http.StatusBadRequest, "不支持的电子书格式：仅支持 pdf/epub/mobi/azw3")
+		return
 	}
 
 	unique, err := randomHex(6)
@@ -530,6 +537,7 @@ func (s *Store) datumEbookContent(c *gin.Context) {
 	}
 	c.Header("Content-Disposition", disposition)
 	c.Header("Content-Type", contentType)
+	setDatumPreviewHeaders(c)
 	// 强 ETag 支撑客户端缓存与 If-Range 续拉：对象键写入后不变，
 	// id+size 足以标识字节表示（与 /datum/download/file 同款约定）。
 	if info.Size > 0 {
