@@ -106,6 +106,7 @@ func TestSafeImageExt(t *testing.T) {
 		{filename: "avatar.JPEG", contentType: "image/jpeg", want: ".jpeg"},
 		{filename: "avatar.txt", contentType: "image/webp", want: ".webp"},
 		{filename: "avatar", contentType: "image/unknown", want: ".img"},
+		{filename: "avatar.svg", contentType: "image/png", want: ".png"},
 	}
 	for _, test := range tests {
 		if actual := safeImageExt(test.filename, test.contentType); actual != test.want {

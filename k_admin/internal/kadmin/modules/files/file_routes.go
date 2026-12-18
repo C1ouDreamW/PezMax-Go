@@ -6,7 +6,6 @@ import (
 	"mime"
 	"net/http"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -238,33 +237,66 @@ func (h *handler) uploadUserAvatar(c *gin.Context) {
 	})
 }
 
+var newUploadFileService = newFileServiceFromEnv
+
+func cleanPublicUploadPath(param string) (string, error) {
+	value := strings.TrimPrefix(param, "/")
+	if value == "" || strings.ContainsAny(value, "\\\x00") || strings.TrimSpace(value) != value {
+		return "", storage.ErrInvalidObjectKey
+	}
+	for _, segment := range strings.Split(value, "/") {
+		// Windows treats trailing dots/spaces as aliases for "." / ".."; reject
+		// those forms and control characters before any filesystem lookup.
+		if segment == "" || segment == "." || segment == ".." ||
+			strings.TrimRight(segment, ". ") != segment ||
+			strings.ContainsAny(segment, "\\\x00") ||
+			strings.IndexFunc(segment, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return "", storage.ErrInvalidObjectKey
+		}
+	}
+	cleaned, err := storage.CleanObjectKey(value)
+	if err != nil || cleaned != value {
+		return "", storage.ErrInvalidObjectKey
+	}
+	return cleaned, nil
+}
+
+func setPublicUploadHeaders(c *gin.Context, contentType string) {
+	// UUID/随机命名对象写入后不变，公开图片可长缓存；但类型固定在安全图片
+	// 白名单，绝不回放对象元数据里攻击者声明的 text/html。
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.Header("Content-Type", contentType)
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", publicUploadCSP)
+}
+
 func (h *handler) serveUploadedFile(c *gin.Context) {
-	objectKey, err := storage.CleanObjectKey(c.Param("path"))
+	objectKey, err := cleanPublicUploadPath(c.Param("path"))
 	if err != nil {
 		httpx.Fail(c, http.StatusBadRequest, "invalid file path")
 		return
 	}
+	if !isPublicUploadObjectKey(objectKey) {
+		httpx.Fail(c, http.StatusNotFound, "file not found")
+		return
+	}
+	contentType, ok := publicUploadImageContentType(objectKey)
+	if !ok {
+		httpx.Fail(c, http.StatusNotFound, "file not found")
+		return
+	}
 
-	service := newFileServiceFromEnv()
+	service := newUploadFileService()
 	if localPath, ok := service.localPath(objectKey); ok {
-		// 头像/封面对象键为 UUID 命名、写入后不变，匿名可读，公开长缓存。
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		setPublicUploadHeaders(c, contentType)
 		c.File(localPath)
 		return
 	}
 
-	body, info, err := service.openRemote(c.Request.Context(), objectKey)
+	body, _, err := service.openRemote(c.Request.Context(), objectKey)
 	if err == nil {
 		defer body.Close()
-		contentType := info.ContentType
-		if contentType == "" {
-			contentType = mime.TypeByExtension(filepath.Ext(objectKey))
-		}
-		if contentType == "" {
-			contentType = "application/octet-stream"
-		}
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.Header("Content-Type", contentType)
+		setPublicUploadHeaders(c, contentType)
 		if seeker, ok := body.(io.ReadSeeker); ok {
 			http.ServeContent(c.Writer, c.Request, path.Base(objectKey), time.Time{}, seeker)
 			return
