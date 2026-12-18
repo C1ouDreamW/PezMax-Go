@@ -1,5 +1,4 @@
 import request from '@/utils/request'
-import { getToken } from '@/utils/auth'
 
 // 查询电子书列表（匿名可读，仅已上架；keyword 匹配书名/作者/出版社）
 export function listEbook(query) {
@@ -28,10 +27,24 @@ export function fetchEbookContent(ebookId) {
     })
 }
 
-// 在线预览地址（inline 流；iframe/epub.js 直连场景用 query token）
-export function ebookPreviewUrl(ebookId) {
+// 在线预览地址（inline 流；iframe/epub.js 直连场景不能带 Authorization 头）。
+// 先用已认证会话换取 15 分钟、绑定当前用户与单本电子书的签名票据，绝不把
+// 120 小时会话令牌放进 URL/日志/历史。
+export async function ebookPreviewUrl(ebookId) {
+    const result = await request({
+        url: '/datum/ebook/preview-ticket',
+        method: 'get',
+        params: { ebookId }
+    })
+    const previewPath = result?.data?.url
+    if (!previewPath) {
+        throw new Error('电子书预览凭据获取失败')
+    }
+    if (/^https?:\/\//i.test(previewPath)) {
+        return previewPath
+    }
     const base = import.meta.env.VITE_APP_BASE_API
-    return `${base}/datum/ebook/content?ebookId=${ebookId}&token=${encodeURIComponent(getToken() || '')}`
+    return `${base}${previewPath}`
 }
 
 // 下载地址（attachment 流；主进程 downloadFileDirectly 用 Bearer 头携带 token）

@@ -973,7 +973,7 @@ const loadEpub = async () => {
       const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
       book = ePub(arrayBuffer)
     } else {
-      // openAs: 'epub' 强制按压缩包加载——预览 URL（/datum/ebook/content?ebookId=…）
+      // openAs: 'epub' 强制按压缩包加载——预览 URL（/datum/ebook/content?ebookId=…&ticket=…）
       // 路径无扩展名，epub.js 会误判为目录模式去请求 META-INF/container.xml 而失败
       book = ePub(tab.url, { openAs: 'epub' })
     }

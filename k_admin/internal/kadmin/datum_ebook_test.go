@@ -3,6 +3,7 @@ package kadmin
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/files"
 )
@@ -134,6 +136,87 @@ func TestDatumEbookPreviewContent(t *testing.T) {
 	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ebook/content?ebookId=2002", token, nil)
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("unapproved content status = %d", recorder.Code)
+	}
+}
+
+func TestDatumEbookPreviewTicketAuth(t *testing.T) {
+	store, db, engine, token := seedActivityFixture(t)
+	seedEbook(db, 2001, 7, "公开书", "作者", "epub", "编程", 1)
+	seedEbook(db, 2002, 7, "待审书", "作者", "epub", "编程", 0)
+
+	localRoot := t.TempDir()
+	t.Setenv("KADMIN_MINIO_ENABLED", "false")
+	t.Setenv("KADMIN_FILE_LOCAL_ROOT", localRoot)
+	target := filepath.Join(localRoot, "books", "go.epub")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(target, []byte("PK.epub-ticket"), 0o644); err != nil {
+		t.Fatalf("write object: %v", err)
+	}
+
+	// Ticket issuance requires a header session; the old session-token query
+	// parameter must not authenticate the ticket endpoint.
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/ebook/preview-ticket?ebookId=2001", "", nil)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous ticket status = %d", recorder.Code)
+	}
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ebook/preview-ticket?ebookId=2001&token="+token, "", nil)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("query session token must not mint a ticket, status = %d", recorder.Code)
+	}
+
+	// Owner can mint a ticket for a pending ebook; the resulting URL carries a
+	// signed ticket, never the long-lived session token.
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ebook/preview-ticket?ebookId=2002", token, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("ticket status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	data, _ := datumBody(t, recorder)["data"].(map[string]interface{})
+	previewURL, _ := data["url"].(string)
+	if previewURL == "" || !strings.Contains(previewURL, "ticket=") || strings.Contains(previewURL, "token=") {
+		t.Fatalf("preview URL = %q", previewURL)
+	}
+
+	// iframe/epub.js requests cannot set Authorization: the ticket must work
+	// without a session header for the user's pending ebook.
+	recorder = datumJSON(t, engine, http.MethodGet, previewURL, "", nil)
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "PK.epub-ticket" {
+		t.Fatalf("ticket preview status = %d body = %q", recorder.Code, recorder.Body.String())
+	}
+
+	// A ticket is bound to its ebook id and cannot be replayed against another.
+	mismatched := strings.Replace(previewURL, "ebookId=2002", "ebookId=2001", 1)
+	recorder = datumJSON(t, engine, http.MethodGet, mismatched, "", nil)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("mismatched ebook ticket status = %d", recorder.Code)
+	}
+
+	// Tampering with the signature invalidates the ticket.
+	last := previewURL[len(previewURL)-1:]
+	replacement := "A"
+	if last == "A" {
+		replacement = "B"
+	}
+	tampered := previewURL[:len(previewURL)-1] + replacement
+	recorder = datumJSON(t, engine, http.MethodGet, tampered, "", nil)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered ticket status = %d", recorder.Code)
+	}
+
+	// Expired tickets are rejected even with a valid signature.
+	expiredPayload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d:%d:%d", int64(7), int64(2002), time.Now().Add(-time.Minute).Unix())))
+	expiredSignature := base64.RawURLEncoding.EncodeToString(signHS256([]byte(expiredPayload), store.security.secret))
+	expiredPath := fmt.Sprintf("/datum/ebook/content?ebookId=2002&ticket=%s.%s", expiredPayload, expiredSignature)
+	recorder = datumJSON(t, engine, http.MethodGet, expiredPath, "", nil)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("expired ticket status = %d", recorder.Code)
+	}
+
+	// The old session-token query parameter is still ignored for pending content.
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/ebook/content?ebookId=2002&token="+token, "", nil)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("query session token preview status = %d, want 404", recorder.Code)
 	}
 }
 
