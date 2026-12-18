@@ -3,6 +3,7 @@ package datum
 import (
 	"errors"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -86,6 +87,10 @@ type ReportedFile struct {
 // file rows so the desktop can show feedback (result 0/1/2) in context.
 func (r *ReportRepo) ListByReporter(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	const where = "WHERE rp.user_id = ?"
 	args := []interface{}{userID}
 
@@ -95,7 +100,7 @@ func (r *ReportRepo) ListByReporter(userID int64, page, size int) (Page, error) 
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT rp.report_id, rp.file_id, rp.user_id, rp.reason, rp.result,
 			rp.create_by, rp.create_time, rp.update_by, rp.update_time, rp.remark,
 			f.file_name, f.file_subject, f.file_school
@@ -126,6 +131,10 @@ func (r *ReportRepo) ListByResult(result string, page, size int) (Page, error) {
 	if result != "0" && result != "1" && result != "2" {
 		return Page{}, ErrInvalidReportResult
 	}
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where := "WHERE result = ?"
 	args := []interface{}{result}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_report `+where, args...)
@@ -133,7 +142,7 @@ func (r *ReportRepo) ListByResult(result string, page, size int) (Page, error) {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT report_id, file_id, user_id, reason, result, create_by, create_time, update_by, update_time, remark
 		FROM ptmj_report `+where+` ORDER BY report_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -236,6 +245,10 @@ type ReportedBookmark struct {
 // target bookmark rows so the desktop feedback view mirrors the file module.
 func (r *BookmarkReportRepo) ListByReporter(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	const where = "WHERE rp.user_id = ?"
 	args := []interface{}{userID}
 
@@ -245,7 +258,7 @@ func (r *BookmarkReportRepo) ListByReporter(userID int64, page, size int) (Page,
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT rp.report_id, rp.bookmark_id, rp.user_id, rp.reason, rp.result,
 			rp.create_by, rp.create_time, rp.update_by, rp.update_time, rp.remark,
 			b.title, b.url
@@ -274,6 +287,10 @@ func (r *BookmarkReportRepo) ListByResult(result string, page, size int) (Page, 
 	if result != "0" && result != "1" && result != "2" {
 		return Page{}, ErrInvalidReportResult
 	}
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where := "WHERE result = ?"
 	args := []interface{}{result}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark_report `+where, args...)
@@ -281,7 +298,7 @@ func (r *BookmarkReportRepo) ListByResult(result string, page, size int) (Page, 
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT report_id, bookmark_id, user_id, reason, result, create_by, create_time, update_by, update_time, remark
 		FROM ptmj_bookmark_report `+where+` ORDER BY report_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {

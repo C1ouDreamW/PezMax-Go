@@ -38,7 +38,3 @@ func (example *Example) initRouter(prefix string, srv service.List) *context.App
 func (example *Example) TestHandler(ctx *context.Context) {
 
 }
-
-// The sample lives in package main for -buildmode=plugin; this empty entry
-// keeps `go build ./...` from failing on a main package with no main function.
-func main() {}

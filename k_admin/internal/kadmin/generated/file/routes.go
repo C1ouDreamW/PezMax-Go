@@ -5,11 +5,13 @@ package file
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/transport/httpx"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
@@ -89,16 +91,25 @@ func (h *handler) list(c *gin.Context) {
 	}
 	page, err := h.repo.list(filter)
 	if err != nil {
-		httpx.Fail(c, http.StatusInternalServerError, err.Error())
+		log.Printf("kadmin: exam-files list query failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
 		return
 	}
 	httpx.Success(c, page)
 }
 
 func parseFileListFilter(c *gin.Context) (FileFilter, string) {
+	page, err := pagination.ParsePage(c.Query("page"))
+	if err != nil {
+		return FileFilter{}, err.Error()
+	}
+	pageSize, err := pagination.ParseSize(c.Query("pageSize"), pagination.DefaultPageSize, pagination.MaxPageSize)
+	if err != nil {
+		return FileFilter{}, err.Error()
+	}
 	filter := FileFilter{
-		Page:        positiveInt(c.Query("page"), 1),
-		PageSize:    positiveInt(c.Query("pageSize"), 20),
+		Page:        page,
+		PageSize:    pageSize,
 		Keyword:     truncate(c.Query("keyword"), 100),
 		User:        truncate(c.Query("user"), 100),
 		FileName:    truncate(c.Query("fileName"), 100),
@@ -114,9 +125,6 @@ func parseFileListFilter(c *gin.Context) (FileFilter, string) {
 		Remark:      truncate(c.Query("remark"), 100),
 		SortBy:      strings.TrimSpace(c.Query("sortBy")),
 		SortOrder:   strings.TrimSpace(c.Query("sortOrder")),
-	}
-	if filter.PageSize > 100 {
-		filter.PageSize = 100
 	}
 	if raw := strings.TrimSpace(c.Query("fileId")); raw != "" {
 		fileID, err := strconv.ParseInt(raw, 10, 64)
@@ -399,14 +407,6 @@ func pathID(c *gin.Context) (int64, bool) {
 		return 0, false
 	}
 	return id, true
-}
-
-func positiveInt(value string, fallback int) int {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || parsed <= 0 {
-		return fallback
-	}
-	return parsed
 }
 
 func truncate(value string, limit int) string {

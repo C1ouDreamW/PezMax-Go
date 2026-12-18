@@ -3,6 +3,7 @@ package datum
 import (
 	"strings"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -42,6 +43,10 @@ func (r *DownloadRepo) Delete(fileID, userID int64) error {
 // whose file has been hard-removed from ptmj_file drop out of the join.
 func (r *DownloadRepo) ListByUser(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where := "WHERE d.user_id = ? AND f.del_flag = 0"
 	args := []interface{}{userID}
 
@@ -53,7 +58,7 @@ func (r *DownloadRepo) ListByUser(userID int64, page, size int) (Page, error) {
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT f.file_id, MAX(d.user_id) AS user_id, MAX(f.file_name) AS file_name,
 		MAX(f.file_url) AS file_url, MAX(f.file_size) AS file_size, MAX(f.file_format) AS file_format,
 		MAX(f.file_year) AS file_year, MAX(f.file_type) AS file_type, MAX(f.file_school) AS file_school,
@@ -139,6 +144,10 @@ func (r *FileFavoriteRepo) CountByUser(userID int64) (int64, error) {
 // rows (approved-or-not: users can see what they saved).
 func (r *FileFavoriteRepo) ListFilesByUser(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where := "WHERE fav.user_id = ? AND f.del_flag = 0"
 	args := []interface{}{userID}
 
@@ -150,7 +159,7 @@ func (r *FileFavoriteRepo) ListFilesByUser(userID int64, page, size int) (Page, 
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT f.file_id, f.user_id, f.file_name, f.file_url, f.file_size, f.file_format, f.file_year, f.file_type,
 		f.file_school, f.file_subject, f.reviewer, f.file_status, f.del_flag, f.create_by, f.create_time, f.update_by, f.update_time, f.remark
 		FROM ptmj_file_favorite fav
@@ -212,6 +221,10 @@ func (r *BookmarkFavoriteRepo) CountByUser(userID int64) (int64, error) {
 // ListByUser pages the desktop bookmark favorites joined with bookmark rows.
 func (r *BookmarkFavoriteRepo) ListByUser(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where := "WHERE fav.user_id = ? AND b.del_flag = 0"
 	args := []interface{}{userID}
 
@@ -222,7 +235,7 @@ func (r *BookmarkFavoriteRepo) ListByUser(userID int64, page, size int) (Page, e
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT b.id, b.user_id, b.url, b.title, b.description, b.cover_image, b.subject, b.resource_type, b.collection,
 		b.status, b.del_flag, b.create_by, b.create_time, b.update_by, b.update_time, b.remark
 		FROM ptmj_bookmark_favorite fav
@@ -241,16 +254,7 @@ func (r *BookmarkFavoriteRepo) ListByUser(userID int64, page, size int) (Page, e
 }
 
 func normalizePage(page, size int) (int, int) {
-	if page < 1 {
-		page = 1
-	}
-	if size < 1 {
-		size = 20
-	}
-	if size > 100 {
-		size = 100
-	}
-	return page, size
+	return pagination.NormalizePage(page, size)
 }
 
 // FindByID reads one download record (owner-checked by callers).
@@ -318,12 +322,16 @@ type BookmarkFavoriteRelation struct {
 // total and rows both reflect the same user-scoped predicate.
 func (r *BookmarkFavoriteRepo) ListByUserRelations(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark_favorite bf WHERE bf.user_id = ?`, userID)
 	if err != nil {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	rows, err := r.conn.Query(`SELECT bookmark_id, user_id FROM ptmj_bookmark_favorite bf WHERE bf.user_id = ? ORDER BY bookmark_id DESC LIMIT ? OFFSET ?`, userID, size, (page-1)*size)
+	rows, err := r.conn.Query(`SELECT bookmark_id, user_id FROM ptmj_bookmark_favorite bf WHERE bf.user_id = ? ORDER BY bookmark_id DESC LIMIT ? OFFSET ?`, userID, size, offset)
 	if err != nil {
 		return Page{}, err
 	}

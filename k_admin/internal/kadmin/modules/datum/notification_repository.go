@@ -2,8 +2,10 @@ package datum
 
 import (
 	"fmt"
-	"github.com/GoAdminGroup/go-admin/modules/db"
 	"strings"
+
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
+	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
 // NotificationRepo owns ptmj_notification. Desktop-facing reads filter by
@@ -63,13 +65,17 @@ func (r *NotificationRepo) ActiveScroll(now string) ([]Notification, error) {
 // AdminList pages every notification for the admin console.
 func (r *NotificationRepo) AdminList(page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_notification`)
 	if err != nil {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
 	rows, err := r.conn.Query(`SELECT `+notificationColumns+` FROM ptmj_notification
-		ORDER BY notify_id DESC LIMIT ? OFFSET ?`, size, (page-1)*size)
+		ORDER BY notify_id DESC LIMIT ? OFFSET ?`, size, offset)
 	if err != nil {
 		return Page{}, err
 	}
@@ -223,6 +229,10 @@ type NotificationFilter struct {
 // List filters and pages notifications for the desktop management view.
 func (r *NotificationRepo) List(filter NotificationFilter) (Page, error) {
 	page, size := normalizePage(filter.Page, filter.PageSize)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	conditions := []string{"1=1"}
 	args := []interface{}{}
 	if filter.NotifyType != "" {
@@ -260,7 +270,7 @@ func (r *NotificationRepo) List(filter NotificationFilter) (Page, error) {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT `+notificationColumns+` FROM ptmj_notification `+where+`
 		ORDER BY notify_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
