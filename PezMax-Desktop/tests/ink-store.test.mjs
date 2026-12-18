@@ -1,0 +1,250 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { InkDocumentStore } from '../src/renderer/utils/ink/ink-store.mjs'
+import {
+    appendPoint,
+    createStroke,
+    serializePage,
+    emptyPage
+} from '../src/renderer/utils/ink/ink-model.mjs'
+
+// 手动计时器：测试显式推进，不靠 sleep 同步。
+function manualTimers() {
+    let next = 1
+    const pending = new Map()
+    return {
+        setTimeout(fn, delay) {
+            const id = next++
+            pending.set(id, { fn, delay })
+            return id
+        },
+        clearTimeout(id) {
+            pending.delete(id)
+        },
+        delays: () => [...pending.values()].map((entry) => entry.delay),
+        async fire() {
+            const entries = [...pending.entries()]
+            pending.clear()
+            for (const [, entry] of entries) entry.fn()
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+    }
+}
+
+// 内存版服务端：与 datum_ink.go 同一条件写语义（baseRevision 不符即 409）。
+function fakeServer() {
+    const pages = new Map()
+    const calls = []
+    return {
+        pages,
+        calls,
+        async getDocument() {
+            return {
+                pages: [...pages.entries()].map(([pageNo, row]) => ({
+                    pageNo,
+                    revision: row.revision,
+                    content: structuredClone(row.content)
+                }))
+            }
+        },
+        async savePage(payload) {
+            calls.push(structuredClone(payload))
+            const row = pages.get(payload.pageNo)
+            const current = row?.revision || 0
+            if (payload.baseRevision !== current) {
+                const error = new Error('conflict')
+                error.conflict = {
+                    revision: current,
+                    content: row ? structuredClone(row.content) : null
+                }
+                throw error
+            }
+            pages.set(payload.pageNo, {
+                revision: current + 1,
+                content: structuredClone(payload.content)
+            })
+            return { revision: current + 1 }
+        },
+        async deleteDocument() {
+            pages.clear()
+        }
+    }
+}
+
+const stroke = (id, x = 1) => {
+    const value = createStroke({}, id)
+    appendPoint(value, x, 1)
+    appendPoint(value, x + 10, 11)
+    return value
+}
+
+const newStore = (server, timers) =>
+    new InkDocumentStore({
+        api: server,
+        docKind: 'file',
+        docKey: '1007',
+        docTitle: '高数',
+        timers,
+        debounceMs: 1000
+    })
+
+test('edits are debounced into one save per page with the server revision', async () => {
+    const server = fakeServer()
+    const timers = manualTimers()
+    const store = newStore(server, timers)
+    await store.load()
+    store.ensurePage(1, 595, 842)
+    store.addStroke(1, stroke('a'))
+    store.addStroke(1, stroke('b'))
+    assert.deepEqual(timers.delays(), [1000])
+    assert.equal(store.status, 'pending', '停笔后到保存前显示未保存')
+    assert.equal(server.calls.length, 0, '停笔前不上报')
+    await timers.fire()
+    assert.equal(server.calls.length, 1)
+    assert.equal(server.calls[0].baseRevision, 0)
+    assert.equal(server.calls[0].docTitle, '高数')
+    assert.deepEqual(
+        server.calls[0].content.strokes.map((s) => s.id),
+        ['a', 'b']
+    )
+    assert.equal(store.hasUnsaved(), false)
+    assert.equal(store.status, 'saved')
+
+    store.addStroke(1, stroke('c'))
+    assert.equal(store.status, 'pending', '已同步后再编辑不能仍显示已同步')
+    await store.flush()
+    assert.equal(server.calls[1].baseRevision, 1)
+})
+
+test('undo / redo restore strokes and mark the page dirty again', async () => {
+    const server = fakeServer()
+    const store = newStore(server, manualTimers())
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('a'))
+    store.addStroke(1, stroke('b'))
+    store.removeStrokes(1, new Set(['a']))
+    assert.deepEqual(
+        store.strokes(1).map((s) => s.id),
+        ['b']
+    )
+    store.undo()
+    assert.deepEqual(
+        store.strokes(1).map((s) => s.id),
+        ['a', 'b'],
+        '撤销擦除放回原位置'
+    )
+    store.undo()
+    assert.deepEqual(
+        store.strokes(1).map((s) => s.id),
+        ['a']
+    )
+    store.redo()
+    assert.deepEqual(
+        store.strokes(1).map((s) => s.id),
+        ['a', 'b']
+    )
+    store.addStroke(1, stroke('c'))
+    assert.equal(store.canRedo, false, '新编辑清空重做栈')
+    store.clearPage(1)
+    assert.equal(store.strokes(1).length, 0)
+    store.undo()
+    assert.deepEqual(
+        store.strokes(1).map((s) => s.id),
+        ['a', 'b', 'c']
+    )
+})
+
+test('a conflicting save merges both devices and retries on the server revision', async () => {
+    const server = fakeServer()
+    const shared = emptyPage(100, 100)
+    shared.strokes.push(stroke('a'), stroke('b'))
+    server.pages.set(1, { revision: 1, content: serializePage(shared) })
+
+    const store = newStore(server, manualTimers())
+    await store.load()
+    // 另一台设备：删掉 b、加 y，服务端版本前进到 2
+    const other = emptyPage(100, 100)
+    other.strokes.push(stroke('a'), stroke('y'))
+    server.pages.set(1, { revision: 2, content: serializePage(other) })
+    // 本机：删 a、加 x
+    store.removeStrokes(1, new Set(['a']))
+    store.addStroke(1, stroke('x'))
+    await store.flush()
+
+    const calls = server.calls.map((call) => call.baseRevision)
+    assert.deepEqual(calls, [1, 2], '先以旧版本被拒，再以服务端版本重试')
+    const saved = server.pages.get(1)
+    assert.equal(saved.revision, 3)
+    assert.deepEqual(
+        saved.content.strokes.map((s) => s.id),
+        ['y', 'x']
+    )
+    assert.deepEqual(
+        store.strokes(1).map((s) => s.id),
+        ['y', 'x']
+    )
+    assert.equal(store.hasUnsaved(), false)
+})
+
+test('network failure keeps the page dirty and schedules a backoff retry', async () => {
+    const server = fakeServer()
+    const timers = manualTimers()
+    const store = newStore(server, timers)
+    await store.load()
+    store.ensurePage(2, 100, 100)
+    store.addStroke(2, stroke('a'))
+    const save = server.savePage
+    server.savePage = async () => {
+        throw new Error('后端接口连接异常')
+    }
+    await assert.rejects(store.flush(), /后端接口连接异常/)
+    assert.equal(store.status, 'error')
+    assert.equal(store.hasUnsaved(), true)
+    assert.deepEqual(timers.delays(), [2000])
+    server.savePage = save
+    await timers.fire()
+    assert.equal(server.pages.get(2).revision, 1)
+    assert.equal(store.hasUnsaved(), false)
+})
+
+test('edits made while a save is in flight are saved afterwards', async () => {
+    const server = fakeServer()
+    const timers = manualTimers()
+    const store = newStore(server, timers)
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('a'))
+    let release
+    const save = server.savePage
+    server.savePage = async (payload) => {
+        await new Promise((resolve) => (release = resolve))
+        return save(payload)
+    }
+    const inflight = store.flush()
+    await new Promise((resolve) => setImmediate(resolve))
+    store.addStroke(1, stroke('b'))
+    release()
+    await inflight
+    assert.equal(store.hasUnsaved(), true, '飞行中的新笔画不算已保存')
+    assert.equal(store.status, 'pending')
+    server.savePage = save
+    await store.flush()
+    assert.deepEqual(
+        server.pages.get(1).content.strokes.map((s) => s.id),
+        ['a', 'b']
+    )
+})
+
+test('dispose flushes pending edits and stops scheduling', async () => {
+    const server = fakeServer()
+    const timers = manualTimers()
+    const store = newStore(server, timers)
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('a'))
+    await store.dispose()
+    assert.equal(server.pages.get(1).revision, 1)
+    store.addStroke(1, stroke('b'))
+    assert.deepEqual(timers.delays(), [], '释放后不再排保存')
+})
