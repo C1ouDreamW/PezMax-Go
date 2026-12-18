@@ -15,6 +15,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -27,12 +28,21 @@ import (
 )
 
 const (
-	defaultCaptchaTTL              = 2 * time.Minute
-	defaultLoginFailureThreshold   = 5
-	defaultLoginIPFailureThreshold = 20
-	idempotencyProcessingTTL       = 30 * time.Second
-	idempotencyBodyLimit           = 32 << 20
-	idempotencyResponseLimit       = 1 << 20
+	defaultCaptchaTTL                       = 2 * time.Minute
+	defaultLoginFailureThreshold            = 5
+	defaultLoginIPFailureThreshold          = 20
+	defaultSensitiveRateWindow              = time.Minute
+	defaultCaptchaImageRateLimit            = 60
+	defaultSecurityQuestionIPRateLimit      = 20
+	defaultSecurityQuestionAccountRateLimit = 5
+	defaultResetPasswordIPRateLimit         = 20
+	defaultResetPasswordAccountRateLimit    = 10
+	defaultSecurityAnswerFailureThreshold   = 5
+	defaultSecurityAnswerFailureWindow      = 15 * time.Minute
+	defaultSecurityAnswerLockDuration       = 15 * time.Minute
+	idempotencyProcessingTTL                = 30 * time.Second
+	idempotencyBodyLimit                    = 32 << 20
+	idempotencyResponseLimit                = 1 << 20
 )
 
 var (
@@ -42,15 +52,24 @@ var (
 )
 
 type securityPolicy struct {
-	CaptchaEnabled          bool
-	CaptchaTTL              time.Duration
-	LoginLockEnabled        bool
-	LoginFailureThreshold   int
-	LoginIPFailureThreshold int
-	LoginFailureWindow      time.Duration
-	LoginLockDuration       time.Duration
-	LoginIPWhitelist        []string
-	IdempotencyTTL          time.Duration
+	CaptchaEnabled                   bool
+	CaptchaTTL                       time.Duration
+	LoginLockEnabled                 bool
+	LoginFailureThreshold            int
+	LoginIPFailureThreshold          int
+	LoginFailureWindow               time.Duration
+	LoginLockDuration                time.Duration
+	LoginIPWhitelist                 []string
+	IdempotencyTTL                   time.Duration
+	SensitiveRateWindow              time.Duration
+	CaptchaImageRateLimit            int
+	SecurityQuestionIPRateLimit      int
+	SecurityQuestionAccountRateLimit int
+	ResetPasswordIPRateLimit         int
+	ResetPasswordAccountRateLimit    int
+	SecurityAnswerFailureThreshold   int
+	SecurityAnswerFailureWindow      time.Duration
+	SecurityAnswerLockDuration       time.Duration
 }
 
 type captchaChallenge struct {
@@ -103,15 +122,24 @@ func (s *Store) loadSecurityPolicy() securityPolicy {
 		values = defaultSystemConfigValues()
 	}
 	return securityPolicy{
-		CaptchaEnabled:          configBool(values, "security.captcha_enabled", false),
-		CaptchaTTL:              time.Duration(configInt(values, "security.captcha_ttl_seconds", 120, 30, 600)) * time.Second,
-		LoginLockEnabled:        configBool(values, "security.login_lock_enabled", true),
-		LoginFailureThreshold:   configInt(values, "security.login_failure_threshold", defaultLoginFailureThreshold, 2, 20),
-		LoginIPFailureThreshold: configInt(values, "security.login_ip_failure_threshold", defaultLoginIPFailureThreshold, 5, 100),
-		LoginFailureWindow:      time.Duration(configInt(values, "security.login_failure_window_minutes", 15, 1, 1440)) * time.Minute,
-		LoginLockDuration:       time.Duration(configInt(values, "security.login_lock_minutes", 15, 1, 1440)) * time.Minute,
-		LoginIPWhitelist:        splitConfigList(values["security.login_ip_whitelist"]),
-		IdempotencyTTL:          time.Duration(configInt(values, "security.idempotency_ttl_seconds", 300, 30, 86400)) * time.Second,
+		CaptchaEnabled:                   configBool(values, "security.captcha_enabled", false),
+		CaptchaTTL:                       time.Duration(configInt(values, "security.captcha_ttl_seconds", 120, 30, 600)) * time.Second,
+		LoginLockEnabled:                 configBool(values, "security.login_lock_enabled", true),
+		LoginFailureThreshold:            configInt(values, "security.login_failure_threshold", defaultLoginFailureThreshold, 2, 20),
+		LoginIPFailureThreshold:          configInt(values, "security.login_ip_failure_threshold", defaultLoginIPFailureThreshold, 5, 100),
+		LoginFailureWindow:               time.Duration(configInt(values, "security.login_failure_window_minutes", 15, 1, 1440)) * time.Minute,
+		LoginLockDuration:                time.Duration(configInt(values, "security.login_lock_minutes", 15, 1, 1440)) * time.Minute,
+		LoginIPWhitelist:                 splitConfigList(values["security.login_ip_whitelist"]),
+		IdempotencyTTL:                   time.Duration(configInt(values, "security.idempotency_ttl_seconds", 300, 30, 86400)) * time.Second,
+		SensitiveRateWindow:              time.Duration(configInt(values, "security.sensitive_rate_window_seconds", int(defaultSensitiveRateWindow.Seconds()), 10, 3600)) * time.Second,
+		CaptchaImageRateLimit:            configInt(values, "security.captcha_image_rate_limit", defaultCaptchaImageRateLimit, 5, 600),
+		SecurityQuestionIPRateLimit:      configInt(values, "security.security_question_ip_rate_limit", defaultSecurityQuestionIPRateLimit, 2, 200),
+		SecurityQuestionAccountRateLimit: configInt(values, "security.security_question_account_rate_limit", defaultSecurityQuestionAccountRateLimit, 1, 100),
+		ResetPasswordIPRateLimit:         configInt(values, "security.reset_password_ip_rate_limit", defaultResetPasswordIPRateLimit, 2, 200),
+		ResetPasswordAccountRateLimit:    configInt(values, "security.reset_password_account_rate_limit", defaultResetPasswordAccountRateLimit, 1, 100),
+		SecurityAnswerFailureThreshold:   configInt(values, "security.security_answer_failure_threshold", defaultSecurityAnswerFailureThreshold, 2, 20),
+		SecurityAnswerFailureWindow:      time.Duration(configInt(values, "security.security_answer_failure_window_minutes", int(defaultSecurityAnswerFailureWindow.Minutes()), 1, 1440)) * time.Minute,
+		SecurityAnswerLockDuration:       time.Duration(configInt(values, "security.security_answer_lock_minutes", int(defaultSecurityAnswerLockDuration.Minutes()), 1, 1440)) * time.Minute,
 	}
 }
 
@@ -191,7 +219,10 @@ func (s *securityService) storeCaptcha(id, answer string, ttl time.Duration) err
 }
 
 func randomCaptchaCode(length int) (string, error) {
-	const alphabet = "0123456789"
+	// Broadened from digits-only to an unambiguous uppercase alphanumeric
+	// alphabet; verifyCaptcha uppercases the submitted answer, matching the
+	// digest normalization that was already in place.
+	const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 	if length <= 0 {
 		return "", errors.New("captcha length must be positive")
 	}
@@ -206,17 +237,58 @@ func randomCaptchaCode(length int) (string, error) {
 	return string(code), nil
 }
 
-var captchaDigitGlyphs = [10][7]uint8{
-	{14, 17, 19, 21, 25, 17, 14},
-	{4, 12, 4, 4, 4, 4, 14},
-	{14, 17, 1, 2, 4, 8, 31},
-	{30, 1, 1, 14, 1, 1, 30},
-	{2, 6, 10, 18, 31, 2, 2},
-	{31, 16, 16, 30, 1, 1, 30},
-	{14, 16, 16, 30, 17, 17, 14},
-	{31, 1, 2, 4, 8, 8, 8},
-	{14, 17, 17, 14, 17, 17, 14},
-	{14, 17, 17, 15, 1, 1, 14},
+type captchaPoint struct{ x, y float64 }
+type captchaPath []captchaPoint
+
+func captchaCurve(coords ...float64) captchaPath {
+	path := make(captchaPath, 0, len(coords)/2)
+	for index := 0; index+1 < len(coords); index += 2 {
+		path = append(path, captchaPoint{coords[index], coords[index+1]})
+	}
+	return path
+}
+
+// captchaGlyphs defines vector strokes in a normalized [0,1] box instead of
+// the former fixed 5x7 bitmap cells. Every glyph is font-independent and
+// rasterized through a randomized affine transform + thick brush, so no
+// fixed pixel template survives to be decoded at fixed coordinates.
+var captchaGlyphs = map[rune][]captchaPath{
+	'0': {captchaCurve(0.15, 0.05, 0.85, 0.05, 0.95, 0.25, 0.95, 0.75, 0.85, 0.95, 0.15, 0.95, 0.05, 0.75, 0.05, 0.25, 0.15, 0.05)},
+	'1': {captchaCurve(0.25, 0.25, 0.5, 0.05, 0.5, 0.95), captchaCurve(0.25, 0.95, 0.75, 0.95)},
+	'2': {captchaCurve(0.1, 0.25, 0.25, 0.05, 0.75, 0.05, 0.9, 0.25, 0.85, 0.45, 0.1, 0.95, 0.9, 0.95)},
+	'3': {captchaCurve(0.1, 0.1, 0.85, 0.05, 0.5, 0.45, 0.75, 0.6, 0.85, 0.8, 0.6, 0.95, 0.1, 0.9)},
+	'4': {captchaCurve(0.75, 0.95, 0.75, 0.05, 0.05, 0.65, 0.95, 0.65)},
+	'5': {captchaCurve(0.9, 0.05, 0.15, 0.05, 0.1, 0.45, 0.7, 0.45, 0.9, 0.65, 0.75, 0.95, 0.1, 0.9)},
+	'6': {captchaCurve(0.8, 0.05, 0.25, 0.05, 0.05, 0.5, 0.05, 0.8, 0.25, 0.95, 0.75, 0.95, 0.9, 0.8, 0.85, 0.55, 0.25, 0.5)},
+	'7': {captchaCurve(0.05, 0.05, 0.95, 0.05, 0.5, 0.95)},
+	'8': {captchaCurve(0.15, 0.05, 0.85, 0.05, 0.9, 0.25, 0.75, 0.45, 0.25, 0.55, 0.1, 0.75, 0.15, 0.95, 0.85, 0.95, 0.9, 0.75, 0.75, 0.55, 0.25, 0.45, 0.1, 0.25, 0.15, 0.05)},
+	'9': {captchaCurve(0.15, 0.95, 0.85, 0.95, 0.95, 0.5, 0.8, 0.05, 0.25, 0.05, 0.1, 0.25, 0.1, 0.55, 0.25, 0.65, 0.85, 0.5)},
+	'A': {captchaCurve(0.05, 0.95, 0.5, 0.05, 0.95, 0.95), captchaCurve(0.22, 0.62, 0.78, 0.62)},
+	'B': {captchaCurve(0.1, 0.05, 0.1, 0.95), captchaCurve(0.1, 0.08, 0.65, 0.05, 0.85, 0.2, 0.8, 0.4, 0.1, 0.48), captchaCurve(0.1, 0.48, 0.75, 0.48, 0.92, 0.65, 0.85, 0.88, 0.1, 0.92)},
+	'C': {captchaCurve(0.9, 0.25, 0.7, 0.05, 0.3, 0.05, 0.1, 0.3, 0.1, 0.7, 0.3, 0.95, 0.7, 0.95, 0.9, 0.75)},
+	'D': {captchaCurve(0.1, 0.05, 0.1, 0.95), captchaCurve(0.1, 0.05, 0.6, 0.05, 0.9, 0.3, 0.9, 0.7, 0.6, 0.95, 0.1, 0.95)},
+	'E': {captchaCurve(0.9, 0.05, 0.1, 0.05, 0.1, 0.95, 0.9, 0.95), captchaCurve(0.1, 0.5, 0.75, 0.5)},
+	'F': {captchaCurve(0.9, 0.05, 0.1, 0.05, 0.1, 0.95), captchaCurve(0.1, 0.5, 0.75, 0.5)},
+	'G': {captchaCurve(0.9, 0.25, 0.7, 0.05, 0.3, 0.05, 0.1, 0.3, 0.1, 0.7, 0.3, 0.95, 0.7, 0.95, 0.9, 0.8, 0.9, 0.52, 0.55, 0.52)},
+	'H': {captchaCurve(0.1, 0.05, 0.1, 0.95), captchaCurve(0.9, 0.05, 0.9, 0.95), captchaCurve(0.1, 0.5, 0.9, 0.5)},
+	'I': {captchaCurve(0.5, 0.05, 0.5, 0.95), captchaCurve(0.25, 0.05, 0.75, 0.05), captchaCurve(0.25, 0.95, 0.75, 0.95)},
+	'J': {captchaCurve(0.85, 0.05, 0.85, 0.75, 0.7, 0.95, 0.3, 0.95, 0.15, 0.8, 0.15, 0.65)},
+	'K': {captchaCurve(0.1, 0.05, 0.1, 0.95), captchaCurve(0.9, 0.05, 0.1, 0.5, 0.9, 0.95)},
+	'L': {captchaCurve(0.1, 0.05, 0.1, 0.95, 0.9, 0.95)},
+	'M': {captchaCurve(0.05, 0.95, 0.05, 0.05, 0.5, 0.55, 0.95, 0.05, 0.95, 0.95)},
+	'N': {captchaCurve(0.05, 0.95, 0.05, 0.05, 0.95, 0.95, 0.95, 0.05)},
+	'O': {captchaCurve(0.1, 0.2, 0.3, 0.05, 0.7, 0.05, 0.9, 0.2, 0.9, 0.8, 0.7, 0.95, 0.3, 0.95, 0.1, 0.8, 0.1, 0.2)},
+	'P': {captchaCurve(0.1, 0.95, 0.1, 0.05, 0.7, 0.05, 0.9, 0.2, 0.85, 0.45, 0.65, 0.58, 0.1, 0.58)},
+	'Q': {captchaCurve(0.1, 0.2, 0.3, 0.05, 0.7, 0.05, 0.9, 0.2, 0.9, 0.8, 0.7, 0.95, 0.3, 0.95, 0.1, 0.8, 0.1, 0.2), captchaCurve(0.65, 0.65, 0.95, 0.95)},
+	'R': {captchaCurve(0.1, 0.95, 0.1, 0.05, 0.7, 0.05, 0.9, 0.2, 0.85, 0.45, 0.65, 0.58, 0.1, 0.58), captchaCurve(0.5, 0.58, 0.9, 0.95)},
+	'S': {captchaCurve(0.9, 0.2, 0.75, 0.05, 0.3, 0.05, 0.1, 0.2, 0.15, 0.4, 0.5, 0.5, 0.8, 0.58, 0.9, 0.78, 0.7, 0.95, 0.3, 0.95, 0.1, 0.8)},
+	'T': {captchaCurve(0.05, 0.05, 0.95, 0.05), captchaCurve(0.5, 0.05, 0.5, 0.95)},
+	'U': {captchaCurve(0.1, 0.05, 0.1, 0.75, 0.3, 0.95, 0.7, 0.95, 0.9, 0.75, 0.9, 0.05)},
+	'V': {captchaCurve(0.05, 0.05, 0.5, 0.95, 0.95, 0.05)},
+	'W': {captchaCurve(0.05, 0.05, 0.25, 0.95, 0.5, 0.45, 0.75, 0.95, 0.95, 0.05)},
+	'X': {captchaCurve(0.05, 0.05, 0.95, 0.95), captchaCurve(0.95, 0.05, 0.05, 0.95)},
+	'Y': {captchaCurve(0.05, 0.05, 0.5, 0.5, 0.95, 0.05), captchaCurve(0.5, 0.5, 0.5, 0.95)},
+	'Z': {captchaCurve(0.05, 0.05, 0.95, 0.05, 0.05, 0.95, 0.95, 0.95)},
 }
 
 func captchaPNG(answer string) (string, error) {
@@ -231,7 +303,7 @@ func captchaPNG(answer string) (string, error) {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes()), nil
 }
 
-// captchaJPEG renders the same digit challenge as a bare base64 JPEG payload.
+// captchaJPEG renders the same challenge as a bare base64 JPEG payload.
 // The desktop client prepends its own "data:image/jpeg;base64," prefix, so no
 // data URI scheme is embedded here.
 func captchaJPEG(answer string) (string, error) {
@@ -247,91 +319,150 @@ func captchaJPEG(answer string) (string, error) {
 }
 
 func renderCaptcha(answer string) (*image.RGBA, error) {
-	const width, height, scale = 190, 56, 4
+	const width, height = 190, 56
+	if len([]rune(answer)) == 0 {
+		return nil, errors.New("captcha answer must not be empty")
+	}
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
 	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.RGBA{R: 246, G: 248, B: 251, A: 255}}, image.Point{}, draw.Src)
 
-	for range 9 {
-		x1, err := secureRandomInt(width)
-		if err != nil {
-			return nil, err
+	// Cryptographically sourced draws, with one sticky error deferred to the
+	// end of the render to keep layout code readable.
+	var rngErr error
+	next := func(max int) int {
+		if rngErr != nil {
+			return 0
 		}
-		y1, err := secureRandomInt(height)
+		value, err := secureRandomInt(max)
 		if err != nil {
-			return nil, err
+			rngErr = err
+			return 0
 		}
-		x2, err := secureRandomInt(width)
-		if err != nil {
-			return nil, err
-		}
-		y2, err := secureRandomInt(height)
-		if err != nil {
-			return nil, err
-		}
-		shade, err := secureRandomInt(35)
-		if err != nil {
-			return nil, err
-		}
-		drawCaptchaLine(canvas, x1, y1, x2, y2, color.RGBA{R: uint8(165 + shade), G: uint8(175 + shade), B: uint8(190 + shade), A: 255})
+		return value
+	}
+
+	for range 10 {
+		x1, y1 := next(width), next(height)
+		x2, y2 := next(width), next(height)
+		shade := next(40)
+		drawThickCaptchaLine(canvas, x1, y1, x2, y2, 1,
+			color.RGBA{R: uint8(168 + shade), G: uint8(178 + shade), B: uint8(192 + shade), A: 255})
 	}
 
 	foreground := [...]color.RGBA{
 		{R: 25, G: 62, B: 110, A: 255},
 		{R: 92, G: 38, B: 116, A: 255},
 		{R: 28, G: 91, B: 73, A: 255},
-		{R: 128, G: 53, B: 34, A: 255},
+		{R: 118, G: 47, B: 30, A: 255},
+		{R: 30, G: 58, B: 48, A: 255},
 	}
-	for index, character := range []byte(answer) {
-		if character < '0' || character > '9' {
+	characters := []rune(strings.ToUpper(strings.TrimSpace(answer)))
+	cursorX := 6 + next(10)
+	for _, character := range characters {
+		glyph, ok := captchaGlyphs[character]
+		if !ok {
 			return nil, errors.New("captcha contains an unsupported character")
 		}
-		yJitter, err := secureRandomInt(9)
-		if err != nil {
-			return nil, err
-		}
-		slant, err := secureRandomInt(3)
-		if err != nil {
-			return nil, err
-		}
-		colorIndex, err := secureRandomInt(len(foreground))
-		if err != nil {
-			return nil, err
-		}
-		glyph := captchaDigitGlyphs[character-'0']
-		baseX := 10 + index*29
-		baseY := 10 + yJitter
-		for row, bits := range glyph {
-			for column := range 5 {
-				if bits&(1<<uint(4-column)) == 0 {
-					continue
+		charWidth := 14 + next(7)
+		charHeight := 24 + next(9)
+		gap := 2 + next(5)
+		topY := 4 + next(8)
+		centerX := float64(cursorX + charWidth/2)
+		centerY := float64(topY + charHeight/2)
+		angle := float64(next(701)-350) / 1000.0
+		shear := float64(next(601)-300) / 1000.0
+		cosine, sine := math.Cos(angle), math.Sin(angle)
+		colorIndex := next(len(foreground))
+		thickness := 2 + next(2)
+		phase := float64(next(628)) / 100.0
+		colorValue := foreground[colorIndex]
+
+		for _, path := range glyph {
+			previousX, previousY := 0.0, 0.0
+			for index, point := range path {
+				localX := (point.x - 0.5) * float64(charWidth)
+				localY := (point.y - 0.5) * float64(charHeight)
+				sx := localX + shear*localY
+				x := centerX + cosine*sx - sine*localY + float64(next(5)-2)
+				y := centerY + sine*sx + cosine*localY + float64(next(5)-2)
+				// Mild wave warp defeats rectangular cell extraction even when
+				// two renders happen to land on similar placements.
+				y += 1.4 * math.Sin(x*0.14+phase)
+				pixelX, pixelY := int(math.Round(x)), int(math.Round(y))
+				if index > 0 {
+					drawThickCaptchaLine(canvas, int(math.Round(previousX)), int(math.Round(previousY)), pixelX, pixelY, thickness, colorValue)
 				}
-				x := baseX + column*scale + (row-3)*(slant-1)
-				y := baseY + row*scale
-				draw.Draw(canvas, image.Rect(x, y, x+scale, y+scale), &image.Uniform{C: foreground[colorIndex]}, image.Point{}, draw.Src)
+				previousX, previousY = x, y
+			}
+		}
+		cursorX += charWidth + gap
+	}
+	if rngErr != nil {
+		return nil, rngErr
+	}
+
+	// Overlapping interference: a decoy glyph stroke plus two crossing waves
+	// drawn over the text layer.
+	const decoyAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	decoyRunes := []rune(decoyAlphabet)
+	decoy := decoyRunes[next(len(decoyRunes))]
+	if glyph := captchaGlyphs[decoy]; len(glyph) > 0 {
+		centerX := float64(20 + next(width-40))
+		centerY := float64(10 + next(height-20))
+		angle := float64(next(701)-350) / 1000.0
+		shear := float64(next(601)-300) / 1000.0
+		cosine, sine := math.Cos(angle), math.Sin(angle)
+		decoyWidth, decoyHeight := 12+next(10), 20+next(14)
+		decoyColor := color.RGBA{R: uint8(140 + next(40)), G: uint8(150 + next(40)), B: uint8(165 + next(40)), A: 255}
+		for _, path := range glyph[:1] {
+			prevX, prevY := 0, 0
+			for index, point := range path {
+				localX := (point.x - 0.5) * float64(decoyWidth)
+				localY := (point.y - 0.5) * float64(decoyHeight)
+				sx := localX + shear*localY
+				x := centerX + cosine*sx - sine*localY
+				y := centerY + sine*sx + cosine*localY
+				pixelX, pixelY := int(math.Round(x)), int(math.Round(y))
+				if index > 0 {
+					drawThickCaptchaLine(canvas, prevX, prevY, pixelX, pixelY, 1, decoyColor)
+				}
+				prevX, prevY = pixelX, pixelY
 			}
 		}
 	}
-
-	for range 140 {
-		x, err := secureRandomInt(width)
-		if err != nil {
-			return nil, err
+	for range 2 {
+		baseY := 12 + next(height-24)
+		amplitude := 4 + next(8)
+		frequency := 0.06 + float64(next(8))/100.0
+		phase := float64(next(628)) / 100.0
+		thickness := 1 + next(2)
+		colorValue := color.RGBA{R: uint8(95 + next(45)), G: uint8(105 + next(45)), B: uint8(125 + next(45)), A: 255}
+		prevX, prevY := 0, 0
+		for x := 0; x < width; x += 3 {
+			y := baseY + int(math.Round(float64(amplitude)*math.Sin(float64(x)*frequency+phase)))
+			if x > 0 {
+				drawThickCaptchaLine(canvas, prevX, prevY, x, y, thickness, colorValue)
+			}
+			prevX, prevY = x, y
 		}
-		y, err := secureRandomInt(height)
-		if err != nil {
-			return nil, err
-		}
-		shade, err := secureRandomInt(80)
-		if err != nil {
-			return nil, err
-		}
-		canvas.SetRGBA(x, y, color.RGBA{R: uint8(90 + shade), G: uint8(100 + shade), B: uint8(115 + shade), A: 255})
 	}
 
+	for range 190 {
+		x, y := next(width), next(height)
+		shade := next(90)
+		canvas.SetRGBA(x, y, color.RGBA{R: uint8(85 + shade), G: uint8(95 + shade), B: uint8(110 + shade), A: 255})
+	}
+	if rngErr != nil {
+		return nil, rngErr
+	}
 	return canvas, nil
 }
 
-func drawCaptchaLine(canvas *image.RGBA, x1, y1, x2, y2 int, lineColor color.RGBA) {
+func drawThickCaptchaLine(canvas *image.RGBA, x1, y1, x2, y2, thickness int, lineColor color.RGBA) {
+	if thickness < 1 {
+		thickness = 1
+	}
+	radius := thickness / 2
 	dx := absInt(x2 - x1)
 	sx := -1
 	if x1 < x2 {
@@ -344,8 +475,13 @@ func drawCaptchaLine(canvas *image.RGBA, x1, y1, x2, y2 int, lineColor color.RGB
 	}
 	err := dx + dy
 	for {
-		if image.Pt(x1, y1).In(canvas.Bounds()) {
-			canvas.SetRGBA(x1, y1, lineColor)
+		for offsetX := 0; offsetX < thickness; offsetX++ {
+			for offsetY := 0; offsetY < thickness; offsetY++ {
+				pixelX, pixelY := x1+offsetX-radius, y1+offsetY-radius
+				if image.Pt(pixelX, pixelY).In(canvas.Bounds()) {
+					canvas.SetRGBA(pixelX, pixelY, lineColor)
+				}
+			}
 		}
 		if x1 == x2 && y1 == y2 {
 			return
@@ -441,6 +577,13 @@ func (s *securityService) recordLoginFailure(account, ip string, policy security
 }
 
 func (s *securityService) incrementLoginFailure(kind, value string, threshold int, policy securityPolicy) (bool, error) {
+	return s.incrementFailure(
+		s.loginFailureKey(kind, value), s.loginLockKey(kind, value),
+		threshold, policy.LoginFailureWindow, policy.LoginLockDuration,
+	)
+}
+
+func (s *securityService) incrementFailure(failureKey, lockKey string, threshold int, window, lockDuration time.Duration) (bool, error) {
 	script := `local count = redis.call('INCR', KEYS[1])
 if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 if count >= tonumber(ARGV[2]) then
@@ -451,14 +594,155 @@ end
 return 0`
 	result, err := s.redis.do(
 		"EVAL", script, "2",
-		s.loginFailureKey(kind, value), s.loginLockKey(kind, value),
-		durationSeconds(policy.LoginFailureWindow), strconv.Itoa(threshold), durationSeconds(policy.LoginLockDuration),
+		failureKey, lockKey,
+		durationSeconds(window), strconv.Itoa(threshold), durationSeconds(lockDuration),
 	)
 	if err != nil {
 		return false, err
 	}
 	locked, ok := result.(int64)
 	return ok && locked == 1, nil
+}
+
+const rateLimitScript = `-- rate-limit
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return count`
+
+func (s *securityService) rateLimitKey(kind, value string) string {
+	return fmt.Sprintf("%s:rate-limit:%s:%s", s.keyPrefix, kind, tokenHash(value))
+}
+
+// allowRateLimit enforces a sliding-window Redis counter with an explicit TTL.
+// The returned duration is the remaining window when the request is rejected,
+// so HTTP callers can surface Retry-After without guessing.
+func (s *securityService) allowRateLimit(kind, value string, limit int, window time.Duration) (bool, time.Duration, error) {
+	if limit <= 0 {
+		return true, 0, nil
+	}
+	if window <= 0 {
+		window = defaultSensitiveRateWindow
+	}
+	key := s.rateLimitKey(kind, value)
+	result, err := s.redis.do("EVAL", rateLimitScript, "1", key, durationSeconds(window))
+	if err != nil {
+		return false, 0, err
+	}
+	count, ok := result.(int64)
+	if !ok {
+		return false, 0, fmt.Errorf("unexpected redis rate limit reply: %T", result)
+	}
+	if count <= int64(limit) {
+		return true, 0, nil
+	}
+	ttlSeconds, ttlErr := s.redis.do("TTL", key)
+	if ttlErr == nil {
+		if parsed, ok := ttlSeconds.(int64); ok && parsed > 0 {
+			return false, time.Duration(parsed) * time.Second, nil
+		}
+	}
+	return false, window, nil
+}
+
+func (s *securityService) securityAnswerFailureKey(kind, value string) string {
+	return fmt.Sprintf("%s:security-answer-failure:%s:%s", s.keyPrefix, kind, tokenHash(value))
+}
+
+func (s *securityService) securityAnswerLockKey(kind, value string) string {
+	return fmt.Sprintf("%s:security-answer-lock:%s:%s", s.keyPrefix, kind, tokenHash(value))
+}
+
+func (s *securityService) securityAnswerLocked(account, ip string, policy securityPolicy) (bool, error) {
+	accountLocked, err := s.redisExists(s.securityAnswerLockKey("account", normalizeAccount(account)))
+	if err != nil || accountLocked {
+		return accountLocked, err
+	}
+	if ipWhitelisted(ip, policy.LoginIPWhitelist) {
+		return false, nil
+	}
+	return s.redisExists(s.securityAnswerLockKey("ip", strings.TrimSpace(ip)))
+}
+
+func (s *securityService) recordSecurityAnswerFailure(account, ip string, policy securityPolicy) (bool, error) {
+	locked, err := s.incrementFailure(
+		s.securityAnswerFailureKey("account", normalizeAccount(account)),
+		s.securityAnswerLockKey("account", normalizeAccount(account)),
+		policy.SecurityAnswerFailureThreshold,
+		policy.SecurityAnswerFailureWindow,
+		policy.SecurityAnswerLockDuration,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !ipWhitelisted(ip, policy.LoginIPWhitelist) {
+		ipLocked, ipErr := s.incrementFailure(
+			s.securityAnswerFailureKey("ip", strings.TrimSpace(ip)),
+			s.securityAnswerLockKey("ip", strings.TrimSpace(ip)),
+			policy.SecurityAnswerFailureThreshold,
+			policy.SecurityAnswerFailureWindow,
+			policy.SecurityAnswerLockDuration,
+		)
+		if ipErr != nil {
+			return false, ipErr
+		}
+		locked = locked || ipLocked
+	}
+	return locked, nil
+}
+
+func (s *securityService) clearSecurityAnswerFailures(account, ip string) error {
+	keys := []string{s.securityAnswerFailureKey("account", normalizeAccount(account))}
+	if strings.TrimSpace(ip) != "" {
+		keys = append(keys, s.securityAnswerFailureKey("ip", strings.TrimSpace(ip)))
+	}
+	args := append([]string{"DEL"}, keys...)
+	_, err := s.redis.do(args...)
+	return err
+}
+
+func (s *Store) allowDatumRateLimit(c *gin.Context, kind, subject string, limit int, window time.Duration) bool {
+	allowed, retryAfter, err := s.security.allowRateLimit(kind, subject, limit, window)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "安全服务暂不可用，请稍后重试")
+		return false
+	}
+	if !allowed {
+		if retryAfter < time.Second {
+			retryAfter = time.Second
+		}
+		c.Header("Retry-After", durationSeconds(retryAfter))
+		fail(c, http.StatusTooManyRequests, "请求过于频繁，请稍后再试")
+		return false
+	}
+	return true
+}
+
+func (s *Store) rejectDatumSecurityAnswerLock(c *gin.Context, account, ip string, policy securityPolicy) bool {
+	locked, err := s.security.securityAnswerLocked(account, ip, policy)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "安全服务暂不可用，请稍后重试")
+		return true
+	}
+	if !locked {
+		return false
+	}
+	c.Header("Retry-After", durationSeconds(policy.SecurityAnswerLockDuration))
+	fail(c, http.StatusTooManyRequests, "密保验证失败次数过多，请稍后再试")
+	return true
+}
+
+func (s *Store) recordDatumSecurityAnswerFailure(c *gin.Context, account, ip string, policy securityPolicy) bool {
+	lockedNow, err := s.security.recordSecurityAnswerFailure(account, ip, policy)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "安全服务暂不可用，请稍后重试")
+		return true
+	}
+	if lockedNow {
+		c.Header("Retry-After", durationSeconds(policy.SecurityAnswerLockDuration))
+		fail(c, http.StatusTooManyRequests, "密保验证失败次数过多，请稍后再试")
+		return true
+	}
+	return false
 }
 
 func (s *securityService) clearLoginFailures(account, ip string) error {

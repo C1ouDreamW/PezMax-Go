@@ -21,10 +21,11 @@ type fakeSecurityRedis struct {
 	mu       sync.Mutex
 	values   map[string]string
 	counters map[string]int
+	ttls     map[string]int
 }
 
 func newFakeSecurityRedis() *fakeSecurityRedis {
-	return &fakeSecurityRedis{values: make(map[string]string), counters: make(map[string]int)}
+	return &fakeSecurityRedis{values: make(map[string]string), counters: make(map[string]int), ttls: make(map[string]int)}
 }
 
 func (f *fakeSecurityRedis) do(args ...string) (interface{}, error) {
@@ -41,6 +42,19 @@ func (f *fakeSecurityRedis) do(args ...string) (interface{}, error) {
 			}
 		}
 		f.values[args[1]] = args[2]
+		ttl := 0
+		for index := 3; index+1 < len(args); index++ {
+			if strings.EqualFold(args[index], "EX") {
+				if parsed, err := strconv.Atoi(args[index+1]); err == nil {
+					ttl = parsed
+				}
+			}
+		}
+		if ttl > 0 {
+			f.ttls[args[1]] = ttl
+		} else {
+			delete(f.ttls, args[1])
+		}
 		return "OK", nil
 	case "GET":
 		value, exists := f.values[args[1]]
@@ -54,6 +68,7 @@ func (f *fakeSecurityRedis) do(args ...string) (interface{}, error) {
 			return nil, errRedisNil
 		}
 		delete(f.values, args[1])
+		delete(f.ttls, args[1])
 		return value, nil
 	case "EXISTS":
 		_, exists := f.values[args[1]]
@@ -61,6 +76,16 @@ func (f *fakeSecurityRedis) do(args ...string) (interface{}, error) {
 			return int64(1), nil
 		}
 		return int64(0), nil
+	case "TTL":
+		_, hasValue := f.values[args[1]]
+		_, hasCounter := f.counters[args[1]]
+		if !hasValue && !hasCounter {
+			return int64(-2), nil
+		}
+		if ttl, ok := f.ttls[args[1]]; ok {
+			return int64(ttl), nil
+		}
+		return int64(-1), nil
 	case "DEL":
 		var deleted int64
 		for _, key := range args[1:] {
@@ -69,6 +94,7 @@ func (f *fakeSecurityRedis) do(args ...string) (interface{}, error) {
 				deleted++
 			}
 			delete(f.counters, key)
+			delete(f.ttls, key)
 		}
 		return deleted, nil
 	case "EVAL":
@@ -79,13 +105,31 @@ func (f *fakeSecurityRedis) do(args ...string) (interface{}, error) {
 }
 
 func (f *fakeSecurityRedis) eval(args []string) (interface{}, error) {
+	if strings.Contains(args[1], "rate-limit") {
+		key := args[3]
+		window, _ := strconv.Atoi(args[4])
+		f.counters[key]++
+		if f.counters[key] == 1 && window > 0 {
+			f.ttls[key] = window
+		}
+		return int64(f.counters[key]), nil
+	}
 	if strings.Contains(args[1], "INCR") {
 		failureKey, lockKey := args[3], args[4]
+		window, _ := strconv.Atoi(args[5])
 		threshold, _ := strconv.Atoi(args[6])
+		lockDuration, _ := strconv.Atoi(args[7])
 		f.counters[failureKey]++
+		if f.counters[failureKey] == 1 && window > 0 {
+			f.ttls[failureKey] = window
+		}
 		if f.counters[failureKey] >= threshold {
 			f.values[lockKey] = "1"
+			if lockDuration > 0 {
+				f.ttls[lockKey] = lockDuration
+			}
 			delete(f.counters, failureKey)
+			delete(f.ttls, failureKey)
 			return int64(1), nil
 		}
 		return int64(0), nil
@@ -155,6 +199,157 @@ func TestCaptchaIsRasterizedSingleUseAndRejectsWrongAnswer(t *testing.T) {
 	}
 	if !errors.Is(service.verifyCaptcha(secondID, answer), errCaptchaInvalid) {
 		t.Fatal("wrong answer must consume the challenge")
+	}
+}
+
+func TestCaptchaRendererNoLongerDecodableFromFixedTemplate(t *testing.T) {
+	const iterations = 32
+	bboxes := map[[4]int]struct{}{}
+	minXs := map[int]struct{}{}
+	widths := map[int]struct{}{}
+	heights := map[int]struct{}{}
+	for range iterations {
+		canvas, err := renderCaptcha("H")
+		if err != nil {
+			t.Fatalf("render captcha: %v", err)
+		}
+		minX, minY, maxX, maxY := 1000, 1000, -1, -1
+		for y := 0; y < canvas.Bounds().Dy(); y++ {
+			for x := 0; x < canvas.Bounds().Dx(); x++ {
+				r, g, b, _ := canvas.At(x, y).RGBA()
+				if int(r>>8)+int(g>>8)+int(b>>8) < 260 {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+		if maxX < 0 {
+			t.Fatal("rendered captcha has no foreground glyph pixels")
+		}
+		bboxes[[4]int{minX, minY, maxX, maxY}] = struct{}{}
+		minXs[minX] = struct{}{}
+		widths[maxX-minX+1] = struct{}{}
+		heights[maxY-minY+1] = struct{}{}
+	}
+	if len(minXs) < 3 || len(widths) < 3 || len(heights) < 3 {
+		t.Fatalf("glyph placement/scale stayed deterministic: minX=%d widths=%d heights=%d", len(minXs), len(widths), len(heights))
+	}
+	if len(bboxes) < 10 {
+		t.Fatalf("only %d distinct glyph boxes across %d renders; fixed template risk", len(bboxes), iterations)
+	}
+	first, err := renderCaptcha("ABCDEF")
+	if err != nil {
+		t.Fatalf("render first multi-char captcha: %v", err)
+	}
+	second, err := renderCaptcha("ABCDEF")
+	if err != nil {
+		t.Fatalf("render second multi-char captcha: %v", err)
+	}
+	if bytes.Equal(first.Pix, second.Pix) {
+		t.Fatal("two renders of the same answer produced identical pixels")
+	}
+}
+
+func TestRandomCaptchaCodeUsesBroadenedGlyphAlphabet(t *testing.T) {
+	seen := map[rune]bool{}
+	for range 64 {
+		code, err := randomCaptchaCode(6)
+		if err != nil {
+			t.Fatalf("generate captcha code: %v", err)
+		}
+		runes := []rune(code)
+		if len(runes) != 6 {
+			t.Fatalf("code rune length = %d, want 6", len(runes))
+		}
+		for _, r := range runes {
+			if _, ok := captchaGlyphs[r]; !ok {
+				t.Fatalf("generated code contains unsupported glyph %q", r)
+			}
+			seen[r] = true
+		}
+	}
+	if len(seen) < 8 {
+		t.Fatalf("captcha alphabet produced only %d distinct characters", len(seen))
+	}
+}
+
+func TestRateLimitCountsWithTTLAndRejectsOverLimit(t *testing.T) {
+	service, redis := fakeSecurityService()
+	for attempt := 1; attempt <= 2; attempt++ {
+		allowed, retryAfter, err := service.allowRateLimit("captcha", "test-subject", 2, time.Minute)
+		if err != nil || !allowed || retryAfter != 0 {
+			t.Fatalf("attempt %d: allowed=%v retry=%v err=%v", attempt, allowed, retryAfter, err)
+		}
+	}
+	allowed, retryAfter, err := service.allowRateLimit("captcha", "test-subject", 2, time.Minute)
+	if err != nil || allowed || retryAfter <= 0 {
+		t.Fatalf("over-limit: allowed=%v retry=%v err=%v", allowed, retryAfter, err)
+	}
+	key := service.rateLimitKey("captcha", "test-subject")
+	ttl, err := redis.do("TTL", key)
+	if err != nil {
+		t.Fatalf("read rate-limit TTL: %v", err)
+	}
+	if parsed, ok := ttl.(int64); !ok || parsed <= 0 {
+		t.Fatalf("rate-limit key TTL = %v, want positive", ttl)
+	}
+}
+
+func TestSecurityAnswerFailuresLockAccountAndIPWithTTL(t *testing.T) {
+	service, redis := fakeSecurityService()
+	policy := securityPolicy{
+		SecurityAnswerFailureThreshold: 2,
+		SecurityAnswerFailureWindow:    time.Minute,
+		SecurityAnswerLockDuration:     5 * time.Minute,
+		LoginIPWhitelist:               []string{"127.0.0.1"},
+	}
+	if locked, err := service.recordSecurityAnswerFailure("Alice", "127.0.0.1", policy); err != nil || locked {
+		t.Fatalf("first failure: locked=%v err=%v", locked, err)
+	}
+	if locked, err := service.recordSecurityAnswerFailure("alice", "127.0.0.1", policy); err != nil || !locked {
+		t.Fatalf("second normalized failure: locked=%v err=%v", locked, err)
+	}
+	if locked, err := service.securityAnswerLocked("ALICE", "203.0.113.9", policy); err != nil || !locked {
+		t.Fatalf("account lock lookup: locked=%v err=%v", locked, err)
+	}
+	lockKey := service.securityAnswerLockKey("account", normalizeAccount("alice"))
+	ttl, err := redis.do("TTL", lockKey)
+	if err != nil {
+		t.Fatalf("read security answer lock TTL: %v", err)
+	}
+	if value, ok := ttl.(int64); !ok || value <= 0 || value > 300 {
+		t.Fatalf("security answer lock TTL = %v, want (0, 300]", ttl)
+	}
+
+	ipService, ipRedis := fakeSecurityService()
+	ipPolicy := policy
+	ipPolicy.LoginIPWhitelist = nil
+	if locked, err := ipService.recordSecurityAnswerFailure("bob", "203.0.113.9", ipPolicy); err != nil || locked {
+		t.Fatalf("bob first failure: locked=%v err=%v", locked, err)
+	}
+	if locked, err := ipService.recordSecurityAnswerFailure("carol", "203.0.113.9", ipPolicy); err != nil || !locked {
+		t.Fatalf("carol first failure should lock shared IP: locked=%v err=%v", locked, err)
+	}
+	if locked, err := ipService.securityAnswerLocked("dave", "203.0.113.9", ipPolicy); err != nil || !locked {
+		t.Fatalf("IP lock lookup: locked=%v err=%v", locked, err)
+	}
+	ipLockKey := ipService.securityAnswerLockKey("ip", "203.0.113.9")
+	ipTTL, err := ipRedis.do("TTL", ipLockKey)
+	if err != nil {
+		t.Fatalf("read IP lock TTL: %v", err)
+	}
+	if value, ok := ipTTL.(int64); !ok || value <= 0 {
+		t.Fatalf("IP lock TTL = %v, want positive", ipTTL)
 	}
 }
 

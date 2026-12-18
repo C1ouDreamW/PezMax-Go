@@ -120,8 +120,8 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 	defer f.mu.Unlock()
 	switch {
 	case strings.Contains(query, "WITH created_user AS"):
-		userName := toDatumString(args[0])
-		if _, exists := f.users[strings.ToLower(userName)]; exists {
+		userName := strings.TrimSpace(toDatumString(args[0]))
+		if f.findUserByFoldName(userName) != nil {
 			return nil, errFakeDuplicateKey
 		}
 		if f.securityInsertErr != nil {
@@ -129,29 +129,29 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 		}
 		f.nextID++
 		user := &datumUser{UserID: f.nextID, UserName: userName, Password: toDatumString(args[1]), Avatar: toDatumString(args[2]), Status: "1"}
-		f.users[strings.ToLower(userName)] = user
+		f.users[userName] = user
 		f.security[user.UserID] = [2]string{toDatumString(args[3]), toDatumString(args[4])}
 		return []map[string]interface{}{{"user_id": user.UserID}}, nil
 	case strings.Contains(query, "INSERT INTO ptmj_user") && strings.Contains(query, "remark"):
 		// createAdmin：携带 status/count/remark 的管理端建号
-		userName := toDatumString(args[0])
-		if _, exists := f.users[strings.ToLower(userName)]; exists {
+		userName := strings.TrimSpace(toDatumString(args[0]))
+		if f.findUserByFoldName(userName) != nil {
 			return nil, errFakeDuplicateKey
 		}
 		f.nextID++
 		user := &datumUser{UserID: f.nextID, UserName: userName, Password: toDatumString(args[1]),
 			Avatar: toDatumString(args[2]), Count: toDatumInt64(args[3]), Status: toDatumString(args[4]),
 			Remark: toDatumString(args[5]), CreateTime: "2026-09-23 10:00:00", UpdateTime: "2026-09-23 10:00:00"}
-		f.users[strings.ToLower(userName)] = user
+		f.users[userName] = user
 		return []map[string]interface{}{{"user_id": user.UserID}}, nil
 	case strings.Contains(query, "INSERT INTO ptmj_user"):
-		userName := toDatumString(args[0])
-		if _, exists := f.users[strings.ToLower(userName)]; exists {
+		userName := strings.TrimSpace(toDatumString(args[0]))
+		if f.findUserByFoldName(userName) != nil {
 			return nil, errFakeDuplicateKey
 		}
 		f.nextID++
 		user := &datumUser{UserID: f.nextID, UserName: userName, Password: toDatumString(args[1]), Avatar: toDatumString(args[2]), Status: "1"}
-		f.users[strings.ToLower(userName)] = user
+		f.users[userName] = user
 		return []map[string]interface{}{{"user_id": user.UserID}}, nil
 	case strings.Contains(query, "count(*)") && strings.Contains(query, "FROM ptmj_user"):
 		total := int64(0)
@@ -183,8 +183,20 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			}
 		}
 		return rows, nil
-	case strings.Contains(query, "FROM ptmj_user WHERE user_name"):
-		user, exists := f.users[strings.ToLower(toDatumString(args[0]))]
+	case strings.Contains(query, "LOWER(user_name) = LOWER(?)"):
+		name := strings.TrimSpace(toDatumString(args[0]))
+		excludeUserID := int64(0)
+		if len(args) > 1 {
+			excludeUserID = toDatumInt64(args[1])
+		}
+		for _, user := range f.users {
+			if user.UserID != excludeUserID && strings.EqualFold(user.UserName, name) {
+				return []map[string]interface{}{f.userRow(user)}, nil
+			}
+		}
+		return nil, nil
+	case strings.Contains(query, "FROM ptmj_user WHERE user_name = ?"):
+		user, exists := f.users[strings.TrimSpace(toDatumString(args[0]))]
 		if !exists {
 			return nil, nil
 		}
@@ -827,7 +839,7 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		if target == nil {
 			return fakeDatumResult{rows: 0}, nil
 		}
-		delete(f.users, strings.ToLower(target.UserName))
+		delete(f.users, target.UserName)
 		return fakeDatumResult{rows: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_user SET") && strings.Contains(query, "update_by = ?"):
 		// updateAdmin：SET 子句按 handler 提供顺序拼接，逐列位置解析
@@ -836,6 +848,7 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		if target == nil {
 			return fakeDatumResult{rows: 0}, nil
 		}
+		oldName := target.UserName
 		columns := []string{"user_name", "password", "avatar", "count", "status", "remark"}
 		argIndex := 0
 		values := map[string]string{}
@@ -852,6 +865,10 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 				}
 			}
 			target.UserName = name
+			if name != oldName {
+				delete(f.users, oldName)
+				f.users[name] = target
+			}
 		}
 		if value, ok := values["password"]; ok {
 			target.Password = value
@@ -872,30 +889,30 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 		target.UpdateTime = "2026-09-23 11:00:00"
 		return fakeDatumResult{rows: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_user"):
-		userID := toDatumInt64(args[len(args)-1])
-		for _, user := range f.users {
-			if user.UserID != userID {
-				continue
-			}
+		target := f.findUserByID(toDatumInt64(args[len(args)-1]))
+		if target != nil {
 			switch {
 			case strings.Contains(query, "SET user_name"):
-				newName := strings.ToLower(toDatumString(args[0]))
+				newName := strings.TrimSpace(toDatumString(args[0]))
 				for _, other := range f.users {
-					if other.UserID != userID && strings.ToLower(other.UserName) == newName {
+					if other.UserID != target.UserID && strings.EqualFold(other.UserName, newName) {
 						return nil, errFakeDuplicateKey
 					}
 				}
-				user.UserName = toDatumString(args[0])
+				oldName := target.UserName
+				target.UserName = newName
+				delete(f.users, oldName)
+				f.users[newName] = target
 			case strings.Contains(query, "SET avatar"):
-				user.Avatar = toDatumString(args[0])
+				target.Avatar = toDatumString(args[0])
 			case strings.Contains(query, "SET count = count + 1"):
-				user.Count++
+				target.Count++
 			case strings.Contains(query, "SET count"):
-				if user.Count > 0 {
-					user.Count--
+				if target.Count > 0 {
+					target.Count--
 				}
 			default:
-				user.Password = toDatumString(args[0])
+				target.Password = toDatumString(args[0])
 			}
 		}
 	case strings.Contains(query, "INSERT INTO ptmj_file_download"):
@@ -1280,8 +1297,21 @@ func (f *fakeDatumDB) findUserByID(userID int64) *datumUser {
 	return nil
 }
 
+func (f *fakeDatumDB) findUserByFoldName(name string) *datumUser {
+	name = strings.TrimSpace(name)
+	for _, user := range f.users {
+		if strings.EqualFold(user.UserName, name) {
+			return user
+		}
+	}
+	return nil
+}
+
 func (f *fakeDatumDB) seedUserID(name string) int64 {
-	if user, ok := f.users[strings.ToLower(name)]; ok {
+	if user, ok := f.users[name]; ok {
+		return user.UserID
+	}
+	if user := f.findUserByFoldName(name); user != nil {
 		return user.UserID
 	}
 	return 0
@@ -1604,7 +1634,7 @@ func seedDatumUser(t *testing.T, db *fakeDatumDB, username, password, status str
 	t.Helper()
 	db.seedSeq++
 	user := &datumUser{UserID: int64(6 + db.seedSeq), UserName: username, Password: mustHashSecret(t, password), Avatar: "/a.png", Count: 3, Status: status}
-	db.users[strings.ToLower(username)] = user
+	db.users[username] = user
 	if withSecurity {
 		db.security[user.UserID] = [2]string{
 			"你小学的名字|你宠物名字|出生城市",
@@ -1918,6 +1948,333 @@ func TestDatumPasswordRecoveryFlow(t *testing.T) {
 	})
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("wrong answer status = %d", recorder.Code)
+	}
+}
+
+func seedDatumLegacySecurity(t *testing.T, db *fakeDatumDB, userID int64, questions string, answers [3]string) {
+	t.Helper()
+	hashes := make([]string, len(answers))
+	for index, answer := range answers {
+		hashed, err := hashDatumSecret(answer)
+		if err != nil {
+			t.Fatalf("hash legacy answer: %v", err)
+		}
+		hashes[index] = hashed
+	}
+	db.security[userID] = [2]string{questions, strings.Join(hashes, "|")}
+}
+
+func TestDatumRegisterRejectsChineseAndCaseVariantDuplicates(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	engine := datumEngine(t, store)
+	register := func(uuid, username string) *httptest.ResponseRecorder {
+		seedDatumCaptcha(t, store, uuid)
+		return datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+			"username": username, "password": "pass123", "confirmPassword": "pass123",
+			"securityQuestionOne": "q1", "securityAnswerOne": "a1",
+			"securityQuestionTwo": "q2", "securityAnswerTwo": "a2",
+			"securityQuestionThree": "q3", "securityAnswerThree": "a3",
+			"code": "123456", "uuid": uuid,
+		})
+	}
+	if recorder := register("cap-reg-cn", "张三"); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("chinese registration status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["张三"] != nil {
+		t.Fatal("chinese username account was created")
+	}
+	if recorder := register("cap-reg-mixed", "alice张"); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("mixed chinese registration status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := register("cap-reg-case", "ALICE"); recorder.Code != http.StatusConflict {
+		t.Fatalf("case-variant duplicate registration status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestDatumRecoveryTicketBindsUserIDAcrossHistoricalCaseVariants(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "Alice", "legacy-a-pass", "1", true)
+	seedDatumUser(t, db, "alice", "legacy-b-pass", "1", true)
+	aliceAID := db.seedUserID("Alice")
+	aliceBID := db.seedUserID("alice")
+	if aliceAID == aliceBID || aliceAID == 0 || aliceBID == 0 {
+		t.Fatalf("case-variant legacy accounts were not stored separately: %d/%d", aliceAID, aliceBID)
+	}
+	seedDatumLegacySecurity(t, db, aliceAID, "A问题1|A问题2|A问题3", [3]string{"alpha1", "alpha2", "alpha3"})
+	seedDatumLegacySecurity(t, db, aliceBID, "B问题1|B问题2|B问题3", [3]string{"beta1", "beta2", "beta3"})
+	engine := datumEngine(t, store)
+
+	tokenA := profileLogin(t, store, engine, "Alice", "legacy-a-pass", "cap-login-legacy-a")
+	tokenB := profileLogin(t, store, engine, "alice", "legacy-b-pass", "cap-login-legacy-b")
+	for name, token := range map[string]string{"Alice": tokenA, "alice": tokenB} {
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/getInfo", token, nil); recorder.Code != http.StatusOK {
+			t.Fatalf("legacy account %s getInfo status = %d body %s", name, recorder.Code, recorder.Body.String())
+		}
+	}
+
+	seedDatumCaptcha(t, store, "cap-ticket-a")
+	if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=Alice&code=123456&uuid=cap-ticket-a", "", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("ticket issuance for Alice status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	// Ticket minted for Alice's user_id must not authorize a reset against the
+	// case-variant account "alice", even when all of alice's answers are valid.
+	recorder := datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+		"username": "alice", "code": "123456", "uuid": "cap-ticket-a",
+		"securityAnswerOne": "beta1", "securityAnswerTwo": "beta2", "securityAnswerThree": "beta3",
+		"newPassword": "hijacked-pass-1", "confirmPassword": "hijacked-pass-1",
+	})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("cross-case ticket reuse status = %d, want 400 body %s", recorder.Code, recorder.Body.String())
+	}
+	if !verifyDatumSecret(db.users["alice"].Password, "legacy-b-pass") {
+		t.Fatal("cross-case ticket reuse changed the target account password")
+	}
+
+	seedDatumCaptcha(t, store, "cap-ticket-b")
+	if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-ticket-b", "", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("ticket issuance for alice status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	recorder = datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+		"username": "alice", "code": "123456", "uuid": "cap-ticket-b",
+		"securityAnswerOne": "beta1", "securityAnswerTwo": "beta2", "securityAnswerThree": "beta3",
+		"newPassword": "new-b-pass-1", "confirmPassword": "new-b-pass-1",
+	})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy account reset status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if !verifyDatumSecret(db.users["alice"].Password, "new-b-pass-1") {
+		t.Fatal("legacy account password was not updated")
+	}
+	if !verifyDatumSecret(db.users["Alice"].Password, "legacy-a-pass") {
+		t.Fatal("ticket for Alice unexpectedly affected Alice's password")
+	}
+}
+
+func TestDatumRecoveryStepRatesAndLocks(t *testing.T) {
+	t.Run("securityQuestions account limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_question_account_rate_limit": "1",
+			"security.security_question_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "secret5", "1", true)
+		engine := datumEngine(t, store)
+		seedDatumCaptcha(t, store, "cap-q1")
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-q1", "", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("first question request status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		seedDatumCaptcha(t, store, "cap-q2")
+		recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-q2", "", nil)
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second question request status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 securityQuestions response must carry Retry-After")
+		}
+	})
+
+	t.Run("securityQuestions IP limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_question_account_rate_limit": "50",
+			"security.security_question_ip_rate_limit":      "2",
+		})
+		seedDatumUser(t, db, "alice", "secret5", "1", true)
+		seedDatumUser(t, db, "bob", "secret5", "1", true)
+		engine := datumEngine(t, store)
+		for _, tc := range []struct {
+			uuid     string
+			username string
+			want     int
+		}{
+			{"cap-ip-q1", "alice", http.StatusOK},
+			{"cap-ip-q2", "alice", http.StatusOK},
+			{"cap-ip-q3", "bob", http.StatusTooManyRequests},
+		} {
+			seedDatumCaptcha(t, store, tc.uuid)
+			recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName="+tc.username+"&code=123456&uuid="+tc.uuid, "", nil)
+			if recorder.Code != tc.want {
+				t.Fatalf("%s status = %d, want %d body %s", tc.uuid, recorder.Code, tc.want, recorder.Body.String())
+			}
+			if tc.want == http.StatusTooManyRequests && recorder.Header().Get("Retry-After") == "" {
+				t.Fatal("429 IP limit response must carry Retry-After")
+			}
+		}
+	})
+
+	t.Run("resetPasswordBySecurity account limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.reset_password_account_rate_limit":    "1",
+			"security.reset_password_ip_rate_limit":         "50",
+			"security.security_question_account_rate_limit": "50",
+			"security.security_question_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "old-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		seedDatumCaptcha(t, store, "cap-reset-rl-1")
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-reset-rl-1", "", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("step1 status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		reset := func(uuid, newPassword string) *httptest.ResponseRecorder {
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": "alice", "code": "123456", "uuid": uuid,
+				"securityAnswerOne": "a1", "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := reset("cap-reset-rl-1", "new-pass-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("first reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-1") {
+			t.Fatal("first reset did not update password")
+		}
+		seedDatumCaptcha(t, store, "cap-reset-rl-2")
+		if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid=cap-reset-rl-2", "", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("second step1 status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := reset("cap-reset-rl-2", "new-pass-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second reset status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 reset response must carry Retry-After")
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-1") {
+			t.Fatal("rate-limited reset changed the password")
+		}
+	})
+
+	t.Run("resetPasswordBySecurity IP limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.reset_password_account_rate_limit":    "50",
+			"security.reset_password_ip_rate_limit":         "2",
+			"security.security_question_account_rate_limit": "50",
+			"security.security_question_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "alice-pass-1", "1", true)
+		seedDatumUser(t, db, "bob", "bob-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		reset := func(uuid, username, newPassword string) *httptest.ResponseRecorder {
+			seedDatumCaptcha(t, store, uuid)
+			if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName="+username+"&code=123456&uuid="+uuid, "", nil); recorder.Code != http.StatusOK {
+				t.Fatalf("%s step1 status = %d body %s", uuid, recorder.Code, recorder.Body.String())
+			}
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": username, "code": "123456", "uuid": uuid,
+				"securityAnswerOne": "a1", "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := reset("cap-ip-reset-1", "alice", "alice-new-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("first IP reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder := reset("cap-ip-reset-2", "bob", "bob-new-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("second IP reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := reset("cap-ip-reset-3", "alice", "alice-new-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("third IP reset status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 IP reset response must carry Retry-After")
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "alice-new-1") {
+			t.Fatal("IP rate-limited reset changed the password")
+		}
+	})
+
+	t.Run("security answer failures lock account", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_answer_failure_threshold":      "2",
+			"security.security_answer_failure_window_minutes": "15",
+			"security.security_answer_lock_minutes":           "15",
+		})
+		seedDatumUser(t, db, "alice", "old-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		resetAttempt := func(uuid, answer string, newPassword string) *httptest.ResponseRecorder {
+			seedDatumCaptcha(t, store, uuid)
+			if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid="+uuid, "", nil); recorder.Code != http.StatusOK {
+				t.Fatalf("%s step1 status = %d body %s", uuid, recorder.Code, recorder.Body.String())
+			}
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": "alice", "code": "123456", "uuid": uuid,
+				"securityAnswerOne": answer, "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := resetAttempt("cap-lock-1", "wrong", "new-pass-1"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("first wrong answer status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := resetAttempt("cap-lock-2", "wrong", "new-pass-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second wrong answer status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("security answer lock 429 must carry Retry-After")
+		}
+		if recorder := resetAttempt("cap-lock-3", "a1", "new-pass-3"); recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("correct answer while locked status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "old-pass-1") {
+			t.Fatal("locked account password was modified")
+		}
+	})
+
+	t.Run("successful reset clears answer failures", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_answer_failure_threshold": "2",
+		})
+		seedDatumUser(t, db, "alice", "old-pass-1", "1", true)
+		engine := datumEngine(t, store)
+		resetAttempt := func(uuid, answer, newPassword string) *httptest.ResponseRecorder {
+			seedDatumCaptcha(t, store, uuid)
+			if recorder := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=alice&code=123456&uuid="+uuid, "", nil); recorder.Code != http.StatusOK {
+				t.Fatalf("%s step1 status = %d body %s", uuid, recorder.Code, recorder.Body.String())
+			}
+			return datumJSON(t, engine, http.MethodPost, "/datum/user/resetPasswordBySecurity", "", map[string]string{
+				"username": "alice", "code": "123456", "uuid": uuid,
+				"securityAnswerOne": answer, "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword, "confirmPassword": newPassword,
+			})
+		}
+		if recorder := resetAttempt("cap-clear-1", "wrong", "new-pass-1"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("first wrong answer status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder := resetAttempt("cap-clear-2", "a1", "new-pass-2"); recorder.Code != http.StatusOK {
+			t.Fatalf("successful reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-2") {
+			t.Fatal("successful reset did not update password")
+		}
+		if recorder := resetAttempt("cap-clear-3", "wrong", "new-pass-3"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("post-success wrong answer status = %d, want 400 body %s", recorder.Code, recorder.Body.String())
+		}
+	})
+}
+
+func TestDatumLegacyChineseAccountStillLogsInAndReads(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "张三", "legacy-pass", "1", true)
+	engine := datumEngine(t, store)
+	seedDatumCaptcha(t, store, "cap-legacy-cn")
+	recorder := datumJSON(t, engine, http.MethodPost, "/datum/user/login", "", map[string]string{
+		"username": "张三", "password": "legacy-pass", "code": "123456", "uuid": "cap-legacy-cn",
+	})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy chinese login status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	token := datumBody(t, recorder)["data"].(map[string]interface{})["token"].(string)
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/user/getInfo", token, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy chinese getInfo status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	user := datumBody(t, recorder)["data"].(map[string]interface{})["user"].(map[string]interface{})
+	if user["userName"] != "张三" {
+		t.Fatalf("legacy chinese getInfo userName = %v", user["userName"])
+	}
+	seedDatumCaptcha(t, store, "cap-legacy-cn-sec")
+	recorder = datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=张三&code=123456&uuid=cap-legacy-cn-sec", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy chinese securityQuestions status = %d body %s", recorder.Code, recorder.Body.String())
 	}
 }
 

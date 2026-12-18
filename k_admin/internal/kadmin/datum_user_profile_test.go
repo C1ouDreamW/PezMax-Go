@@ -71,8 +71,8 @@ func TestDatumUpdateUserNameAndAvatar(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("rename status = %d body %s", recorder.Code, recorder.Body.String())
 	}
-	if db.users["alice"].UserName != "alice2" {
-		t.Fatalf("user_name = %q", db.users["alice"].UserName)
+	if db.users["alice2"] == nil || db.users["alice2"].UserName != "alice2" {
+		t.Fatalf("user_name = %q", db.userNameByID(7))
 	}
 
 	// 与已有用户重名 → 409
@@ -92,9 +92,125 @@ func TestDatumUpdateUserNameAndAvatar(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("avatar status = %d body %s", recorder.Code, recorder.Body.String())
 	}
-	if db.users["alice"].Avatar != "/avatar/new.png" {
-		t.Fatalf("avatar = %q", db.users["alice"].Avatar)
+	if db.findUserByID(7).Avatar != "/avatar/new.png" {
+		t.Fatalf("avatar = %q", db.findUserByID(7).Avatar)
 	}
+}
+
+func TestDatumUpdateUserNameRejectsChineseAndCaseVariantDuplicates(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	seedDatumUser(t, db, "bob", "secret5", "1", false)
+	engine := datumEngine(t, store)
+	token := profileLogin(t, store, engine, "alice", "secret5", "cap-rename-guard")
+
+	for _, name := range []string{"张三", "alice张"} {
+		recorder := datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/username", token, map[string]string{"userName": name})
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("rename to %q status = %d body %s", name, recorder.Code, recorder.Body.String())
+		}
+		if db.findUserByID(7).UserName != "alice" {
+			t.Fatalf("rejected chinese rename changed stored name to %q", db.findUserByID(7).UserName)
+		}
+	}
+	if recorder := datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/username", token, map[string]string{"userName": "BOB"}); recorder.Code != http.StatusConflict {
+		t.Fatalf("case-variant duplicate rename status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.findUserByID(7).UserName != "alice" {
+		t.Fatalf("case-variant clash changed stored name to %q", db.findUserByID(7).UserName)
+	}
+}
+
+func TestDatumLegacyChineseProfileStaysReadableAndRenamesAreRejected(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "张三", "legacy-pass", "1", true)
+	engine := datumEngine(t, store)
+	token := profileLogin(t, store, engine, "张三", "legacy-pass", "cap-legacy-profile")
+
+	recorder := datumJSON(t, engine, http.MethodGet, "/datum/desktop/user/profile", token, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy profile status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if datumBody(t, recorder)["data"].(map[string]interface{})["userName"] != "张三" {
+		t.Fatalf("legacy profile = %s", recorder.Body.String())
+	}
+	recorder = datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/username", token, map[string]string{"userName": "李四"})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("legacy rename to chinese status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["张三"] == nil || db.users["张三"].UserName != "张三" {
+		t.Fatal("legacy chinese account was renamed or removed")
+	}
+	recorder = datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/avatar", token, map[string]string{"avatar": "/avatar/legacy.png"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy avatar update status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestDatumProfileSecurityResetRatesAndLocks(t *testing.T) {
+	t.Run("account rate limit", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.reset_password_account_rate_limit": "1",
+			"security.reset_password_ip_rate_limit":      "50",
+		})
+		seedDatumUser(t, db, "alice", "secret5", "1", true)
+		engine := datumEngine(t, store)
+		token := profileLogin(t, store, engine, "alice", "secret5", "cap-profile-rl-1")
+		reset := func(token, newPassword string) *httptest.ResponseRecorder {
+			return datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/password/by-security", token, map[string]string{
+				"securityAnswerOne": "a1", "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword,
+			})
+		}
+		if recorder := reset(token, "new-pass-1"); recorder.Code != http.StatusOK {
+			t.Fatalf("first profile reset status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-1") {
+			t.Fatal("first profile reset did not update password")
+		}
+		newToken := profileLogin(t, store, engine, "alice", "new-pass-1", "cap-profile-rl-2")
+		recorder := reset(newToken, "new-pass-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second profile reset status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("429 profile reset must carry Retry-After")
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "new-pass-1") {
+			t.Fatal("rate-limited profile reset changed password")
+		}
+	})
+
+	t.Run("answer failure lock", func(t *testing.T) {
+		store, db := newDatumAuthStore(t, map[string]string{
+			"security.security_answer_failure_threshold": "2",
+		})
+		seedDatumUser(t, db, "alice", "secret5", "1", true)
+		engine := datumEngine(t, store)
+		token := profileLogin(t, store, engine, "alice", "secret5", "cap-profile-lock")
+		attempt := func(answer, newPassword string) *httptest.ResponseRecorder {
+			return datumJSON(t, engine, http.MethodPut, "/datum/desktop/user/profile/password/by-security", token, map[string]string{
+				"securityAnswerOne": answer, "securityAnswerTwo": "a2", "securityAnswerThree": "a3",
+				"newPassword": newPassword,
+			})
+		}
+		if recorder := attempt("wrong", "new-pass-1"); recorder.Code != http.StatusBadRequest {
+			t.Fatalf("first wrong profile answer status = %d body %s", recorder.Code, recorder.Body.String())
+		}
+		recorder := attempt("wrong", "new-pass-2")
+		if recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("second wrong profile answer status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("profile answer lock 429 must carry Retry-After")
+		}
+		if recorder := attempt("a1", "new-pass-3"); recorder.Code != http.StatusTooManyRequests {
+			t.Fatalf("correct profile answer while locked status = %d, want 429 body %s", recorder.Code, recorder.Body.String())
+		}
+		if !verifyDatumSecret(db.users["alice"].Password, "secret5") {
+			t.Fatal("locked profile account password was modified")
+		}
+	})
 }
 
 func TestDatumUploadAvatarStoresLocally(t *testing.T) {

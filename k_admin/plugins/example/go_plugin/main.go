@@ -38,3 +38,7 @@ func (example *Example) initRouter(prefix string, srv service.List) *context.App
 func (example *Example) TestHandler(ctx *context.Context) {
 
 }
+
+// main satisfies `go build ./...` for this plugin example; the plugin itself
+// is built with -buildmode=plugin via the Makefile and never executes main.
+func main() {}
