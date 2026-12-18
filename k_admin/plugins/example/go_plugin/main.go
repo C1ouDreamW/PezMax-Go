@@ -9,6 +9,10 @@ import (
 	"github.com/GoAdminGroup/go-admin/plugins"
 )
 
+// main is intentionally empty: this package is built with -buildmode=plugin
+// via its Makefile, but go build ./... still needs a main entrypoint.
+func main() {}
+
 type Example struct {
 	*plugins.Base
 }

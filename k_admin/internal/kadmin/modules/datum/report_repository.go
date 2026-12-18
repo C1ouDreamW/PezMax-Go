@@ -3,6 +3,7 @@ package datum
 import (
 	"errors"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -42,10 +43,13 @@ func (r *ReportRepo) FindByID(reportID int64) (Report, bool, error) {
 	return scanReport(rows[0]), true, nil
 }
 
-// FindByFileAndReporter detects duplicate reports of one file by one user.
+// FindByFileAndReporter detects a pending report of one file by one user.
+// Closed history must not block a fresh report after the previous case was
+// decided; the pending-only partial unique index backs this filter up.
 func (r *ReportRepo) FindByFileAndReporter(fileID, userID int64) (Report, bool, error) {
 	rows, err := r.conn.Query(`SELECT report_id, file_id, user_id, reason, result, create_by, create_time, update_by, update_time, remark
-		FROM ptmj_report WHERE file_id = ? AND user_id = ?`, fileID, userID)
+		FROM ptmj_report WHERE file_id = ? AND user_id = ? AND result = '0'
+		ORDER BY report_id DESC LIMIT 1`, fileID, userID)
 	if err != nil {
 		return Report{}, false, err
 	}
@@ -83,6 +87,10 @@ type ReportedFile struct {
 // file rows so the desktop can show feedback (result 0/1/2) in context.
 func (r *ReportRepo) ListByReporter(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	const where = "WHERE rp.user_id = ?"
 	args := []interface{}{userID}
 
@@ -92,7 +100,7 @@ func (r *ReportRepo) ListByReporter(userID int64, page, size int) (Page, error) 
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT rp.report_id, rp.file_id, rp.user_id, rp.reason, rp.result,
 			rp.create_by, rp.create_time, rp.update_by, rp.update_time, rp.remark,
 			f.file_name, f.file_subject, f.file_school
@@ -116,21 +124,25 @@ func (r *ReportRepo) ListByReporter(userID int64, page, size int) (Page, error) 
 	return Page{Items: items, Total: total, Page: page, PageSize: size}, nil
 }
 
-// ListByResult pages admin moderation queues; result < 0 means all.
+// ListByResult pages admin moderation queues; only 0/1/2 are valid results.
+// An unknown verdict must not degrade into an unfiltered dump of every report.
 func (r *ReportRepo) ListByResult(result string, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
-	where := "WHERE 1=1"
-	args := []interface{}{}
-	if result == "0" || result == "1" || result == "2" {
-		where = "WHERE result = ?"
-		args = append(args, result)
+	if result != "0" && result != "1" && result != "2" {
+		return Page{}, ErrInvalidReportResult
 	}
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
+	where := "WHERE result = ?"
+	args := []interface{}{result}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_report `+where, args...)
 	if err != nil {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT report_id, file_id, user_id, reason, result, create_by, create_time, update_by, update_time, remark
 		FROM ptmj_report `+where+` ORDER BY report_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -143,15 +155,23 @@ func (r *ReportRepo) ListByResult(result string, page, size int) (Page, error) {
 	return Page{Items: reports, Total: total, Page: page, PageSize: size}, nil
 }
 
-// SetResult records the moderation verdict and the acting admin.
+// SetResult records the moderation verdict once: settled reports (result
+// '1'/'2') must never be re-judged, so the update is pending-only.
 func (r *ReportRepo) SetResult(reportID int64, result, updateBy, remark string) error {
-	_, err := r.conn.Exec(`UPDATE ptmj_report SET result = ?, update_by = ?, update_time = CURRENT_TIMESTAMP, remark = ?
-		WHERE report_id = ?`, result, updateBy, remark, reportID)
-	return err
+	execResult, err := r.conn.Exec(`UPDATE ptmj_report SET result = ?, update_by = ?, update_time = CURRENT_TIMESTAMP, remark = ?
+		WHERE report_id = ? AND result = '0'`, result, updateBy, remark, reportID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := execResult.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // BookmarkReportRepo owns ptmj_bookmark_report; same shape as ReportRepo
-// with the bookmark target and a UNIQUE (user_id, bookmark_id) constraint.
+// with the bookmark target and a pending-only unique (bookmark_id, user_id)
+// index, so a closed report does not block later submissions.
 type BookmarkReportRepo struct {
 	conn db.Connection
 }
@@ -198,12 +218,12 @@ func (r *BookmarkReportRepo) ListByBookmark(bookmarkID int64) ([]BookmarkReport,
 	return reports, nil
 }
 
-// FindByReporterAndBookmark detects duplicate reports of one bookmark by one
-// user; the UNIQUE (user_id, bookmark_id) constraint backs this up at the
-// storage level for concurrent submissions.
+// FindByReporterAndBookmark detects a pending report of one bookmark by one
+// user; the pending-only partial unique index backs this up concurrently.
 func (r *BookmarkReportRepo) FindByReporterAndBookmark(bookmarkID, userID int64) (BookmarkReport, bool, error) {
 	rows, err := r.conn.Query(`SELECT report_id, bookmark_id, user_id, reason, result, create_by, create_time, update_by, update_time, remark
-		FROM ptmj_bookmark_report WHERE bookmark_id = ? AND user_id = ?`, bookmarkID, userID)
+		FROM ptmj_bookmark_report WHERE bookmark_id = ? AND user_id = ? AND result = '0'
+		ORDER BY report_id DESC LIMIT 1`, bookmarkID, userID)
 	if err != nil {
 		return BookmarkReport{}, false, err
 	}
@@ -225,6 +245,10 @@ type ReportedBookmark struct {
 // target bookmark rows so the desktop feedback view mirrors the file module.
 func (r *BookmarkReportRepo) ListByReporter(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	const where = "WHERE rp.user_id = ?"
 	args := []interface{}{userID}
 
@@ -234,7 +258,7 @@ func (r *BookmarkReportRepo) ListByReporter(userID int64, page, size int) (Page,
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT rp.report_id, rp.bookmark_id, rp.user_id, rp.reason, rp.result,
 			rp.create_by, rp.create_time, rp.update_by, rp.update_time, rp.remark,
 			b.title, b.url
@@ -257,22 +281,24 @@ func (r *BookmarkReportRepo) ListByReporter(userID int64, page, size int) (Page,
 	return Page{Items: items, Total: total, Page: page, PageSize: size}, nil
 }
 
-// ListByResult pages bookmark moderation queues, mirroring the file report
-// queue: result "0"/"1"/"2" filters, anything else lists all.
+// ListByResult pages bookmark moderation queues: only 0/1/2 are valid.
 func (r *BookmarkReportRepo) ListByResult(result string, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
-	where := "WHERE 1=1"
-	args := []interface{}{}
-	if result == "0" || result == "1" || result == "2" {
-		where = "WHERE result = ?"
-		args = append(args, result)
+	if result != "0" && result != "1" && result != "2" {
+		return Page{}, ErrInvalidReportResult
 	}
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
+	where := "WHERE result = ?"
+	args := []interface{}{result}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark_report `+where, args...)
 	if err != nil {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT report_id, bookmark_id, user_id, reason, result, create_by, create_time, update_by, update_time, remark
 		FROM ptmj_bookmark_report `+where+` ORDER BY report_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -286,12 +312,32 @@ func (r *BookmarkReportRepo) ListByResult(result string, page, size int) (Page, 
 }
 
 func (r *BookmarkReportRepo) SetResult(reportID int64, result, updateBy, remark string) error {
-	_, err := r.conn.Exec(`UPDATE ptmj_bookmark_report SET result = ?, update_by = ?, update_time = CURRENT_TIMESTAMP, remark = ?
-		WHERE report_id = ?`, result, updateBy, remark, reportID)
-	return err
+	execResult, err := r.conn.Exec(`UPDATE ptmj_bookmark_report SET result = ?, update_by = ?, update_time = CURRENT_TIMESTAMP, remark = ?
+		WHERE report_id = ? AND result = '0'`, result, updateBy, remark, reportID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := execResult.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PendingCountByBookmark counts the reports still awaiting moderation on one
+// bookmark; callers restore status=1 only when this reaches zero.
+func (r *BookmarkReportRepo) PendingCountByBookmark(bookmarkID int64) (int64, error) {
+	rows, err := r.conn.Query(`SELECT COUNT(*) AS count FROM ptmj_bookmark_report WHERE bookmark_id = ? AND result = '0'`, bookmarkID)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	return ScanInt64(rows[0]["count"]), nil
 }
 
 var errReportNoID = errors.New("ptmj_report insert returned no id")
+var ErrInvalidReportResult = errors.New("invalid report result; expected 0, 1 or 2")
 
 func scanReport(row map[string]interface{}) Report {
 	return Report{
@@ -336,9 +382,10 @@ func (r *ReportRepo) UpdateOwn(reportID, userID int64, reason, remark string) er
 	return nil
 }
 
-// DeleteOwn removes one report filed by the user.
+// DeleteOwn removes one pending report filed by the user; settled reports stay
+// as moderation history.
 func (r *ReportRepo) DeleteOwn(reportID, userID int64) error {
-	result, err := r.conn.Exec(`DELETE FROM ptmj_report WHERE report_id = ? AND user_id = ?`, reportID, userID)
+	result, err := r.conn.Exec(`DELETE FROM ptmj_report WHERE report_id = ? AND user_id = ? AND result = '0'`, reportID, userID)
 	if err != nil {
 		return err
 	}
@@ -362,7 +409,7 @@ func (r *BookmarkReportRepo) UpdateOwn(reportID, userID int64, reason, remark st
 }
 
 func (r *BookmarkReportRepo) DeleteOwn(reportID, userID int64) error {
-	result, err := r.conn.Exec(`DELETE FROM ptmj_bookmark_report WHERE report_id = ? AND user_id = ?`, reportID, userID)
+	result, err := r.conn.Exec(`DELETE FROM ptmj_bookmark_report WHERE report_id = ? AND user_id = ? AND result = '0'`, reportID, userID)
 	if err != nil {
 		return err
 	}

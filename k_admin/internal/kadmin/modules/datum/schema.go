@@ -156,8 +156,7 @@ var schemaStatements = []string{
 		create_time timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		update_by   varchar(64),
 		update_time timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		remark      varchar(500),
-		CONSTRAINT uk_user_bookmark UNIQUE (user_id, bookmark_id)
+		remark      varchar(500)
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_bookmark_id     ON ptmj_bookmark_report (bookmark_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_user_id         ON ptmj_bookmark_report (user_id)`,
@@ -302,6 +301,130 @@ BEGIN
 END;
 $bookmark_favorite_migration$;`
 
+// Pending-only report uniqueness: repeated reports while one is still pending
+// stay deduplicated at the storage level, but settled reports remain history so
+// a later report of the same target is allowed. Existing duplicate pending rows
+// are converged (newest pending kept, extras closed as result='2') before the
+// partial unique indexes are created; the table locks serialize concurrent
+// starts. Remarks are appended and truncated to the column limits so original
+// report evidence is preserved.
+const reportPendingKeyMigration = `DO $report_pending_key_migration$
+DECLARE
+    duplicate_row record;
+BEGIN
+    LOCK TABLE public.ptmj_report IN ACCESS EXCLUSIVE MODE;
+    FOR duplicate_row IN
+        SELECT report_id
+          FROM (SELECT report_id,
+                       row_number() OVER (PARTITION BY file_id, user_id ORDER BY report_id DESC) AS rn
+                  FROM public.ptmj_report
+                 WHERE result = '0') ranked
+         WHERE ranked.rn > 1
+    LOOP
+        UPDATE public.ptmj_report
+           SET result = '2',
+               update_by = 'system:dedupe',
+               update_time = CURRENT_TIMESTAMP,
+               remark = left(CASE
+                   WHEN COALESCE(remark, '') = '' THEN 'system:dedupe 关闭重复待审举报'
+                   ELSE remark || ' | system:dedupe 关闭重复待审举报'
+               END, 255)
+         WHERE report_id = duplicate_row.report_id;
+    END LOOP;
+END;
+$report_pending_key_migration$;`
+
+const reportPendingUniqueIndex = `CREATE UNIQUE INDEX IF NOT EXISTS uk_report_pending_file_user
+    ON public.ptmj_report (file_id, user_id) WHERE result = '0'`
+
+const bookmarkReportKeyMigration = `DO $bookmark_report_key_migration$
+DECLARE
+    old_constraint_name text;
+    duplicate_row record;
+BEGIN
+    LOCK TABLE public.ptmj_bookmark_report IN ACCESS EXCLUSIVE MODE;
+    FOR old_constraint_name IN
+        SELECT constraint_row.conname
+          FROM pg_constraint constraint_row
+         WHERE constraint_row.conrelid = 'public.ptmj_bookmark_report'::regclass
+           AND constraint_row.contype = 'u'
+           AND (SELECT array_agg(attribute_row.attname::text ORDER BY key_column.position)
+                  FROM unnest(constraint_row.conkey) WITH ORDINALITY AS key_column(attnum, position)
+                  JOIN pg_attribute attribute_row
+                    ON attribute_row.attrelid = constraint_row.conrelid
+                   AND attribute_row.attnum = key_column.attnum) IN
+               (ARRAY['user_id', 'bookmark_id']::text[], ARRAY['bookmark_id', 'user_id']::text[])
+    LOOP
+        EXECUTE format('ALTER TABLE public.ptmj_bookmark_report DROP CONSTRAINT %I', old_constraint_name);
+    END LOOP;
+    FOR duplicate_row IN
+        SELECT report_id
+          FROM (SELECT report_id,
+                       row_number() OVER (PARTITION BY bookmark_id, user_id ORDER BY report_id DESC) AS rn
+                  FROM public.ptmj_bookmark_report
+                 WHERE result = '0') ranked
+         WHERE ranked.rn > 1
+    LOOP
+        UPDATE public.ptmj_bookmark_report
+           SET result = '2',
+               update_by = 'system:dedupe',
+               update_time = CURRENT_TIMESTAMP,
+               remark = left(CASE
+                   WHEN COALESCE(remark, '') = '' THEN 'system:dedupe 关闭重复待审举报'
+                   ELSE remark || ' | system:dedupe 关闭重复待审举报'
+               END, 500)
+         WHERE report_id = duplicate_row.report_id;
+    END LOOP;
+END;
+$bookmark_report_key_migration$;`
+
+const bookmarkReportPendingUniqueIndex = `CREATE UNIQUE INDEX IF NOT EXISTS uk_bookmark_report_pending_bookmark_user
+    ON public.ptmj_bookmark_report (bookmark_id, user_id) WHERE result = '0'`
+
+// One download row per (file, user): keep the earliest download_id/creat_time,
+// carry over the latest non-null remark/update fields, then remove duplicates
+// before enforcing the unique index.
+const fileDownloadKeyMigration = `DO $file_download_key_migration$
+BEGIN
+    LOCK TABLE public.ptmj_file_download IN ACCESS EXCLUSIVE MODE;
+    WITH ranked AS (
+        SELECT download_id,
+               row_number() OVER (PARTITION BY file_id, user_id ORDER BY download_id ASC) AS rn
+          FROM public.ptmj_file_download
+    ),
+    latest AS (
+        SELECT file_id,
+               user_id,
+               (array_agg(remark ORDER BY download_id DESC) FILTER (WHERE remark IS NOT NULL))[1] AS latest_remark,
+               (array_agg(update_by ORDER BY download_id DESC) FILTER (WHERE update_by IS NOT NULL))[1] AS latest_update_by,
+               (array_agg(update_time ORDER BY download_id DESC) FILTER (WHERE update_time IS NOT NULL))[1] AS latest_update_time
+          FROM public.ptmj_file_download
+         GROUP BY file_id, user_id
+    )
+    UPDATE public.ptmj_file_download kept
+       SET remark = COALESCE(latest.latest_remark, kept.remark),
+           update_by = COALESCE(latest.latest_update_by, kept.update_by),
+           update_time = COALESCE(latest.latest_update_time, kept.update_time)
+      FROM ranked, latest
+     WHERE kept.download_id = ranked.download_id
+       AND ranked.rn = 1
+       AND latest.file_id = kept.file_id
+       AND latest.user_id = kept.user_id;
+    WITH ranked AS (
+        SELECT download_id,
+               row_number() OVER (PARTITION BY file_id, user_id ORDER BY download_id ASC) AS rn
+          FROM public.ptmj_file_download
+    )
+    DELETE FROM public.ptmj_file_download duplicate
+     USING ranked
+     WHERE duplicate.download_id = ranked.download_id
+       AND ranked.rn > 1;
+END;
+$file_download_key_migration$;`
+
+const fileDownloadUniqueIndex = `CREATE UNIQUE INDEX IF NOT EXISTS uk_file_download_file_user
+    ON public.ptmj_file_download (file_id, user_id)`
+
 // EnsureSchema creates the fourteen ptmj_* business tables and their indexes
 // when missing. It is idempotent and safe to run against a database that
 // already carries migrated production data.
@@ -314,8 +437,22 @@ func EnsureSchema(conn db.Connection) error {
 			return fmt.Errorf("initialize datum schema: %w", err)
 		}
 	}
-	if _, err := conn.Exec(bookmarkFavoriteKeyMigration); err != nil {
-		return fmt.Errorf("migrate bookmark favorite primary key: %w", err)
+	migrations := []struct {
+		statement string
+		label     string
+	}{
+		{bookmarkFavoriteKeyMigration, "migrate bookmark favorite primary key"},
+		{reportPendingKeyMigration, "deduplicate pending reports"},
+		{reportPendingUniqueIndex, "index pending reports"},
+		{bookmarkReportKeyMigration, "migrate bookmark report uniqueness"},
+		{bookmarkReportPendingUniqueIndex, "index pending bookmark reports"},
+		{fileDownloadKeyMigration, "deduplicate file downloads"},
+		{fileDownloadUniqueIndex, "index file downloads"},
+	}
+	for _, migration := range migrations {
+		if _, err := conn.Exec(migration.statement); err != nil {
+			return fmt.Errorf("%s: %w", migration.label, err)
+		}
 	}
 	return nil
 }

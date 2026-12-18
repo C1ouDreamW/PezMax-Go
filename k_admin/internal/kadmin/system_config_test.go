@@ -150,13 +150,22 @@ func TestSecurityConfigValidationRejectsUnsafeRangesAndWhitelist(t *testing.T) {
 func TestDefaultSecurityPolicyValues(t *testing.T) {
 	values := defaultSystemConfigValues()
 	for key, want := range map[string]string{
-		"security.captcha_ttl_seconds":          "120",
-		"security.idempotency_ttl_seconds":      "300",
-		"security.login_failure_threshold":      "5",
-		"security.login_failure_window_minutes": "15",
-		"security.login_ip_failure_threshold":   "20",
-		"security.login_lock_enabled":           "true",
-		"security.login_lock_minutes":           "15",
+		"security.captcha_ttl_seconds":                    "120",
+		"security.idempotency_ttl_seconds":                "300",
+		"security.login_failure_threshold":                "5",
+		"security.login_failure_window_minutes":           "15",
+		"security.login_ip_failure_threshold":             "20",
+		"security.login_lock_enabled":                     "true",
+		"security.login_lock_minutes":                     "15",
+		"security.sensitive_rate_window_seconds":          "60",
+		"security.captcha_image_rate_limit":               "60",
+		"security.security_question_ip_rate_limit":        "20",
+		"security.security_question_account_rate_limit":   "5",
+		"security.reset_password_ip_rate_limit":           "20",
+		"security.reset_password_account_rate_limit":      "10",
+		"security.security_answer_failure_threshold":      "5",
+		"security.security_answer_failure_window_minutes": "15",
+		"security.security_answer_lock_minutes":           "15",
 	} {
 		if got := values[key]; got != want {
 			t.Fatalf("default %s = %q, want %q", key, got, want)

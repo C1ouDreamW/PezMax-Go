@@ -245,6 +245,74 @@ func TestDatumUserUpdateMergesAndBans(t *testing.T) {
 	}
 }
 
+func TestDatumUserAdminEnforcesUsernamePolicyAndLegacyCompatibility(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	seedDatumUser(t, db, "bob", "secret5", "1", false)
+	seedDatumUser(t, db, "张三", "legacy-pass", "1", true)
+	engine := datumEngine(t, store)
+	adminToken := adminLoginForAudit(t, store)
+	bobID := db.seedUserID("bob")
+	legacyID := db.seedUserID("张三")
+	createSeq := 0
+	adminCreate := func(userName string) *httptest.ResponseRecorder {
+		createSeq++
+		return datumJSONWithHeaders(t, engine, http.MethodPost, "/datum/user", adminToken, map[string]interface{}{
+			"userName": userName, "password": "initial-pass",
+		}, map[string]string{"Idempotency-Key": "datum-user-policy-" + toDatumString(int64(createSeq))})
+	}
+	adminUpdate := func(payload map[string]interface{}) *httptest.ResponseRecorder {
+		return datumJSON(t, engine, http.MethodPut, "/datum/user", adminToken, payload)
+	}
+
+	if recorder := adminCreate("李四"); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("chinese admin create status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["李四"] != nil {
+		t.Fatal("chinese admin create persisted an account")
+	}
+	if recorder := adminCreate("ALICE"); recorder.Code != http.StatusConflict {
+		t.Fatalf("case-variant admin create status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := adminCreate("carol"); recorder.Code != http.StatusOK {
+		t.Fatalf("normal admin create status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+
+	if recorder := adminUpdate(map[string]interface{}{"userId": bobID, "userName": "张三"}); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("admin rename to chinese status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.findUserByID(bobID).UserName != "bob" {
+		t.Fatalf("rejected chinese admin rename changed name to %q", db.findUserByID(bobID).UserName)
+	}
+	if recorder := adminUpdate(map[string]interface{}{"userId": bobID, "userName": "ALICE"}); recorder.Code != http.StatusConflict {
+		t.Fatalf("case-variant admin rename status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.findUserByID(bobID).UserName != "bob" {
+		t.Fatalf("case-variant admin rename changed name to %q", db.findUserByID(bobID).UserName)
+	}
+
+	// Existing Chinese accounts keep their stored name; updates that echo the
+	// unchanged userName may still edit other fields.
+	if recorder := adminUpdate(map[string]interface{}{"userId": legacyID, "userName": "张三", "remark": "保留旧中文账号"}); recorder.Code != http.StatusOK {
+		t.Fatalf("legacy unchanged-name update status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["张三"] == nil || db.users["张三"].UserName != "张三" || db.users["张三"].Remark != "保留旧中文账号" {
+		t.Fatalf("legacy account after unchanged-name update = %+v", db.users["张三"])
+	}
+	if recorder := adminUpdate(map[string]interface{}{"userId": legacyID, "userName": "李四"}); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("legacy rename to another chinese status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["张三"] == nil || db.users["张三"].UserName != "张三" {
+		t.Fatal("legacy chinese account was renamed or removed")
+	}
+	if recorder := adminUpdate(map[string]interface{}{"userId": legacyID, "status": "0"}); recorder.Code != http.StatusOK {
+		t.Fatalf("legacy partial update status = %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if db.users["张三"].Status != "0" {
+		t.Fatalf("legacy account status = %q, want 0", db.users["张三"].Status)
+	}
+}
+
 func TestDatumUserDelete(t *testing.T) {
 	store, db := newDatumAuthStore(t, nil)
 	seedDatumUser(t, db, "alice", "secret5", "1", true)
@@ -297,9 +365,9 @@ func TestDatumUserResetSecurityAnswers(t *testing.T) {
 
 	// 成套替换：新问答入库且答案重新哈希
 	recorder := adminReset(map[string]string{
-		"userName": "alice",
-		"securityQuestionOne":   "新问题一", "securityAnswerOne": "na1",
-		"securityQuestionTwo":   "新问题二", "securityAnswerTwo": "na2",
+		"userName":            "alice",
+		"securityQuestionOne": "新问题一", "securityAnswerOne": "na1",
+		"securityQuestionTwo": "新问题二", "securityAnswerTwo": "na2",
 		"securityQuestionThree": "新问题三", "securityAnswerThree": "na3",
 	})
 	if recorder.Code != http.StatusOK {

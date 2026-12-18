@@ -4,7 +4,6 @@ import { request } from '../client';
 export interface PlatformUser {
   userId: number;
   userName: string;
-  password: string;
   avatar: string;
   count: number;
   status: string;
@@ -33,7 +32,6 @@ export interface PlatformUserFilters {
   pageSize?: number;
   keyword?: string;
   userName?: string;
-  password?: string;
   avatar?: string;
   status?: string;
   creatBy?: string;
@@ -80,6 +78,13 @@ export function updatePlatformUser(id: number, payload: PlatformUserPayload) {
   return request<PlatformUser>(`/api/platform-users/${id}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export function updatePlatformUserPassword(id: number, password: string) {
+  return request<boolean>(`/api/platform-users/${id}/password`, {
+    method: 'PUT',
+    body: JSON.stringify({ password }),
   });
 }
 

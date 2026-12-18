@@ -114,6 +114,47 @@ CREATE TABLE IF NOT EXISTS ptmj_file_download (
 );
 COMMENT ON TABLE ptmj_file_download IS '试卷下载表';
 
+-- 幂等收敛重复下载行（保留最早 download_id/creat_time，继承最新非空备注/更新字段）后建立 (file_id,user_id) 唯一索引。
+DO $file_download_key_migration$
+BEGIN
+    LOCK TABLE public.ptmj_file_download IN ACCESS EXCLUSIVE MODE;
+    WITH ranked AS (
+        SELECT download_id,
+               row_number() OVER (PARTITION BY file_id, user_id ORDER BY download_id ASC) AS rn
+          FROM public.ptmj_file_download
+    ),
+    latest AS (
+        SELECT file_id,
+               user_id,
+               (array_agg(remark ORDER BY download_id DESC) FILTER (WHERE remark IS NOT NULL))[1] AS latest_remark,
+               (array_agg(update_by ORDER BY download_id DESC) FILTER (WHERE update_by IS NOT NULL))[1] AS latest_update_by,
+               (array_agg(update_time ORDER BY download_id DESC) FILTER (WHERE update_time IS NOT NULL))[1] AS latest_update_time
+          FROM public.ptmj_file_download
+         GROUP BY file_id, user_id
+    )
+    UPDATE public.ptmj_file_download kept
+       SET remark = COALESCE(latest.latest_remark, kept.remark),
+           update_by = COALESCE(latest.latest_update_by, kept.update_by),
+           update_time = COALESCE(latest.latest_update_time, kept.update_time)
+      FROM ranked, latest
+     WHERE kept.download_id = ranked.download_id
+       AND ranked.rn = 1
+       AND latest.file_id = kept.file_id
+       AND latest.user_id = kept.user_id;
+    WITH ranked AS (
+        SELECT download_id,
+               row_number() OVER (PARTITION BY file_id, user_id ORDER BY download_id ASC) AS rn
+          FROM public.ptmj_file_download
+    )
+    DELETE FROM public.ptmj_file_download duplicate
+     USING ranked
+     WHERE duplicate.download_id = ranked.download_id
+       AND ranked.rn > 1;
+END;
+$file_download_key_migration$;
+CREATE UNIQUE INDEX IF NOT EXISTS uk_file_download_file_user
+    ON public.ptmj_file_download (file_id, user_id);
+
 -- ---------------------------------------------------------------------------
 -- 5. 试卷收藏表（纯关联表，无自增）
 -- ---------------------------------------------------------------------------
@@ -143,6 +184,35 @@ CREATE TABLE IF NOT EXISTS ptmj_report (
 );
 COMMENT ON TABLE ptmj_report IS '举报表';
 COMMENT ON COLUMN ptmj_report.result IS '审核结果（0未审核 1属实 2不属实）';
+
+-- 幂等收敛重复待审举报（保留最新待审，其余按 result='2' 关闭并保留原备注）后建立 pending 局部唯一索引。
+DO $report_pending_key_migration$
+DECLARE
+    duplicate_row record;
+BEGIN
+    LOCK TABLE public.ptmj_report IN ACCESS EXCLUSIVE MODE;
+    FOR duplicate_row IN
+        SELECT report_id
+          FROM (SELECT report_id,
+                       row_number() OVER (PARTITION BY file_id, user_id ORDER BY report_id DESC) AS rn
+                  FROM public.ptmj_report
+                 WHERE result = '0') ranked
+         WHERE ranked.rn > 1
+    LOOP
+        UPDATE public.ptmj_report
+           SET result = '2',
+               update_by = 'system:dedupe',
+               update_time = CURRENT_TIMESTAMP,
+               remark = left(CASE
+                   WHEN COALESCE(remark, '') = '' THEN 'system:dedupe 关闭重复待审举报'
+                   ELSE remark || ' | system:dedupe 关闭重复待审举报'
+               END, 255)
+         WHERE report_id = duplicate_row.report_id;
+    END LOOP;
+END;
+$report_pending_key_migration$;
+CREATE UNIQUE INDEX IF NOT EXISTS uk_report_pending_file_user
+    ON public.ptmj_report (file_id, user_id) WHERE result = '0';
 
 -- ---------------------------------------------------------------------------
 -- 7. 外部书签表
@@ -234,8 +304,7 @@ CREATE TABLE IF NOT EXISTS ptmj_bookmark_report (
     create_time timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     update_by   varchar(64),
     update_time timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    remark      varchar(500),
-    CONSTRAINT uk_user_bookmark UNIQUE (user_id, bookmark_id)
+    remark      varchar(500)
 );
 COMMENT ON TABLE ptmj_bookmark_report IS '书签举报表';
 COMMENT ON COLUMN ptmj_bookmark_report.result IS '审核结果：0-未审核，1-属实，2-不属实';
@@ -244,6 +313,50 @@ CREATE INDEX IF NOT EXISTS idx_bookmark_id    ON ptmj_bookmark_report (bookmark_
 CREATE INDEX IF NOT EXISTS idx_user_id        ON ptmj_bookmark_report (user_id);
 CREATE INDEX IF NOT EXISTS idx_result         ON ptmj_bookmark_report (result);
 CREATE INDEX IF NOT EXISTS idx_bmr_create_time ON ptmj_bookmark_report (create_time);
+
+-- 幂等移除旧 (user_id,bookmark_id) 全量唯一约束、收敛重复待审，改建 pending 局部唯一索引。
+DO $bookmark_report_key_migration$
+DECLARE
+    old_constraint_name text;
+    duplicate_row record;
+BEGIN
+    LOCK TABLE public.ptmj_bookmark_report IN ACCESS EXCLUSIVE MODE;
+    FOR old_constraint_name IN
+        SELECT constraint_row.conname
+          FROM pg_constraint constraint_row
+         WHERE constraint_row.conrelid = 'public.ptmj_bookmark_report'::regclass
+           AND constraint_row.contype = 'u'
+           AND (SELECT array_agg(attribute_row.attname::text ORDER BY key_column.position)
+                  FROM unnest(constraint_row.conkey) WITH ORDINALITY AS key_column(attnum, position)
+                  JOIN pg_attribute attribute_row
+                    ON attribute_row.attrelid = constraint_row.conrelid
+                   AND attribute_row.attnum = key_column.attnum) IN
+               (ARRAY['user_id', 'bookmark_id']::text[], ARRAY['bookmark_id', 'user_id']::text[])
+    LOOP
+        EXECUTE format('ALTER TABLE public.ptmj_bookmark_report DROP CONSTRAINT %I', old_constraint_name);
+    END LOOP;
+    FOR duplicate_row IN
+        SELECT report_id
+          FROM (SELECT report_id,
+                       row_number() OVER (PARTITION BY bookmark_id, user_id ORDER BY report_id DESC) AS rn
+                  FROM public.ptmj_bookmark_report
+                 WHERE result = '0') ranked
+         WHERE ranked.rn > 1
+    LOOP
+        UPDATE public.ptmj_bookmark_report
+           SET result = '2',
+               update_by = 'system:dedupe',
+               update_time = CURRENT_TIMESTAMP,
+               remark = left(CASE
+                   WHEN COALESCE(remark, '') = '' THEN 'system:dedupe 关闭重复待审举报'
+                   ELSE remark || ' | system:dedupe 关闭重复待审举报'
+               END, 500)
+         WHERE report_id = duplicate_row.report_id;
+    END LOOP;
+END;
+$bookmark_report_key_migration$;
+CREATE UNIQUE INDEX IF NOT EXISTS uk_bookmark_report_pending_bookmark_user
+    ON public.ptmj_bookmark_report (bookmark_id, user_id) WHERE result = '0';
 
 -- ---------------------------------------------------------------------------
 -- 10. 通知表（5 种类型：1版本更新 2系统故障 3系统维护 4资料下架 5日常滚动；

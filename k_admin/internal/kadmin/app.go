@@ -30,6 +30,7 @@ type Store struct {
 	datumStateMu   sync.Mutex
 	auth           *authService
 	security       *securityService
+	clientIP       *clientIPResolver
 	datum          *datumIdentity
 	audit          *businessAuditRecorder
 	jobs           *jobs.Manager
@@ -84,8 +85,9 @@ func (r *Runtime) LoadRankSampler() *loadrank.Sampler {
 
 func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	s := &Store{
-		conn: conn,
-		auth: newAuthServiceFromEnv(),
+		conn:     conn,
+		auth:     newAuthServiceFromEnv(),
+		clientIP: newClientIPResolverFromEnv(),
 	}
 	s.security = newSecurityService(s.auth)
 	s.datum = newDatumIdentity(s.auth.keyPrefix+":datum", s.auth.redis, datumSessionTTL())

@@ -5,10 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,33 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// datumMultipartWithContentType builds a multipart request whose file part
+// declares an attacker-chosen Content-Type (the regression vector for #15/#18).
+func datumMultipartWithContentType(t *testing.T, filename, contentType string, content []byte, fields map[string]string) (*bytes.Buffer, string) {
+	t.Helper()
+	payload := &bytes.Buffer{}
+	writer := multipart.NewWriter(payload)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+	header.Set("Content-Type", contentType)
+	part, err := writer.CreatePart(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range fields {
+		if err := writer.WriteField(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return payload, writer.FormDataContentType()
+}
 
 func TestDatumMultipartFileLimitsEntireRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)

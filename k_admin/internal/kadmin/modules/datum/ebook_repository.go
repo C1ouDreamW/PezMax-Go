@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/pagination"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -112,6 +113,10 @@ func (r *EbookRepo) ApproveAllByUser(userID int64, reviewer string) (int64, erro
 // List filters and pages ebook rows ordered by newest first.
 func (r *EbookRepo) List(filter EbookFilter) (Page, error) {
 	page, size := normalizePage(filter.Page, filter.PageSize)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	where, args := ebookFilterWhere(filter)
 
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_ebook `+where, args...)
@@ -120,7 +125,7 @@ func (r *EbookRepo) List(filter EbookFilter) (Page, error) {
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := append(append([]interface{}{}, args...), size, (page-1)*size)
+	queryArgs := append(append([]interface{}{}, args...), size, offset)
 	rows, err := r.conn.Query(`SELECT `+ebookColumns+` FROM ptmj_ebook `+where+`
 		ORDER BY ebook_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -246,6 +251,10 @@ func (r *EbookFavoriteRepo) ListByUser(userID int64) ([]int64, error) {
 // the book rows so the UI renders names/subjects without a second round trip.
 func (r *EbookFavoriteRepo) ListByUserDetailed(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_ebook_favorite fav
 		JOIN ptmj_ebook e ON e.ebook_id = fav.ebook_id AND e.del_flag = 0
 		WHERE fav.user_id = ?`, userID)
@@ -254,7 +263,7 @@ func (r *EbookFavoriteRepo) ListByUserDetailed(userID int64, page, size int) (Pa
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := []interface{}{userID, size, (page - 1) * size}
+	queryArgs := []interface{}{userID, size, offset}
 	rows, err := r.conn.Query(`SELECT e.ebook_id, e.user_id, e.ebook_name, e.author, e.publisher, e.cover_url, e.ebook_url,
 		e.ebook_size, e.ebook_format, e.ebook_subject, e.ebook_type, e.reviewer, e.ebook_status, e.del_flag,
 		e.create_by, e.create_time, e.update_by, e.update_time, e.remark FROM ptmj_ebook_favorite fav
@@ -344,13 +353,17 @@ type EbookReportRow struct {
 // ListByUser pages the session user's ebook reports with the book name.
 func (r *EbookReportRepo) ListByUser(userID int64, page, size int) (Page, error) {
 	page, size = normalizePage(page, size)
+	offset, err := pagination.Offset(page, size)
+	if err != nil {
+		return Page{}, err
+	}
 	countRows, err := r.conn.Query(`SELECT count(*) AS count FROM ptmj_ebook_report WHERE user_id = ?`, userID)
 	if err != nil {
 		return Page{}, err
 	}
 	total := ScanInt64(countRows[0]["count"])
 
-	queryArgs := []interface{}{userID, size, (page - 1) * size}
+	queryArgs := []interface{}{userID, size, offset}
 	rows, err := r.conn.Query(`SELECT rp.report_id, rp.ebook_id, rp.reason, rp.result, rp.remark, rp.create_time, rp.update_time,
 			COALESCE(NULLIF(e.ebook_name, ''), CAST(rp.ebook_id AS TEXT)) AS ebook_name
 		FROM ptmj_ebook_report rp

@@ -1,6 +1,7 @@
 package kadmin
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -18,21 +19,13 @@ func (s *Store) requireAuth() gin.HandlerFunc {
 			return
 		}
 
-		claims, err := s.auth.parseAccessToken(token)
+		claims, err := s.auth.validateAccessToken(token)
 		if err != nil {
-			fail(c, http.StatusUnauthorized, "invalid token")
-			c.Abort()
-			return
-		}
-
-		blacklisted, err := s.auth.isAccessTokenBlacklisted(claims.JTI)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "auth storage unavailable")
-			c.Abort()
-			return
-		}
-		if blacklisted {
-			fail(c, http.StatusUnauthorized, "invalid token")
+			if errors.Is(err, errInvalidAccessToken) {
+				fail(c, http.StatusUnauthorized, "invalid token")
+			} else {
+				fail(c, http.StatusInternalServerError, "auth storage unavailable")
+			}
 			c.Abort()
 			return
 		}
@@ -53,6 +46,7 @@ func (s *Store) requireAuth() gin.HandlerFunc {
 		c.Set("vben_user_id", claims.UserID)
 		c.Set("vben_token", token)
 		c.Set("vben_token_jti", claims.JTI)
+		c.Set("vben_session_id", claims.SessionID)
 		c.Next()
 	}
 }
@@ -106,22 +100,20 @@ func (s *Store) loginAccountState(username string) (*int64, string, error) {
 }
 
 func tokenFromRequest(c *gin.Context) string {
-	authHeader := c.GetHeader("Authorization")
-	if authHeader != "" {
-		parts := strings.SplitN(authHeader, " ", 2)
+	if authHeader := strings.TrimSpace(c.GetHeader("Authorization")); authHeader != "" {
+		parts := strings.Fields(authHeader)
 		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
 			return strings.TrimSpace(parts[1])
 		}
-		return strings.TrimSpace(authHeader)
+		// Only Bearer is accepted from Authorization; never treat arbitrary
+		// header contents as a token and never fall back to query parameters.
+		return ""
 	}
 
-	if token := c.GetHeader("Access-Token"); token != "" {
+	if token := strings.TrimSpace(c.GetHeader("Access-Token")); token != "" {
 		return token
 	}
-	if token := c.GetHeader("X-Access-Token"); token != "" {
-		return token
-	}
-	if token := c.Query("token"); token != "" {
+	if token := strings.TrimSpace(c.GetHeader("X-Access-Token")); token != "" {
 		return token
 	}
 	return ""

@@ -93,7 +93,18 @@ func (s *Store) datumUpdateUserName(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "用户名格式错误：需为 1-64 个字符")
 		return
 	}
+	if usernameContainsChinese(userName) {
+		fail(c, http.StatusBadRequest, "用户名不能包含中文字符")
+		return
+	}
 	repo := &datumUserRepo{conn: s.conn}
+	if existing, err := repo.findByUserNameFold(userName, userID); err == nil && existing != nil {
+		fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
+		return
+	} else if err != nil && !errors.Is(err, errDatumUserNotFound) {
+		fail(c, http.StatusInternalServerError, "用户名修改失败")
+		return
+	}
 	if err := repo.updateUserName(userID, userName); err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
 			fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
@@ -264,8 +275,35 @@ func (s *Store) datumResetPasswordBySecurity(c *gin.Context) {
 		return
 	}
 	repo := &datumUserRepo{conn: s.conn}
+	user, err := repo.findByUserID(userID)
+	if err != nil {
+		if errors.Is(err, errDatumUserNotFound) {
+			fail(c, http.StatusForbidden, "账号不存在")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "账号查询失败")
+		return
+	}
+	policy := s.loadSecurityPolicy()
+	clientIP := strings.TrimSpace(resolveClientIP(c, s.clientIP))
+	if !s.allowDatumRateLimit(c, "reset-password-ip", "ip:"+clientIP, policy.ResetPasswordIPRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
+	if !s.allowDatumRateLimit(c, "reset-password-account", "account:"+normalizeAccount(user.UserName), policy.ResetPasswordAccountRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
+	if s.rejectDatumSecurityAnswerLock(c, user.UserName, clientIP, policy) {
+		return
+	}
 	if !s.datumAnswersMatch(repo, userID, req.datumSecurityAnswerSet) {
+		if s.recordDatumSecurityAnswerFailure(c, user.UserName, clientIP, policy) {
+			return
+		}
 		fail(c, http.StatusBadRequest, "密保答案不正确")
+		return
+	}
+	if err := s.security.clearSecurityAnswerFailures(user.UserName, clientIP); err != nil {
+		fail(c, http.StatusServiceUnavailable, "安全服务暂不可用，请稍后重试")
 		return
 	}
 	passwordHash, err := hashDatumSecret(req.NewPassword)

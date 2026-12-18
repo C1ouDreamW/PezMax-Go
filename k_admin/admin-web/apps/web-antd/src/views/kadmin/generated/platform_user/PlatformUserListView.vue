@@ -28,15 +28,6 @@
             @press-enter="search"
           />
         </a-form-item>
-        <a-form-item label="Password">
-          <a-input
-            v-model:value="filters.password"
-            allow-clear
-            class="control-md"
-            placeholder="Password"
-            @press-enter="search"
-          />
-        </a-form-item>
         <a-form-item label="Avatar">
           <a-input
             v-model:value="filters.avatar"
@@ -147,12 +138,6 @@
               :ellipsis="{ tooltip: record.userName ?? '-' }"
             />
           </template>
-          <template v-else-if="column.key === 'password'">
-            <a-typography-text
-              :content="record.password ?? '-'"
-              :ellipsis="{ tooltip: record.password ?? '-' }"
-            />
-          </template>
           <template v-else-if="column.key === 'avatar'">
             <a-typography-text
               :content="record.avatar ?? '-'"
@@ -208,6 +193,11 @@
                   <EditOutlined />
                 </a-button>
               </a-tooltip>
+              <a-tooltip v-if="canUpdate" title="修改密码">
+                <a-button type="text" shape="circle" @click="openPassword(record)">
+                  <LockOutlined />
+                </a-button>
+              </a-tooltip>
               <a-popconfirm
                 v-if="canDelete"
                 title="确认删除该记录？"
@@ -243,10 +233,14 @@
             @change="markDirty"
           />
         </a-form-item>
-        <a-form-item name="password" label="Password">
-          <a-input
+        <a-form-item
+          name="password"
+          :label="editingId === null ? 'Password（新增必填）' : 'Password（留空则不修改）'"
+        >
+          <a-input-password
             v-model:value="formState.password"
-            placeholder="请输入Password"
+            :placeholder="editingId === null ? '至少 5 位' : '留空则不修改'"
+            autocomplete="new-password"
             @change="markDirty"
           />
         </a-form-item>
@@ -316,6 +310,39 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <a-modal
+      :open="passwordModalOpen"
+      title="修改密码"
+      :confirm-loading="passwordSubmitting"
+      :mask-closable="false"
+      :destroy-on-close="true"
+      width="420px"
+      @ok="submitPassword"
+      @cancel="closePasswordModal"
+    >
+      <a-form
+        ref="passwordFormRef"
+        :model="passwordFormState"
+        :rules="passwordRules"
+        layout="vertical"
+      >
+        <a-form-item name="password" label="新密码">
+          <a-input-password
+            v-model:value="passwordFormState.password"
+            placeholder="至少 5 位（BCrypt 单向存储）"
+            autocomplete="new-password"
+          />
+        </a-form-item>
+        <a-form-item name="confirmPassword" label="确认新密码">
+          <a-input-password
+            v-model:value="passwordFormState.confirmPassword"
+            placeholder="再次输入新密码"
+            autocomplete="new-password"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
@@ -324,6 +351,7 @@ import {
   ClearOutlined,
   DeleteOutlined,
   EditOutlined,
+  LockOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -337,6 +365,7 @@ import {
   deletePlatformUser,
   getPlatformUserList,
   updatePlatformUser,
+  updatePlatformUserPassword,
   type PlatformUser,
   type PlatformUserPayload,
 } from '#/api/kadmin/generated/platform_user';
@@ -357,7 +386,6 @@ const pageSize = ref(20);
 
 const filters = reactive<Record<string, string>>({
   userName: '',
-  password: '',
   avatar: '',
   status: '',
   creatBy: '',
@@ -370,7 +398,6 @@ const filters = reactive<Record<string, string>>({
 const columns = [
   { title: 'User Id', dataIndex: 'userId', key: 'userId', width: 160, ellipsis: true },
   { title: 'User Name', dataIndex: 'userName', key: 'userName', width: 160, ellipsis: true },
-  { title: 'Password', dataIndex: 'password', key: 'password', width: 160, ellipsis: true },
   { title: 'Avatar', dataIndex: 'avatar', key: 'avatar', width: 160, ellipsis: true },
   { title: '上传文件数量（冗余计数，Go 侧事务维护）', dataIndex: 'count', key: 'count', width: 160, ellipsis: true },
   { title: '账号状态（0为封禁，1为正常，与RuoYi相反）', dataIndex: 'status', key: 'status', width: 160, ellipsis: true },
@@ -379,7 +406,7 @@ const columns = [
   { title: 'Update By', dataIndex: 'updateBy', key: 'updateBy', width: 160, ellipsis: true },
   { title: 'Update Time', dataIndex: 'updateTime', key: 'updateTime', width: 160, ellipsis: true },
   { title: 'Remark', dataIndex: 'remark', key: 'remark', width: 160, ellipsis: true },
-  { title: '操作', key: 'action', width: 120, fixed: 'right' },
+  { title: '操作', key: 'action', width: 150, fixed: 'right' },
 ];
 
 const pagination = computed(() => ({
@@ -399,7 +426,6 @@ async function fetchList() {
       page: page.value,
       pageSize: pageSize.value,
       userName: filters.userName || undefined,
-      password: filters.password || undefined,
       avatar: filters.avatar || undefined,
       status: filters.status || undefined,
       creatBy: filters.creatBy || undefined,
@@ -424,7 +450,6 @@ function search() {
 
 function resetSearch() {
   filters.userName = '';
-  filters.password = '';
   filters.avatar = '';
   filters.status = '';
   filters.creatBy = '';
@@ -460,9 +485,30 @@ const formState = reactive<Record<string, any>>({
   remark: '',
 });
 
-const rules: Record<string, unknown> = {
+const rules = computed<Record<string, unknown>>(() => ({
   userName: [{ required: true, message: '请输入User Name', trigger: 'blur' }],
-};
+  password:
+    editingId.value === null
+      ? [
+          { required: true, message: '请输入Password', trigger: 'blur' },
+          { validator: validatePasswordLength, trigger: 'blur' },
+        ]
+      : [{ validator: validateOptionalPasswordLength, trigger: 'blur' }],
+}));
+
+function validatePasswordLength(_rule: unknown, value: string) {
+  if (!value || value.length < 5 || value.length > 64) {
+    return Promise.reject(new Error('密码长度需在 5 到 64 位之间'));
+  }
+  return Promise.resolve();
+}
+
+function validateOptionalPasswordLength(_rule: unknown, value: string) {
+  if (!value) {
+    return Promise.resolve();
+  }
+  return validatePasswordLength(_rule, value);
+}
 
 function openCreate() {
   editingId.value = null;
@@ -484,7 +530,8 @@ async function openEdit(record: PlatformUser) {
   editingId.value = record.userId;
   dirty.value = false;
   formState.userName = record.userName;
-  formState.password = record.password;
+  // 列表与详情接口不返回 password，编辑时永不回显或回传任何哈希。
+  formState.password = '';
   formState.avatar = record.avatar;
   formState.count = record.count;
   formState.status = record.status;
@@ -530,7 +577,7 @@ async function submit() {
   try {
     const payload = {
       userName: formState.userName,
-      password: formState.password,
+      password: formState.password || '',
       avatar: formState.avatar,
       count: formState.count,
       status: formState.status,
@@ -564,6 +611,66 @@ async function remove(record: PlatformUser) {
     await fetchList();
   } catch (error) {
     message.error(error instanceof Error ? error.message : '删除失败');
+  }
+}
+
+const passwordModalOpen = ref(false);
+const passwordSubmitting = ref(false);
+const passwordTargetId = ref<null | number>(null);
+const passwordFormRef = ref<FormInstance>();
+const passwordFormState = reactive({
+  password: '',
+  confirmPassword: '',
+});
+
+const passwordRules = {
+  password: [
+    { required: true, message: '请输入新密码', trigger: 'blur' },
+    { validator: validatePasswordLength, trigger: 'blur' },
+  ],
+  confirmPassword: [
+    { required: true, message: '请再次输入新密码', trigger: 'blur' },
+    {
+      validator: (_rule: unknown, value: string) =>
+        value === passwordFormState.password
+          ? Promise.resolve()
+          : Promise.reject(new Error('两次输入的密码不一致')),
+      trigger: 'blur',
+    },
+  ],
+};
+
+function openPassword(record: PlatformUser) {
+  passwordTargetId.value = record.userId;
+  passwordFormState.password = '';
+  passwordFormState.confirmPassword = '';
+  passwordModalOpen.value = true;
+}
+
+function closePasswordModal() {
+  passwordModalOpen.value = false;
+  passwordFormState.password = '';
+  passwordFormState.confirmPassword = '';
+}
+
+async function submitPassword() {
+  try {
+    await passwordFormRef.value?.validate();
+  } catch {
+    return;
+  }
+  if (passwordTargetId.value === null) {
+    return;
+  }
+  passwordSubmitting.value = true;
+  try {
+    await updatePlatformUserPassword(passwordTargetId.value, passwordFormState.password);
+    message.success('密码修改成功');
+    closePasswordModal();
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '修改密码失败');
+  } finally {
+    passwordSubmitting.value = false;
   }
 }
 

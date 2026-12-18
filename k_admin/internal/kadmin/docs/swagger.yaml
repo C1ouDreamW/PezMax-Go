@@ -1257,9 +1257,37 @@ paths:
         in: query
         name: keyword
         type: string
+      - description: 书签状态：0-未审核，1-通过，2-未通过，3-被举报
+        in: query
+        name: status
+        type: integer
+      - description: 删除标记：0-未删除，1-已删除
+        in: query
+        name: delFlag
+        type: integer
+      - description: 创建时间起（YYYY-MM-DD，含）
+        in: query
+        name: createTimeStart
+        type: string
+      - description: 创建时间止（YYYY-MM-DD，含）
+        in: query
+        name: createTimeEnd
+        type: string
+      - description: 置 1 时返回统计聚合而不是列表
+        in: query
+        name: stats
+        type: integer
+      - description: 统计最近 N 天新增，默认 7
+        in: query
+        name: recentDays
+        type: integer
       responses:
         "200":
           description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
           schema:
             type: object
         "401":
@@ -5078,6 +5106,46 @@ paths:
         in: query
         name: keyword
         type: string
+      - description: 文件 ID（精确）
+        in: query
+        name: fileId
+        type: integer
+      - description: 上传用户（ID 或用户名）
+        in: query
+        name: user
+        type: string
+      - description: 文件类型
+        in: query
+        name: fileType
+        type: integer
+      - description: 文件年份
+        in: query
+        name: fileYear
+        type: integer
+      - description: 文件状态（0 未审核/1 通过/2 未通过/3 被举报）
+        in: query
+        name: fileStatus
+        type: integer
+      - description: 删除标记（0 未删除/1 已删除）
+        in: query
+        name: delFlag
+        type: integer
+      - description: 创建时间起（YYYY-MM-DD）
+        in: query
+        name: createTimeStart
+        type: string
+      - description: 创建时间止（YYYY-MM-DD，含当天）
+        in: query
+        name: createTimeEnd
+        type: string
+      - description: 排序字段（fileId/fileName/fileSize/fileYear/createTime/updateTime）
+        in: query
+        name: sortBy
+        type: string
+      - description: 排序方向（asc/desc）
+        in: query
+        name: sortOrder
+        type: string
       responses:
         "200":
           description: OK
@@ -6484,6 +6552,46 @@ paths:
       security:
       - BearerAuth: []
       summary: 修改平台用户
+      tags:
+      - 生成业务
+  /platform-users/{id}/password:
+    put:
+      parameters:
+      - description: 记录 ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: 新密码明文
+        in: body
+        name: payload
+        required: true
+        schema:
+          type: object
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 修改平台用户密码（BCrypt DefaultCost）
       tags:
       - 生成业务
   /product:

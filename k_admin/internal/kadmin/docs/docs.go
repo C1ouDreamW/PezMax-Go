@@ -986,11 +986,53 @@ const docTemplate = `{
                         "description": "关键词",
                         "name": "keyword",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "书签状态：0-未审核，1-通过，2-未通过，3-被举报",
+                        "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "删除标记：0-未删除，1-已删除",
+                        "name": "delFlag",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间起（YYYY-MM-DD，含）",
+                        "name": "createTimeStart",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间止（YYYY-MM-DD，含）",
+                        "name": "createTimeEnd",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "置 1 时返回统计聚合而不是列表",
+                        "name": "stats",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "统计最近 N 天新增，默认 7",
+                        "name": "recentDays",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
                         "description": "OK",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
                             "type": "object"
                         }
@@ -6982,6 +7024,66 @@ const docTemplate = `{
                         "description": "关键词",
                         "name": "keyword",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件 ID（精确）",
+                        "name": "fileId",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "上传用户（ID 或用户名）",
+                        "name": "user",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件类型",
+                        "name": "fileType",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件年份",
+                        "name": "fileYear",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "文件状态（0 未审核/1 通过/2 未通过/3 被举报）",
+                        "name": "fileStatus",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "删除标记（0 未删除/1 已删除）",
+                        "name": "delFlag",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间起（YYYY-MM-DD）",
+                        "name": "createTimeStart",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "创建时间止（YYYY-MM-DD，含当天）",
+                        "name": "createTimeEnd",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "排序字段（fileId/fileName/fileSize/fileYear/createTime/updateTime）",
+                        "name": "sortBy",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "排序方向（asc/desc）",
+                        "name": "sortOrder",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -9192,6 +9294,69 @@ const docTemplate = `{
                 "responses": {
                     "200": {
                         "description": "OK",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                }
+            }
+        },
+        "/platform-users/{id}/password": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "生成业务"
+                ],
+                "summary": "修改平台用户密码（BCrypt DefaultCost）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "记录 ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "新密码明文",
+                        "name": "payload",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
                             "type": "object"
                         }
