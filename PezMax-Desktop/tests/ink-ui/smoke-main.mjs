@@ -98,7 +98,16 @@ window.__inkSmoke = Object.freeze({
         return clone(inputEvents)
     }
 })
-for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mouseup']) {
+for (const type of [
+    'pointerdown',
+    'pointermove',
+    'pointerup',
+    'pointercancel',
+    'mousedown',
+    'mouseup',
+    'gotpointercapture',
+    'lostpointercapture'
+]) {
     window.addEventListener(type, (event) => {
         inputEvents.push({
             type,
@@ -108,6 +117,8 @@ for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 
             clientX: event.clientX,
             clientY: event.clientY,
             target: event.target?.tagName,
+            pointerId: event.pointerId,
+            hasCapture: event.target?.hasPointerCapture?.(event.pointerId),
             className: String(event.target?.className?.baseVal ?? event.target?.className ?? ''),
             title: event.target?.title,
             defaultPrevented: event.defaultPrevented

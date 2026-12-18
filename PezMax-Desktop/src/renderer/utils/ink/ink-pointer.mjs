@@ -1,6 +1,4 @@
-import { appendPoint } from './ink-model.mjs'
-
-// 不能复用落笔时的 rect：书写期间的滚动、缩放、窗口 resize 都会移动页面。
+// 指针只负责视口变换和输入来源标记；样本直接交给 Strial，不丢末点或压力变化。
 export function pointerPagePoint(sample, page, rect) {
     if (!rect || rect.width <= 0 || rect.height <= 0) return null
     return {
@@ -9,10 +7,28 @@ export function pointerPagePoint(sample, page, rect) {
     }
 }
 
-export function appendPointerSamples(stroke, samples, page, getRect, getPressure) {
-    // 每个合并采样都走同一转换；up 与 move 使用此函数，避免漏掉收笔末段。
+export function pressureFromPointer(sample) {
+    // PointerEvent 没有硬件压力能力位；宿主只把笔输入的值视为真实压力。
+    const real =
+        sample.pointerType === 'pen' &&
+        typeof sample.pressure === 'number' &&
+        Number.isFinite(sample.pressure)
+    if (real && (sample.pressure < 0 || sample.pressure > 1)) throw new Error('手写笔压力超出 0..1')
+    return { pressure: real ? sample.pressure : 0, flags: real ? 1 : 0 }
+}
+
+export function pointerSamples(samples, page, getRect) {
+    const output = []
     for (const sample of samples) {
         const point = pointerPagePoint(sample, page, getRect(sample))
-        if (point) appendPoint(stroke, point.x, point.y, getPressure(sample))
+        if (!point) continue
+        if (!Number.isFinite(sample.timeStamp) || sample.timeStamp < 0)
+            throw new Error('笔迹时间戳无效')
+        output.push({
+            ...point,
+            ...pressureFromPointer(sample),
+            timeUs: BigInt(Math.round(sample.timeStamp * 1000))
+        })
     }
+    return output
 }

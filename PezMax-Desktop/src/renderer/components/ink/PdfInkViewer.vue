@@ -110,7 +110,12 @@
                     </el-dropdown-menu>
                 </template>
             </el-dropdown>
-            <button class="ink-btn ink-exit" title="回到原预览" :disabled="leaving" @click="requestExit">
+            <button
+                class="ink-btn ink-exit"
+                title="回到原预览"
+                :disabled="leaving"
+                @click="requestExit"
+            >
                 {{ leaving ? '保存后退出…' : '退出笔记' }}
             </button>
         </div>
@@ -138,7 +143,7 @@
                     @pointermove="onPointerMove"
                     @pointerup="onPointerUp"
                     @pointercancel="onPointerCancel"
-                    @lostpointercapture="onPointerUp"
+                    @lostpointercapture="onLostPointerCapture"
                 >
                     <path
                         v-for="stroke in visibleStrokes(page.pageNo)"
@@ -157,19 +162,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { InkDocumentStore } from '@/utils/ink/ink-store.mjs'
-import { appendPointerSamples, pointerPagePoint } from '@/utils/ink/ink-pointer.mjs'
-import {
-    createStroke,
-    strokesHitAlong,
-    pageToSvg,
-    strokeSvgAttributes
-} from '@/utils/ink/ink-model.mjs'
+import { pointerPagePoint, pointerSamples } from '@/utils/ink/ink-pointer.mjs'
+import { createStroke, pageToSvg, strokeSvgAttributes } from '@/utils/ink/ink-model.mjs'
 import { fetchPdfBytes, readLocalPdfBytes, resolveInkDocument } from '@/utils/ink/pdf-source.mjs'
 import { inkApi } from '@/api/datum/ink'
 import { getToken } from '@/utils/auth'
 import { createInkFlushGuard, registerInkNavigationGuard } from '@/utils/ink/ink-lifecycle.mjs'
 
-// PDF.js 分页渲染 + 每页一层透明 SVG 笔迹。笔迹以 PDF 页坐标存取（见 ink-model.mjs），
+// PDF.js 分页渲染 + 每页一个 Strial WASM 引擎。页面 / 视口变换与 SVG 呈现仍归宿主，
 // 缩放只改变显示比例。原 iframe 预览保持不动，本组件只在用户进入「手写笔记」时挂载。
 const props = defineProps({
     source: { type: String, default: '' }, // 平台文件预览 URL
@@ -221,6 +221,9 @@ let unregisterInkNavigation = null
 let pageObserver = null
 let resizeObserver = null
 let activePointer = null
+let lossCancelFrame = 0
+// 原生文档不是 Vue 可追踪对象；按钮只保留其历史的显式布尔投影。
+const interacting = ref(false)
 let penSeen = false
 let liveFrame = 0
 let rerenderTimer = 0
@@ -243,8 +246,13 @@ const currentWidth = computed({
         else penWidth.value = value
     }
 })
-const canUndo = computed(() => renderTick.value >= 0 && Boolean(store?.canUndo))
-const canRedo = computed(() => renderTick.value >= 0 && Boolean(store?.canRedo))
+const canUndo = ref(false)
+const canRedo = ref(false)
+
+function refreshInkControls() {
+    canUndo.value = !interacting.value && Boolean(store?.canUndo(currentPage.value))
+    canRedo.value = !interacting.value && Boolean(store?.canRedo(currentPage.value))
+}
 const currentPageHasInk = computed(
     () => renderTick.value >= 0 && Boolean(store?.strokes(currentPage.value).length)
 )
@@ -315,16 +323,22 @@ async function openDocument() {
         if (props.type === 'local') bytes = await readLocalPdfBytes(props.localPath)
         else {
             const target = new URL(props.source, window.location.href)
-            const backendSource = import.meta.env.VITE_APP_TARGET_URL || import.meta.env.VITE_APP_BASE_API || window.location.href
+            const backendSource =
+                import.meta.env.VITE_APP_TARGET_URL ||
+                import.meta.env.VITE_APP_BASE_API ||
+                window.location.href
             const backend = new URL(backendSource, window.location.href)
-            const accessToken = [window.location.origin, backend.origin].includes(target.origin) ? getToken() : ''
+            const accessToken = [window.location.origin, backend.origin].includes(target.origin)
+                ? getToken()
+                : ''
             bytes = await fetchPdfBytes(props.source, { accessToken })
         }
         // 先算身份再交给 PDF.js：getDocument 会把 buffer 转移给 worker。
         identity = await resolveInkDocument({ type: props.type, fileId: props.fileId, bytes })
         // Electron 39 尚无新 Map 提案方法；使用同版本官方 legacy 包及其配套 worker。
         const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
-        const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
+        const { default: workerUrl } =
+            await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
         pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
         const task = pdfjs.getDocument({
             data: bytes,
@@ -381,6 +395,7 @@ async function loadInk() {
                 status.value = event.status
                 statusError.value = event.error
             }
+            refreshInkControls()
             renderTick.value++
         }
     })
@@ -439,7 +454,10 @@ function onPagesIntersect(entries) {
 // 当前页 = 视口内可见面积最大的页（清空本页 / 导出 SVG 的作用对象）。
 function onVisibleRatio(entries) {
     for (const entry of entries)
-        pageRatios.set(Number(entry.target.dataset.page), entry.intersectionRatio)
+        pageRatios.set(
+            Number(entry.target.dataset.page),
+            entry.isIntersecting ? entry.intersectionRect.width * entry.intersectionRect.height : 0
+        )
     let best = currentPage.value
     let bestRatio = -1
     for (const [pageNo, ratio] of pageRatios) {
@@ -519,10 +537,6 @@ function pagePoint(sample) {
     return pointerPagePoint(sample, page, element.getBoundingClientRect())
 }
 
-function pressureOf(sample) {
-    return sample.pointerType === 'mouse' || !sample.pressure ? 0.5 : sample.pressure
-}
-
 function onPointerDown(event, page) {
     if (!writing.value || !inkReady.value || activePointer) return
     if (event.pointerType === 'pen') penSeen = true
@@ -538,8 +552,11 @@ function onPointerDown(event, page) {
         page,
         element: event.currentTarget,
         eraser,
-        stroke: null
+        strokeId: null,
+        ids: new Set()
     }
+    interacting.value = true
+    refreshInkControls()
     if (eraser) {
         erasing.value = { pageNo: page.pageNo, ids: new Set() }
         eraseSamples(event)
@@ -549,33 +566,43 @@ function onPointerDown(event, page) {
         tool.value === 'highlighter'
             ? { tool: 'highlighter', color: markerColor.value, width: markerWidth.value }
             : { tool: 'pen', color: penColor.value, width: penWidth.value }
-    activePointer.stroke = createStroke(options)
-    addSamples(event)
+    try {
+        activePointer.strokeId = store.beginStroke(page.pageNo, createStroke(options))
+        addSamples(event)
+        renderTick.value++
+    } catch (error) {
+        failPointer(error)
+    }
 }
 
 function onPointerMove(event) {
     if (!activePointer || event.pointerId !== activePointer.id) return
-    if (activePointer.eraser) eraseSamples(event)
-    else addSamples(event)
+    try {
+        if (activePointer.eraser) eraseSamples(event)
+        else addSamples(event)
+    } catch (error) {
+        failPointer(error)
+    }
 }
 
 function addSamples(event) {
-    appendPointerSamples(
-        activePointer.stroke,
-        samplesOf(event),
-        activePointer.page,
-        () => activePointer.element.getBoundingClientRect(),
-        pressureOf
+    const samples = pointerSamples(samplesOf(event), activePointer.page, () =>
+        activePointer.element.getBoundingClientRect()
     )
+    store.appendSamples(activePointer.page.pageNo, samples, activePointer.strokeId)
     if (!liveFrame) liveFrame = requestAnimationFrame(paintLive)
 }
 
 function paintLive() {
     liveFrame = 0
-    if (!activePointer?.stroke) return
-    live.value = {
-        pageNo: activePointer.page.pageNo,
-        attrs: strokeSvgAttributes(activePointer.stroke)
+    if (!activePointer?.strokeId) return
+    try {
+        const stroke = store.liveStroke(activePointer.page.pageNo)
+        live.value = stroke
+            ? { pageNo: activePointer.page.pageNo, attrs: strokeSvgAttributes(stroke) }
+            : null
+    } catch (error) {
+        failPointer(error)
     }
 }
 
@@ -586,14 +613,21 @@ function eraseSamples(event) {
     for (const sample of samplesOf(event)) {
         const point = pagePoint(sample)
         if (!point) continue
-        // 沿上一采样点到本采样点整段检测，快速扫过也不漏笔画。
-        for (const id of strokesHitAlong(
-            store.strokes(page.pageNo),
-            activePointer.lastErase,
-            point,
-            radius
-        ))
-            hits.add(id)
+        // 宿主插值输入位置；距离命中交给 Strial，保留旧的快速拖擦意图。
+        const previous = activePointer.lastErase
+        const distance = previous ? Math.hypot(point.x - previous.x, point.y - previous.y) : 0
+        const steps = Math.max(1, Math.ceil(distance / Math.max(radius / 2, 0.5)))
+        for (let i = 0; i <= steps; i++) {
+            const t = previous ? i / steps : 1
+            const x = previous ? previous.x + (point.x - previous.x) * t : point.x
+            const y = previous ? previous.y + (point.y - previous.y) * t : point.y
+            const hit = store.hitStroke(page.pageNo, x, y, radius)
+            if (hit) {
+                // 只隐藏而不加入抬笔集合会造成界面已擦除、账号里却仍在。
+                hits.add(hit.id)
+                activePointer.ids.add(hit.id)
+            }
+        }
         activePointer.lastErase = point
     }
     if (hits.size !== erasing.value.ids.size) erasing.value = { pageNo: page.pageNo, ids: hits }
@@ -601,33 +635,74 @@ function eraseSamples(event) {
 
 function onPointerUp(event) {
     if (!activePointer || event.pointerId !== activePointer.id) return
-    const { page, eraser, stroke } = activePointer
-    // lostpointercapture 没有可靠的末点，只有真正 pointerup 才补最后一段。
-    if (event.type === 'pointerup') {
+    const { page, eraser, strokeId } = activePointer
+    try {
         if (eraser) eraseSamples(event)
         else addSamples(event)
+        // 409 合并会改变原生下标，抬笔只能按不可变 ID 重新定位。
+        if (eraser) store.removeStrokes(page.pageNo, activePointer.ids)
+        else if (!store.finishStroke(page.pageNo, strokeId)) {
+            throw new Error('笔划状态已变化，请重新落笔')
+        }
+        activePointer = null
+        clearInteraction()
+        renderTick.value++
+    } catch (error) {
+        failPointer(error)
     }
-    activePointer = null
-    if (eraser) {
-        const ids = erasing.value?.ids || new Set()
-        erasing.value = null
-        if (ids.size) store.removeStrokes(page.pageNo, ids) // 一次拖擦 = 一步撤销
-    } else if (stroke) {
-        if (liveFrame) cancelAnimationFrame(liveFrame)
-        liveFrame = 0
-        store.addStroke(page.pageNo, stroke)
-        live.value = null
-    }
-    renderTick.value++
 }
 
 function onPointerCancel(event) {
     if (!activePointer || event.pointerId !== activePointer.id) return
+    const pointer = activePointer
+    clearInteraction()
+    if (pointer && !pointer.eraser) store.cancelStroke(pointer.page.pageNo, pointer.strokeId)
+    refreshInkControls()
+    renderTick.value++
+}
+
+function onLostPointerCapture(event) {
+    if (!activePointer || event.pointerId !== activePointer.id) return
+    // 丢失捕获不等于输入已取消；真实点流仍可继续到 pointerup。
+    // 对仍按下的指针尝试恢复捕获，只有在它已失效时才丢弃未完成笔划。
+    if (event.buttons !== 0 && activePointer.element.isConnected) {
+        try {
+            activePointer.element.setPointerCapture?.(event.pointerId)
+            return
+        } catch {
+            /* 落到统一的取消路径，不提交半截笔迹。 */
+        }
+    }
+    const pointer = activePointer
+    // Electron 会在真实 pointerup 邻近位置再发 buttons=0 的 lostcapture。
+    // 若此刻取消，就会把本来完整的笔划丢掉；先让同批输入处理抬笔。
+    if (lossCancelFrame) cancelAnimationFrame(lossCancelFrame)
+    lossCancelFrame = requestAnimationFrame(() => {
+        lossCancelFrame = 0
+        if (activePointer === pointer) onPointerCancel(event)
+    })
+}
+
+function clearInteraction() {
+    if (lossCancelFrame) cancelAnimationFrame(lossCancelFrame)
+    lossCancelFrame = 0
     if (liveFrame) cancelAnimationFrame(liveFrame)
     liveFrame = 0
     activePointer = null
     erasing.value = null
     live.value = null
+    interacting.value = false
+    refreshInkControls()
+}
+
+function failPointer(error) {
+    const pointer = activePointer
+    clearInteraction()
+    if (pointer && !pointer.eraser) store.cancelStroke(pointer.page.pageNo, pointer.strokeId)
+    inkError.value = error?.message || '笔迹采样失败，请重新读取笔记'
+    writing.value = false
+    renderTick.value++
+    refreshInkControls()
 }
 
 // ---------------------------------------------------------------------------
@@ -635,11 +710,11 @@ function onPointerCancel(event) {
 // ---------------------------------------------------------------------------
 
 function undo() {
-    store?.undo()
+    if (!activePointer) store?.undo(currentPage.value)
 }
 
 function redo() {
-    store?.redo()
+    if (!activePointer) store?.redo(currentPage.value)
 }
 
 async function clearCurrentPage() {
@@ -777,8 +852,13 @@ watch(pages, async () => {
     for (const element of pageElements.values()) ratioObserver?.observe(element)
 })
 
+watch(currentPage, refreshInkControls)
+
 onBeforeUnmount(() => {
     disposed = true
+    const pointer = activePointer
+    clearInteraction()
+    if (pointer && !pointer.eraser) store.cancelStroke(pointer.page.pageNo, pointer.strokeId)
     window.removeEventListener('keydown', onKeydown)
     window.removeEventListener('beforeunload', onBeforeUnload)
     unregisterInkNavigation?.()

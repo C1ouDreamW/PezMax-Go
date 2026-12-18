@@ -200,3 +200,22 @@ test('a fast eraser swipe hits strokes between two distant samples', () => {
     )
     assert.equal(strokesHitAlong([horizontal], null, { x: 270, y: 100 }, 4).size, 0)
 })
+
+test('Strial brush points supply complete width to SVG assembly', () => {
+    const stroke = line('native', [
+        [10, 10],
+        [60, 10]
+    ])
+    Object.defineProperty(stroke, 'strialBrush', {
+        value: [
+            { x: 10, y: 10, width: 0.56 },
+            { x: 60, y: 10, width: 2 }
+        ]
+    })
+    // 回归：传 pressure 字段而不是完整派生点，会在这里读取 undefined.width。
+    const attributes = strokeSvgAttributes(stroke)
+    // 起点左下偏移为 10 + 0.56/2；终点重压 2 对应半径 1。
+    assert.match(attributes.d, /^M10 10.28/)
+    assert.ok(attributes.d.includes('L60 11A1 1'))
+    assert.equal(attributes.fill, '#112233')
+})

@@ -14,7 +14,9 @@ const fromDesktop = (path) => resolve(desktop, path)
 const startedAt = new Date()
 const stamp = startedAt.toISOString().replace(/[:.]/g, '-')
 const resultRoot = join(process.env.LOCALAPPDATA || desktop, 'DeepSeekHarness', 'test-results')
-const output = resolve(process.env.INK_SMOKE_OUTPUT || join(resultRoot, `ink-ui-${stamp}-${process.pid}`))
+const output = resolve(
+    process.env.INK_SMOKE_OUTPUT || join(resultRoot, `ink-ui-${stamp}-${process.pid}`)
+)
 await mkdir(output, { recursive: true })
 const toolTemp = join(output, 'tool-temp')
 await mkdir(toolTemp, { recursive: true })
@@ -55,7 +57,7 @@ function freePort() {
         socket.on('error', reject)
         socket.listen(0, '127.0.0.1', () => {
             const { port } = socket.address()
-            socket.close((error) => error ? reject(error) : resolvePort(port))
+            socket.close((error) => (error ? reject(error) : resolvePort(port)))
         })
     })
 }
@@ -69,13 +71,17 @@ function launchElectron(executable, debugPort, url) {
     const env = { ...process.env, INK_SMOKE_OUTPUT: output, INK_SMOKE_URL: url }
     // Harness shell 常设此变量；测试进程必须启动真正 Electron 而非 Node 模式。
     delete env.ELECTRON_RUN_AS_NODE
-    const child = spawn(executable, [
-        fromDesktop('tests/ink-ui/electron-main.cjs'),
-        `--remote-debugging-port=${debugPort}`,
-        '--remote-allow-origins=*',
-        '--no-sandbox',
-        `--user-data-dir=${join(output, 'electron-profile')}`
-    ], { cwd: desktop, env, stdio: 'inherit', windowsHide: false })
+    const child = spawn(
+        executable,
+        [
+            fromDesktop('tests/ink-ui/electron-main.cjs'),
+            `--remote-debugging-port=${debugPort}`,
+            '--remote-allow-origins=*',
+            '--no-sandbox',
+            `--user-data-dir=${join(output, 'electron-profile')}`
+        ],
+        { cwd: desktop, env, stdio: 'inherit', windowsHide: false }
+    )
     electronExit = new Promise((resolveExit) => {
         child.once('error', (error) => resolveExit({ error: error.message }))
         child.once('exit', (code, signal) => resolveExit({ code, signal }))
@@ -98,10 +104,14 @@ async function stopElectron() {
     ])
     if (!exit && electron.exitCode === null && electron.signalCode === null) {
         const killer = spawn('taskkill', ['/pid', String(electron.pid), '/t', '/f'], {
-            stdio: 'ignore', windowsHide: true
+            stdio: 'ignore',
+            windowsHide: true
         })
         await new Promise((resolveKill) => killer.once('exit', resolveKill))
-        await Promise.race([electronExit, new Promise((resolveWait) => setTimeout(resolveWait, 3000))])
+        await Promise.race([
+            electronExit,
+            new Promise((resolveWait) => setTimeout(resolveWait, 3000))
+        ])
         summary.cleanup.forcedTaskkill = true
     }
     summary.cleanup.electronExit = await Promise.race([
@@ -147,7 +157,10 @@ try {
     cdp = attached.client
     summary.target = attached.target
     const userAgent = await cdp.evaluate('navigator.userAgent')
-    summary.electronRuntime = { userAgent, electron: userAgent.match(/Electron\/([\d.]+)/)?.[1] || '' }
+    summary.electronRuntime = {
+        userAgent,
+        electron: userAgent.match(/Electron\/([\d.]+)/)?.[1] || ''
+    }
     log('cdp-attached', summary.electronRuntime)
 
     const result = await runInkSmoke(cdp, output, summary)
@@ -155,17 +168,31 @@ try {
     summary.rendererEvents = cdp.events.slice(-250)
     const failedAssertions = summary.assertions.filter((assertion) => !assertion.passed)
     if (failedAssertions.length) {
-        throw new Error(`${failedAssertions.length} assertion(s) failed: ${failedAssertions.map((item) => item.name).join('; ')}`)
+        throw new Error(
+            `${failedAssertions.length} assertion(s) failed: ${failedAssertions.map((item) => item.name).join('; ')}`
+        )
     }
     const exceptions = cdp.events.filter((event) => event.method === 'Runtime.exceptionThrown')
-    if (exceptions.length) throw new Error(`Renderer emitted ${exceptions.length} uncaught exception(s)`)
+    if (exceptions.length)
+        throw new Error(`Renderer emitted ${exceptions.length} uncaught exception(s)`)
     summary.status = 'passed'
 } catch (error) {
     summary.status = 'failed'
     summary.error = { message: error.message, stack: error.stack }
     if (cdp && !cdp.closed) {
         try {
-            const shot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
+            summary.failureUiState = await cdp.evaluate(`({
+                status: document.querySelector('.ink-status')?.textContent,
+                banner: document.querySelector('.ink-banner')?.textContent,
+                controls: [...document.querySelectorAll('.ink-toolbar button')].map(button => ({
+                    title: button.title, className: button.className, disabled: button.disabled })),
+                layers: [...document.querySelectorAll('.ink-layer')].map(layer => layer.getAttribute('class')),
+                events: window.__inkSmoke?.inputEvents().slice(-20),
+                backend: window.__inkSmoke?.state() })`)
+            const shot = await cdp.send('Page.captureScreenshot', {
+                format: 'png',
+                captureBeyondViewport: false
+            })
             const failurePath = join(output, 'failure.png')
             await writeFile(failurePath, Buffer.from(shot.data, 'base64'))
             summary.screenshots.push(failurePath)

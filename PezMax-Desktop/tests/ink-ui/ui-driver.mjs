@@ -5,14 +5,19 @@ import assert from 'node:assert/strict'
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const pointExpression = (selector) => `(() => {
     const element = ${selector}
-    if (!element) return null
+    if (!element || element.disabled) return null
     element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     const rect = element.getBoundingClientRect()
-    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2
+    const hit = document.elementFromPoint(x, y)
+    if (!hit || !(hit === element || element.contains(hit))) return null
+    return { x, y,
         width: rect.width, height: rect.height }
 })()`
-const buttonByTitle = (title) => `[...document.querySelectorAll('button')].find((el) => el.title === ${JSON.stringify(title)})`
-const buttonByText = (text) => `[...document.querySelectorAll('.el-message-box__btns button')].find((el) => el.textContent.trim() === ${JSON.stringify(text)})`
+const buttonByTitle = (title) =>
+    `[...document.querySelectorAll('button')].find((el) => el.title === ${JSON.stringify(title)})`
+const buttonByText = (text) =>
+    `[...document.querySelectorAll('.el-message-box__btns button')].find((el) => el.textContent.trim() === ${JSON.stringify(text)})`
 
 export class UiDriver {
     constructor(cdp, output, evidence = {}) {
@@ -67,8 +72,16 @@ export class UiDriver {
     }
 
     async clickDialog(text) {
-        const point = await this.waitFor(pointExpression(buttonByText(text)), `dialog button ${text}`)
+        const point = await this.waitFor(
+            pointExpression(buttonByText(text)),
+            `dialog button ${text}`
+        )
         await this.clickPoint(point)
+        // Element Plus 的退场动画会暂时保留遮罩；等实际退出，不把遮罩点击误判成应用不响应。
+        await this.waitFor(
+            `!document.querySelector('.el-message-box__btns')`,
+            `dialog ${text} closed`
+        )
     }
 
     async pageGeometry(pageNo = 1) {
@@ -87,10 +100,13 @@ export class UiDriver {
             const scroller = document.querySelector('.ink-scroll')
             scroller.scrollTop = ${pageNo === 1 ? 0 : `document.querySelector('.ink-page[data-page="${pageNo}"]').offsetTop - 16`}
         })()`)
-        const geometry = await this.waitFor(`(() => {
+        await this.waitFor(
+            `(() => {
             const svg = document.querySelector('.ink-page[data-page="${pageNo}"] .ink-layer')
             return svg?.getBoundingClientRect().width > 0
-        })()`, `page ${pageNo} visible`)
+        })()`,
+            `page ${pageNo} visible`
+        )
         const rect = await this.pageGeometry(pageNo)
         const screen = points.map(([x, y]) => ({
             x: rect.left + rect.width * x,
@@ -100,19 +116,27 @@ export class UiDriver {
         await this.mouse('mousePressed', screen[0], 1)
         for (const point of screen.slice(1, -1)) await this.mouse('mouseMoved', point, 1)
         await this.mouse('mouseReleased', screen.at(-1), 0)
-        const inputEvents = await this.cdp.evaluate('window.__inkSmoke.inputEvents().slice(-12)')
+        const inputEvents = await this.cdp.evaluate(
+            '(window.__inkProduction || window.__inkSmoke).inputEvents().slice(-12)'
+        )
         return { geometry: rect, screen, inputEvents }
     }
 
     async pathCount(pageNo = 1) {
-        return this.cdp.evaluate(`document.querySelectorAll('.ink-page[data-page="${pageNo}"] .ink-layer > path').length`)
+        return this.cdp.evaluate(
+            `document.querySelectorAll('.ink-page[data-page="${pageNo}"] .ink-layer > path').length`
+        )
     }
 
     async screenshot(name) {
-        const result = await this.cdp.send('Page.captureScreenshot', {
-            format: 'png',
-            captureBeyondViewport: false
-        }, 30000)
+        const result = await this.cdp.send(
+            'Page.captureScreenshot',
+            {
+                format: 'png',
+                captureBeyondViewport: false
+            },
+            30000
+        )
         const path = join(this.output, `${name}.png`)
         await writeFile(path, Buffer.from(result.data, 'base64'))
         this.screenshots.push(path)
@@ -127,8 +151,14 @@ export class UiDriver {
             deviceScaleFactor: 1,
             mobile: false
         })
-        await this.waitFor(`innerWidth === ${width} && innerHeight === ${height}`, `viewport ${width}x${height}`)
-        await this.waitFor(`document.querySelector('.ink-page')?.getBoundingClientRect().width > 0`, 'resize layout')
+        await this.waitFor(
+            `innerWidth === ${width} && innerHeight === ${height}`,
+            `viewport ${width}x${height}`
+        )
+        await this.waitFor(
+            `document.querySelector('.ink-page')?.getBoundingClientRect().width > 0`,
+            'resize layout'
+        )
         return this.cdp.evaluate('({ width: innerWidth, height: innerHeight })')
     }
 

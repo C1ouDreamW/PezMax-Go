@@ -1,0 +1,9 @@
+{
+  "engine": "Strial",
+  "sdk": "0.1.0",
+  "abi": 1,
+  "revision": "309d34f3e3c96f037ae74657d09ef4ce6dcbbc0d",
+  "target": "wasm32-unknown-unknown",
+  "sha256": "c700a35ac7146ed2c29ef2c4f5b6cf100ecca1691195e63fe9631347e4ad2f53",
+  "bytes": 2805710
+}

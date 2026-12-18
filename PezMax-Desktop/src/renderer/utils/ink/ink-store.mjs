@@ -6,11 +6,11 @@
 // - 409 时以 mergeStrokes 做三方合并，再以服务端版本重试；笔画不可变，合并无歧义。
 // - 不逐点上报：停笔 debounceMs 后才保存；保存期间的新改动在保存结束后补存。
 
-import { mergeStrokes, parseStoredPage, serializePage, emptyPage, INK_MAX_STROKES } from './ink-model.mjs'
+import { mergeStrokes, serializePage, emptyPage, INK_MAX_STROKES } from './ink-model.mjs'
+import { StrialPage, prepareStrialPages } from './strial-page.mjs'
 
 const MAX_CONFLICT_RETRIES = 3
 const RETRY_DELAYS = [2000, 5000, 15000, 30000]
-const HISTORY_LIMIT = 200
 
 export class InkConflictError extends Error {}
 
@@ -36,9 +36,8 @@ export class InkDocumentStore {
         this.debounceMs = debounceMs
         this.timers = timers
         this.onChange = onChange
-        this.pages = new Map() // pageNo -> { page, revision, baseIds:Set, version, savedVersion }
-        this.undoStack = []
-        this.redoStack = []
+        this.pages = new Map() // 每页一个 Strial 引擎；这里只保留云端版本与 dirty generation。
+        this.runtime = null
         this.status = 'idle' // idle | loading | pending | saving | saved | error
         this.error = ''
         this.timer = null
@@ -53,33 +52,52 @@ export class InkDocumentStore {
 
     async load() {
         this.setStatus('loading')
+        let loaded = new Map()
         try {
+            this.runtime = await prepareStrialPages()
             const result = await this.api.getDocument(this.docKind, this.docKey)
             for (const remote of result?.pages || []) {
                 const pageNo = Number(remote.pageNo)
                 if (!Number.isInteger(pageNo) || pageNo < 1) continue
-                const page = parseStoredPage(remote.content)
-                this.pages.set(pageNo, {
-                    page,
+                const page = StrialPage.fromContent(this.runtime, remote.content, pageNo)
+                loaded.set(pageNo, {
+                    strial: page,
+                    page: page.toWire(),
                     revision: Number(remote.revision) || 0,
-                    baseIds: new Set(page.strokes.map((stroke) => stroke.id)),
+                    baseIds: new Set(page.strokes().map((stroke) => stroke.id)),
                     version: 0,
                     savedVersion: 0
                 })
             }
+            if (this.disposed) throw new Error('笔记页面已释放')
+            this.disposePages(this.pages)
+            this.pages = loaded
+            loaded = new Map()
             this.setStatus('idle')
         } catch (error) {
+            this.disposePages(loaded)
             this.setStatus('error', error?.message || '笔记读取失败')
             throw error
         }
+    }
+
+    disposePages(pages) {
+        for (const entry of pages.values()) entry.strial.dispose()
+    }
+
+    syncProjection(entry) {
+        entry.page = entry.strial.toWire()
+        return entry.page
     }
 
     /** 取（必要时建）一页；尺寸取首次见到的 PDF 页尺寸，已存的页保留原尺寸。 */
     ensurePage(pageNo, width, height) {
         let entry = this.pages.get(pageNo)
         if (!entry) {
+            const strial = StrialPage.fromContent(this.runtime, emptyPage(width, height), pageNo)
             entry = {
-                page: emptyPage(width, height),
+                strial,
+                page: strial.toWire(),
                 revision: 0,
                 baseIds: new Set(),
                 version: 0,
@@ -89,12 +107,18 @@ export class InkDocumentStore {
         } else if ((!entry.page.w || !entry.page.h) && width && height) {
             entry.page.w = width
             entry.page.h = height
+            entry.strial.width = width
+            entry.strial.height = height
         }
         return entry.page
     }
 
     strokes(pageNo) {
         return this.pages.get(pageNo)?.page.strokes || []
+    }
+
+    liveStroke(pageNo) {
+        return this.pages.get(pageNo)?.strial.liveStroke() || null
     }
 
     // -------------------------------------------------------------------
@@ -108,91 +132,110 @@ export class InkDocumentStore {
             this.setStatus('error', '本页笔画已达上限')
             return false
         }
-        entry.page.strokes.push(stroke)
-        this.record({ type: 'add', pageNo, strokes: [stroke] })
+        entry.strial.addStroke(stroke)
+        this.record(entry)
         return true
+    }
+
+    beginStroke(pageNo, style) {
+        const entry = this.pages.get(pageNo)
+        if (!entry) throw new Error('笔记页尚未准备好')
+        if (entry.page.strokes.length >= INK_MAX_STROKES) {
+            this.setStatus('error', '本页笔画已达上限')
+            throw new Error('本页笔画已达上限，无法继续新增')
+        }
+        const id = entry.strial.begin(style)
+        // nativeId 同时作为 v1 外部 ID，避免出现两份随机数映射。
+        entry.strial.styles.get(id).id = id
+        return id
+    }
+
+    appendSamples(pageNo, samples, strokeId) {
+        const page = this.pages.get(pageNo)?.strial
+        if (!page || (strokeId && page.active?.nativeId !== strokeId))
+            throw new Error('当前笔划已被替换，请重新落笔')
+        page.append(samples)
+    }
+
+    finishStroke(pageNo, strokeId) {
+        const entry = this.pages.get(pageNo)
+        if (strokeId && entry?.strial.active?.nativeId !== strokeId) return false
+        if (!entry?.strial.finish()) return false
+        this.record(entry)
+        return true
+    }
+
+    cancelStroke(pageNo, strokeId) {
+        const entry = this.pages.get(pageNo)
+        if (strokeId && entry?.strial.active?.nativeId !== strokeId) return false
+        entry?.strial.cancel()
+        if (entry) this.syncProjection(entry)
+        return true
+    }
+
+    hitStroke(pageNo, x, y, radius) {
+        const entry = this.pages.get(pageNo)
+        const hit = entry?.strial.hit(x, y, radius)
+        if (!hit) return null
+        const id = entry.strial.document.runtime.identity(
+            entry.strial.document.handle,
+            hit.revision,
+            hit.index
+        )
+        const externalId = entry.strial.styles.get(id)?.id
+        return { index: hit.index, id: externalId }
     }
 
     removeStrokes(pageNo, ids) {
         const entry = this.pages.get(pageNo)
         if (!entry || ids.size === 0) return false
-        const removed = []
-        entry.page.strokes = entry.page.strokes.filter((stroke, index) => {
-            if (!ids.has(stroke.id)) return true
-            removed.push({ stroke, index })
-            return false
-        })
-        if (removed.length === 0) return false
-        this.record({ type: 'remove', pageNo, removed })
+        const indices = entry.page.strokes
+            .map((stroke, index) => (ids.has(stroke.id) ? index : -1))
+            .filter((index) => index >= 0)
+        return this.eraseIndices(pageNo, indices)
+    }
+
+    eraseIndices(pageNo, indices) {
+        const entry = this.pages.get(pageNo)
+        if (!entry || !entry.strial.eraseIndices([...new Set(indices)])) return false
+        this.record(entry)
         return true
     }
 
     clearPage(pageNo) {
         const entry = this.pages.get(pageNo)
         if (!entry || entry.page.strokes.length === 0) return false
-        return this.removeStrokes(pageNo, new Set(entry.page.strokes.map((stroke) => stroke.id)))
+        if (!entry.strial.clear()) return false
+        this.record(entry)
+        return true
     }
 
-    get canUndo() {
-        return this.undoStack.length > 0
+    canUndo(pageNo) {
+        return this.pages.get(pageNo)?.strial.canUndo || false
     }
 
-    get canRedo() {
-        return this.redoStack.length > 0
+    canRedo(pageNo) {
+        return this.pages.get(pageNo)?.strial.canRedo || false
     }
 
-    undo() {
-        const op = this.undoStack.pop()
-        if (!op) return null
-        this.applyInverse(op)
-        this.redoStack.push(op)
-        this.touch(op.pageNo)
-        return op.pageNo
+    undo(pageNo) {
+        const entry = this.pages.get(pageNo)
+        if (!entry?.strial.undo()) return false
+        this.record(entry)
+        return true
     }
 
-    redo() {
-        const op = this.redoStack.pop()
-        if (!op) return null
-        this.applyForward(op)
-        this.undoStack.push(op)
-        this.touch(op.pageNo)
-        return op.pageNo
+    redo(pageNo) {
+        const entry = this.pages.get(pageNo)
+        if (!entry?.strial.redo()) return false
+        this.record(entry)
+        return true
     }
 
-    record(op) {
-        this.undoStack.push(op)
-        if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift()
-        this.redoStack = []
-        this.touch(op.pageNo)
-    }
-
-    applyForward(op) {
-        const entry = this.pages.get(op.pageNo)
-        if (!entry) return
-        if (op.type === 'add') {
-            const present = new Set(entry.page.strokes.map((stroke) => stroke.id))
-            for (const stroke of op.strokes)
-                if (!present.has(stroke.id)) entry.page.strokes.push(stroke)
-        } else {
-            const ids = new Set(op.removed.map(({ stroke }) => stroke.id))
-            entry.page.strokes = entry.page.strokes.filter((stroke) => !ids.has(stroke.id))
-        }
-    }
-
-    // 合并后笔画位置可能已变化：按记录的下标尽量放回，越界则追加；已存在的不重复插入。
-    applyInverse(op) {
-        const entry = this.pages.get(op.pageNo)
-        if (!entry) return
-        if (op.type === 'add') {
-            const ids = new Set(op.strokes.map((stroke) => stroke.id))
-            entry.page.strokes = entry.page.strokes.filter((stroke) => !ids.has(stroke.id))
-        } else {
-            const present = new Set(entry.page.strokes.map((stroke) => stroke.id))
-            for (const { stroke, index } of op.removed) {
-                if (present.has(stroke.id)) continue
-                entry.page.strokes.splice(Math.min(index, entry.page.strokes.length), 0, stroke)
-            }
-        }
+    record(entry) {
+        this.syncProjection(entry)
+        const pageNo = [...this.pages].find(([, value]) => value === entry)?.[0]
+        if (pageNo !== undefined) this.touch(pageNo)
     }
 
     touch(pageNo) {
@@ -215,7 +258,12 @@ export class InkDocumentStore {
     }
 
     hasUnsaved() {
-        return this.dirtyPages.length > 0
+        return (
+            this.dirtyPages.length > 0 ||
+            [...this.pages.values()].some(
+                (entry) => entry.strial.document.runtime.state(entry.strial.document.handle).active
+            )
+        )
     }
 
     schedule(delay) {
@@ -229,6 +277,10 @@ export class InkDocumentStore {
 
     /** 立即保存全部脏页；并发调用共享同一轮保存。 */
     flush() {
+        const active = [...this.pages.values()].some(
+            (entry) => entry.strial.document.runtime.state(entry.strial.document.handle).active
+        )
+        if (active) return Promise.reject(new Error('有一笔仍在书写，请先抬笔后保存'))
         if (this.timer) {
             this.timers.clearTimeout(this.timer)
             this.timer = null
@@ -264,6 +316,9 @@ export class InkDocumentStore {
     async savePage(pageNo) {
         const entry = this.pages.get(pageNo)
         for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt++) {
+            if (entry.strial.document.runtime.state(entry.strial.document.handle).active) {
+                throw new Error('有一笔仍在书写，未提交半笔到账号')
+            }
             const version = entry.version
             const content = serializePage(entry.page)
             try {
@@ -281,10 +336,27 @@ export class InkDocumentStore {
                 return
             } catch (error) {
                 if (!error?.conflict) throw error
-                const server = parseStoredPage(error.conflict.content, entry.page.w, entry.page.h)
-                entry.page.strokes = mergeStrokes(entry.baseIds, entry.page.strokes, server.strokes)
+                // 409 等待网络期间可以已经开始下一笔。绝不能销毁含活动笔的原生文档；
+                // 留下完整本地状态，抬笔后防抖保存会重新读取远端并合并。
+                if (entry.strial.document.runtime.state(entry.strial.document.handle).active) {
+                    throw new Error('请先抬笔，完成当前笔迹后再合并远端笔记')
+                }
+                const remote = error.conflict.content ?? emptyPage(entry.page.w, entry.page.h)
+                const server = StrialPage.fromContent(this.runtime, remote, pageNo)
+                const serverStrokes = server.strokes()
+                const serverIds = serverStrokes.map((stroke) => stroke.id)
+                try {
+                    const content = server.toWire()
+                    content.strokes = mergeStrokes(entry.baseIds, entry.page.strokes, serverStrokes)
+                    const merged = StrialPage.fromContent(this.runtime, content, pageNo)
+                    entry.strial.dispose()
+                    entry.strial = merged
+                    this.syncProjection(entry)
+                } finally {
+                    server.dispose()
+                }
                 entry.revision = Number(error.conflict.revision) || 0
-                entry.baseIds = new Set(server.strokes.map((stroke) => stroke.id))
+                entry.baseIds = new Set(serverIds)
                 entry.version++
                 this.onChange({ type: 'merge', pageNo })
             }
@@ -297,9 +369,8 @@ export class InkDocumentStore {
         this.timer = null
         if (this.flushing) await this.flushing.catch(() => {})
         await this.api.deleteDocument(this.docKind, this.docKey)
+        this.disposePages(this.pages)
         this.pages.clear()
-        this.undoStack = []
-        this.redoStack = []
         this.setStatus('idle')
         this.onChange({ type: 'reset' })
     }
@@ -311,13 +382,22 @@ export class InkDocumentStore {
         this.disposed = true
         if (this.timer) this.timers.clearTimeout(this.timer)
         this.timer = null
-        return pending
+        return pending.then(() => {
+            if (!this.flushing) {
+                this.disposePages(this.pages)
+                this.pages.clear()
+                this.onChange = () => {}
+            }
+        })
     }
 
     abandonUnsaved() {
         this.disposed = true
         if (this.timer) this.timers.clearTimeout(this.timer)
         this.timer = null
+        this.disposePages(this.pages)
+        this.pages.clear()
+        this.onChange = () => {}
     }
 
     setStatus(status, error = '') {

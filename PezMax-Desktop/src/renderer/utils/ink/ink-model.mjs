@@ -4,10 +4,12 @@
 //   { v: 1, w, h, strokes: [{ id, tool, color, width, opacity, pts: [x, y, p, ...] }] }
 // - 坐标是 PDF 页坐标（pt，原点左上，未缩放 viewport），与屏幕像素、缩放无关；
 //   缩放与窗口变化只影响显示，不改数据。
-// - p 为压感 0..1（鼠标固定 0.5）；pts 量化到 0.01pt / 0.01 压感，控制体积。
+// - pts 保留旧客户端可读的兼容压力；有 Strial v1 元数据时以其中的
+//   pressureFlags、timeUs 和 128 位 strokeId 为准，无压力不能伪装成 0.5。
 // - 笔画一经落笔不可变：编辑只有「新增整笔 / 删除整笔」，多端合并因此可以
 //   按笔画 id 做精确的三方集合合并（mergeStrokes）。
 // SVG 只是显示层的派生产物，不作为存储真源：原始点与压感才能保证再编辑保真。
+import { validateStrialContent } from './strial-protocol.mjs'
 
 export const INK_FORMAT_VERSION = 1
 export const INK_TOOLS = Object.freeze(['pen', 'highlighter'])
@@ -31,11 +33,11 @@ export function emptyPage(width, height) {
 
 /** 起一笔：tool/color/width/opacity 落笔时固定，之后不再改变。 */
 export function createStroke(
-    { tool = 'pen', color = '#1f2937', width = 2, opacity } = {},
+    { tool = 'pen', color = '#1f2937', width = 2, opacity, strial } = {},
     id = createStrokeId()
 ) {
     const safeTool = INK_TOOLS.includes(tool) ? tool : 'pen'
-    return {
+    const stroke = {
         id,
         tool: safeTool,
         color: /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : '#1f2937',
@@ -43,8 +45,11 @@ export function createStroke(
         opacity: round2(clamp(opacity ?? (safeTool === 'highlighter' ? 0.35 : 1), 0.05, 1)),
         pts: []
     }
+    if (strial !== undefined) stroke.strial = structuredClone(strial)
+    return stroke
 }
 
+/** 供兼容层构造样本；实时输入必须直接走 Strial，不再用 0.35pt 丢弃末点或压感变化。 */
 /** 追加采样点；与上一点过近时丢弃（返回 false）。 */
 export function appendPoint(stroke, x, y, pressure = 0.5) {
     if (!isFiniteNumber(x) || !isFiniteNumber(y)) return false
@@ -63,6 +68,7 @@ export function appendPoint(stroke, x, y, pressure = 0.5) {
 /** 归一一页内容：容忍 null（新页）与缺字段，丢弃形状不合法的笔画。 */
 export function parsePage(content, width = 0, height = 0) {
     const page = emptyPage(content?.w || width, content?.h || height)
+    if (content?.strial !== undefined) page.strial = structuredClone(content.strial)
     if (!content || typeof content !== 'object' || content.v !== INK_FORMAT_VERSION) return page
     if (!Array.isArray(content.strokes)) return page
     for (const raw of content.strokes) {
@@ -85,7 +91,13 @@ export function parseStoredPage(content, width = 0, height = 0) {
     }
     const w = content.w ?? width
     const h = content.h ?? height
-    if (!isFiniteNumber(w) || !isFiniteNumber(h) || w <= 0 || h <= 0 || !Array.isArray(content.strokes)) {
+    if (
+        !isFiniteNumber(w) ||
+        !isFiniteNumber(h) ||
+        w <= 0 ||
+        h <= 0 ||
+        !Array.isArray(content.strokes)
+    ) {
         throw new Error('云端笔记页面尺寸或笔画结构异常，已停止读取以保护原数据')
     }
     const page = parsePage(content, w, h)
@@ -97,12 +109,13 @@ export function parseStoredPage(content, width = 0, height = 0) {
         if (ids.has(stroke.id)) throw new Error('云端笔记含有重复笔画标识，已停止自动合并')
         ids.add(stroke.id)
     }
+    validateStrialContent(page)
     return page
 }
 
 /** 生成上传用的页文档（深拷贝，之后本地继续编辑不影响已发出的快照）。 */
 export function serializePage(page) {
-    return {
+    const result = {
         v: INK_FORMAT_VERSION,
         w: round2(page.w),
         h: round2(page.h),
@@ -115,16 +128,24 @@ export function serializePage(page) {
             pts: stroke.pts.slice()
         }))
     }
+    if (page.strial !== undefined) result.strial = structuredClone(page.strial)
+    for (let i = 0; i < result.strokes.length; i++) {
+        if (page.strokes[i].strial !== undefined)
+            result.strokes[i].strial = structuredClone(page.strokes[i].strial)
+    }
+    return result
 }
 
 // ---------------------------------------------------------------------------
 // 渲染：SVG path
 // ---------------------------------------------------------------------------
 
-/** 压感到线宽倍率：鼠标 p=0.5 → 1.0，轻触 0.1 → 0.52，重压 1 → 1.6。 */
+// 以下 legacy fallback 用于旧 JSON 与原有单元夹具；实际笔记使用 Strial 的 strialBrush。
+/** 旧 v1 的压感线宽倍率；不再作为 Strial 页面的笔迹渲染真源。 */
 export const pressureScale = (p) => 0.4 + 1.2 * clamp(p, 0, 1)
 
 function strokePoints(stroke) {
+    if (stroke.strialBrush) return stroke.strialBrush
     const out = []
     for (let i = 0; i + 2 < stroke.pts.length; i += 3) {
         out.push({ x: stroke.pts[i], y: stroke.pts[i + 1], p: stroke.pts[i + 2] })
@@ -171,8 +192,11 @@ function smoothThrough(points) {
 export function strokeOutlinePath(stroke) {
     const points = strokePoints(stroke)
     if (points.length === 0) return ''
-    const radius = (p) => Math.max(0.1, (stroke.width * pressureScale(p)) / 2)
-    if (points.length === 1) return circlePath(points[0].x, points[0].y, radius(points[0].p))
+    const radius = (point) =>
+        point.width !== undefined
+            ? Math.max(0.1, point.width / 2)
+            : Math.max(0.1, (stroke.width * pressureScale(point.p)) / 2)
+    if (points.length === 1) return circlePath(points[0].x, points[0].y, radius(points[0]))
     const left = []
     const right = []
     for (let i = 0; i < points.length; i++) {
@@ -183,12 +207,12 @@ export function strokeOutlinePath(stroke) {
         const length = Math.hypot(tx, ty) || 1
         tx /= length
         ty /= length
-        const r = radius(points[i].p)
+        const r = radius(points[i])
         left.push({ x: points[i].x - ty * r, y: points[i].y + tx * r })
         right.push({ x: points[i].x + ty * r, y: points[i].y - tx * r })
     }
-    const endR = radius(points[points.length - 1].p)
-    const startR = radius(points[0].p)
+    const endR = radius(points[points.length - 1])
+    const startR = radius(points[0])
     const backward = right.slice().reverse()
     return (
         `M${fmt(left[0].x)} ${fmt(left[0].y)}` +
@@ -310,6 +334,19 @@ export function mergeStrokes(baseIds, local, server) {
     const base = baseIds instanceof Set ? baseIds : new Set(baseIds)
     const localIds = new Set(local.map((stroke) => stroke.id))
     const serverIds = new Set(server.map((stroke) => stroke.id))
+    for (const stroke of local) {
+        const remote = server.find((candidate) => candidate.id === stroke.id)
+        if (remote) {
+            // 旧 v1 没保存 Strial 元数据；投影生成的新 nativeId 不是旧 ID 变化。
+            // 已带 Strial 元数据的两份内容则必须逐字段一致，不能把同一实体换成另一身份。
+            const equivalent =
+                stroke.strial && remote.strial
+                    ? JSON.stringify(remote) === JSON.stringify(stroke)
+                    : JSON.stringify({ ...stroke, strial: undefined }) ===
+                      JSON.stringify({ ...remote, strial: undefined })
+            if (!equivalent) throw new Error('多端同时修改了同一笔，已停止自动合并以保护原笔迹')
+        }
+    }
     const merged = server.filter((stroke) => !(base.has(stroke.id) && !localIds.has(stroke.id)))
     for (const stroke of local) {
         if (!base.has(stroke.id) && !serverIds.has(stroke.id)) merged.push(stroke)

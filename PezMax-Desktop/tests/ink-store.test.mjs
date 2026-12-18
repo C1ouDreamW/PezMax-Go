@@ -5,7 +5,8 @@ import {
     appendPoint,
     createStroke,
     serializePage,
-    emptyPage
+    emptyPage,
+    INK_MAX_STROKES
 } from '../src/renderer/utils/ink/ink-model.mjs'
 
 // 手动计时器：测试显式推进，不靠 sleep 同步。
@@ -116,6 +117,22 @@ test('edits are debounced into one save per page with the server revision', asyn
     assert.equal(server.calls[1].baseRevision, 1)
 })
 
+test('the real begin path enforces the shared cloud stroke limit before opening a stroke', async () => {
+    const store = newStore(fakeServer(), manualTimers())
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.pages.get(1).page.strokes = Array.from({ length: INK_MAX_STROKES }, (_, index) => ({
+        id: String(index)
+    }))
+    assert.throws(() => store.beginStroke(1, stroke('overflow')), /本页笔画已达上限/)
+    assert.equal(store.pages.get(1).strial.active, null)
+    assert.equal(
+        store.pages.get(1).strial.document.runtime.state(store.pages.get(1).strial.document.handle)
+            .active,
+        false
+    )
+})
+
 test('undo / redo restore strokes and mark the page dirty again', async () => {
     const server = fakeServer()
     const store = newStore(server, manualTimers())
@@ -128,30 +145,151 @@ test('undo / redo restore strokes and mark the page dirty again', async () => {
         store.strokes(1).map((s) => s.id),
         ['b']
     )
-    store.undo()
+    store.undo(1)
     assert.deepEqual(
         store.strokes(1).map((s) => s.id),
         ['a', 'b'],
         '撤销擦除放回原位置'
     )
-    store.undo()
+    store.undo(1)
     assert.deepEqual(
         store.strokes(1).map((s) => s.id),
         ['a']
     )
-    store.redo()
+    store.redo(1)
     assert.deepEqual(
         store.strokes(1).map((s) => s.id),
         ['a', 'b']
     )
     store.addStroke(1, stroke('c'))
-    assert.equal(store.canRedo, false, '新编辑清空重做栈')
+    assert.equal(store.canRedo(1), false, '新编辑清空重做栈')
     store.clearPage(1)
     assert.equal(store.strokes(1).length, 0)
-    store.undo()
+    store.undo(1)
     assert.deepEqual(
         store.strokes(1).map((s) => s.id),
         ['a', 'b', 'c']
+    )
+})
+
+test('ordinary saves keep the native document, redo history and stroke identity', async () => {
+    const server = fakeServer()
+    const store = newStore(server, manualTimers())
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('a'))
+    store.addStroke(1, stroke('b'))
+    await store.flush()
+    const nativeId = store.strokes(1)[1].strial.strokeId
+    assert.equal(store.undo(1), true)
+    const entry = store.pages.get(1)
+    const handle = entry.strial.document.handle
+    await store.flush()
+    assert.equal(entry.strial.document.handle, handle, '普通保存不得替换原生 handle')
+    assert.equal(store.canRedo(1), true)
+    assert.equal(store.redo(1), true)
+    assert.equal(store.strokes(1)[1].strial.strokeId, nativeId)
+    assert.deepEqual(
+        store.strokes(1).map((stroke) => stroke.id),
+        ['a', 'b']
+    )
+})
+
+test('a 409 does not discard a stroke started while the request was in flight', async () => {
+    const server = fakeServer()
+    const store = newStore(server, manualTimers())
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('base'))
+    await store.flush()
+    server.pages.get(1).revision++
+    store.addStroke(1, stroke('local'))
+
+    let releaseConflict
+    const savePage = server.savePage
+    server.savePage = async () => {
+        await new Promise((resolve) => {
+            releaseConflict = resolve
+        })
+        const row = server.pages.get(1)
+        const error = new Error('conflict')
+        error.conflict = { revision: row.revision, content: structuredClone(row.content) }
+        throw error
+    }
+    const inflight = store.flush()
+    await new Promise((resolve) => setImmediate(resolve))
+    const nativeId = store.beginStroke(1, stroke('active'))
+    store.appendSamples(
+        1,
+        [
+            { x: 40, y: 60, pressure: 0, flags: 0, timeUs: 0n },
+            { x: 70, y: 80, pressure: 0, flags: 0, timeUs: 16000n }
+        ],
+        nativeId
+    )
+    releaseConflict()
+    await assert.rejects(inflight, /请先抬笔/)
+    const entry = store.pages.get(1)
+    assert.equal(entry.strial.active.nativeId, nativeId, '活动笔的引擎和外部 ID 必须原样保留')
+    server.savePage = savePage
+    assert.equal(store.finishStroke(1, nativeId), true)
+    await store.flush()
+    assert.equal(store.strokes(1).at(-1).strial.strokeId, nativeId)
+    assert.equal(server.pages.get(1).content.strokes.at(-1).strial.strokeId, nativeId)
+    assert.equal(server.pages.get(1).revision, 3)
+})
+
+test('eraser identities are remapped after a concurrent merge changes native indices', async () => {
+    const server = fakeServer()
+    const store = newStore(server, manualTimers())
+    await store.load()
+    store.ensurePage(1, 100, 100)
+    store.addStroke(1, stroke('a'))
+    store.addStroke(1, stroke('b', 50))
+    await store.flush()
+    const remote = structuredClone(server.pages.get(1).content)
+    remote.strokes.shift()
+    const foreign = structuredClone(remote.strokes[0])
+    foreign.id = 'd'
+    foreign.strial.strokeId = '30000000000000000000000000000001'
+    foreign.strial.legacyId = 'd'
+    remote.strokes.push(foreign)
+    server.pages.get(1).content = remote
+    server.pages.get(1).revision++
+    store.addStroke(1, stroke('c', 80))
+
+    let releaseConflict
+    const savePage = server.savePage
+    server.savePage = async () => {
+        await new Promise((resolve) => {
+            releaseConflict = resolve
+        })
+        const row = server.pages.get(1)
+        const error = new Error('conflict')
+        error.conflict = { revision: row.revision, content: structuredClone(row.content) }
+        throw error
+    }
+    const inflight = store.flush()
+    await new Promise((resolve) => setImmediate(resolve))
+    const hit = store.hitStroke(1, 50, 1, 2)
+    assert.equal(hit.id, 'b')
+    assert.equal(hit.index, 1)
+    server.savePage = savePage
+    releaseConflict()
+    await inflight
+    assert.deepEqual(
+        store.strokes(1).map((stroke) => stroke.id),
+        ['b', 'd', 'c']
+    )
+    store.removeStrokes(1, new Set([hit.id]))
+    assert.deepEqual(
+        store.strokes(1).map((stroke) => stroke.id),
+        ['d', 'c']
+    )
+    await store.flush()
+    assert.deepEqual(
+        server.pages.get(1).content.strokes.map((stroke) => stroke.id),
+        ['d', 'c']
     )
 })
 
@@ -291,4 +429,21 @@ test('dispose exposes save failures to the caller and stops retry scheduling', a
     await assert.rejects(store.dispose(), /offline/)
     assert.equal(store.hasUnsaved(), true, '失败不能被标成已保存')
     assert.deepEqual(timers.delays(), [], '卸载后不能偷偷安排无人可见的重试')
+})
+
+test('a null cloud page receives PDF dimensions before saving and reloading', async () => {
+    const server = fakeServer()
+    server.pages.set(1, { revision: 0, content: null })
+    const store = newStore(server, manualTimers())
+    await store.load()
+    store.ensurePage(1, 100, 200)
+    assert.equal(store.addStroke(1, stroke('first')), true)
+    await store.flush()
+    assert.equal(server.pages.get(1).content.w, 100)
+    assert.equal(server.pages.get(1).content.h, 200)
+    const reopened = newStore(server, manualTimers())
+    await assert.doesNotReject(reopened.load())
+    assert.equal(reopened.strokes(1).length, 1)
+    await store.dispose()
+    await reopened.dispose()
 })
