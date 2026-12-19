@@ -52,8 +52,7 @@ process.stdout.write(JSON.stringify({ profile: 'sdk-minimal' }));
 	files := map[string]string{
 		"package.json":     `{"name":"@pezmax/dsh-study","version":"0.1.0"}`,
 		"cordis.patch.yml": "- insert: []", "src/plugin.js": "export const id = 'study';",
-		"skills/subject-manager/SKILL.md": "---\nname: subject-manager\ndescription: fixture\ndisable-model-invocation: true\nuser-invocable: true\n---\nfixture",
-		"src/unrelated.txt":               "not installed", "test/ignored.js": "not installed",
+		"src/unrelated.txt": "not installed", "test/ignored.js": "not installed",
 	}
 	for name, contents := range files {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(bundle, name)), 0o700); err != nil {
@@ -94,12 +93,8 @@ func TestProvisionStudyBundleInstallsOnlyAllowedFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(profile, "node_modules", "@pezmax", "dsh-study", "src", "unrelated.txt")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected fixture was installed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(profile, "node_modules", "@pezmax", "dsh-study", "skills", "subject-manager", "SKILL.md")); !os.IsNotExist(err) {
-		t.Fatalf("skill source leaked into package files: %v", err)
-	}
-	skill, err := os.ReadFile(filepath.Join(config.Home, "skills", "subject-manager", "SKILL.md"))
-	if err != nil || !strings.Contains(string(skill), "name: subject-manager") {
-		t.Fatalf("private user-only skill was not installed: %v", err)
+	if _, err := os.Stat(filepath.Join(config.Home, "skills")); !os.IsNotExist(err) {
+		t.Fatalf("retired subject-manager skill must not be installed: %v", err)
 	}
 }
 

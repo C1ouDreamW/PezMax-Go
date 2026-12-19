@@ -53,7 +53,6 @@ func newProbeFixture(t *testing.T) probeFixture {
 	writeFixtureFile(t, filepath.Join(bundle, "package.json"), 0o600, `{"name":"@pezmax/dsh-study","version":"0.1.0"}`)
 	writeFixtureFile(t, filepath.Join(bundle, "cordis.patch.yml"), 0o600, "- insert: []")
 	writeFixtureFile(t, filepath.Join(bundle, "src", "plugin.js"), 0o600, "export const id = 'study';")
-	writeFixtureFile(t, filepath.Join(bundle, "skills", "subject-manager", "SKILL.md"), 0o600, "---\nname: subject-manager\n---\nfixture")
 	db := &probeDBFixture{}
 	return probeFixture{
 		root: root,
@@ -142,7 +141,6 @@ func TestReadinessProbeReadyAndFailureCodes(t *testing.T) {
 			c.BundleDir = filepath.Join(fixture.root, "empty-src-bundle")
 			writeFixtureFile(t, filepath.Join(c.BundleDir, "package.json"), 0o600, `{"name":"@pezmax/dsh-study","version":"0.1.0"}`)
 			writeFixtureFile(t, filepath.Join(c.BundleDir, "cordis.patch.yml"), 0o600, "- insert: []")
-			writeFixtureFile(t, filepath.Join(c.BundleDir, "skills", "subject-manager", "SKILL.md"), 0o600, "fixture")
 			if err := os.MkdirAll(filepath.Join(c.BundleDir, "src"), 0o700); err != nil {
 				t.Fatal(err)
 			}

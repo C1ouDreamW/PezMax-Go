@@ -191,7 +191,6 @@ func validBundle(bundleDir string) bool {
 	}
 	for _, required := range []string{
 		"cordis.patch.yml",
-		filepath.Join("skills", "subject-manager", "SKILL.md"),
 	} {
 		info, err := os.Stat(filepath.Join(bundleDir, required))
 		if err != nil || !info.Mode().IsRegular() {

@@ -131,19 +131,8 @@ func provisionStudyBundle(ctx context.Context, config assistantdsh.Config, bundl
 			return err
 		}
 	}
-	// The Skill is user-invocable only. It lives in this conversation's private
-	// DSH_HOME skills root, never in an existing user profile or skill folder.
-	skill, err := readBundleFile(bundleDir, filepath.Join("skills", "subject-manager", "SKILL.md"))
-	if err != nil {
-		return err
-	}
-	skillDirectory := filepath.Join(config.Home, "skills", "subject-manager")
-	if err := os.MkdirAll(skillDirectory, 0o700); err != nil {
-		return fmt.Errorf("prepare private study skill: %w", err)
-	}
-	if err := writePrivateFile(filepath.Join(skillDirectory, "SKILL.md"), skill, "install private study skill"); err != nil {
-		return err
-	}
+	// The legacy subject-manager Skill was retired. The private profile installs
+	// only the catalog preset/code above and never writes to DSH_HOME/skills.
 	return nil
 }
 
