@@ -152,6 +152,57 @@ export async function runProductionScenario(cdp, mock, output, evidence) {
     )
     await ui.screenshot('pressure')
 
+    // 真实 MainEditor 的视图切换：保留已加载的 iframe、PDF.js 文档与 Strial 状态。
+    // 旧实现每次 v-if 卸载后会再次 fetch PDF 并重建驱动；这里直接守住这个回归。
+    evidence.beforePreviewSwitch = await cdp.evaluate(`(() => {
+        window.__inkCachedViewer = document.querySelector('.pdf-ink-viewer')
+        return {
+            pdfFetchCount: performance.getEntriesByType('resource').filter(
+                (entry) => entry.initiatorType === 'fetch' && entry.name.includes('.pdf')
+            ).length
+        }
+    })()`)
+    await ui.clickButton('回到原预览')
+    evidence.previewRestored = await ui.waitFor(
+        `(() => {
+            const ink = document.querySelector('.pdf-ink-viewer')
+            const frame = document.querySelector('.preview-iframe')
+            if (!ink || !frame) return null
+            return {
+                inkCached: ink.classList.contains('ink-cached'),
+                inkHidden: getComputedStyle(ink).visibility === 'hidden',
+                frameVisible: getComputedStyle(frame).display !== 'none'
+            }
+        })()`,
+        '退出笔记后原 iframe 预览立即恢复',
+        15000
+    )
+    await cdp.evaluate('window.__reenterStartedAt = performance.now()')
+    await clickInkEntry()
+    await ui.waitFor(
+        `${inkReady} && ${statusCount(2)} && document.querySelector('.ink-status.ok')`,
+        '切回手写笔记不重新加载',
+        10000
+    )
+    evidence.previewSwitch = await cdp.evaluate(`(() => ({
+        sameViewer: document.querySelector('.pdf-ink-viewer') === window.__inkCachedViewer,
+        pdfFetchCount: performance.getEntriesByType('resource').filter(
+            (entry) => entry.initiatorType === 'fetch' && entry.name.includes('.pdf')
+        ).length,
+        iframeKeptHidden: !!document.querySelector('.preview-iframe') &&
+            getComputedStyle(document.querySelector('.preview-iframe')).display === 'none',
+        warmReentryMs: Math.round(performance.now() - window.__reenterStartedAt)
+    }))()`)
+    ui.check(
+        evidence.previewRestored.inkHidden &&
+            evidence.previewRestored.frameVisible &&
+            evidence.previewSwitch.sameViewer &&
+            evidence.previewSwitch.pdfFetchCount === evidence.beforePreviewSwitch.pdfFetchCount &&
+            evidence.previewSwitch.iframeKeptHidden,
+        '预览与笔记视图切换复用已加载的 iframe、PDF 与 Strial，不重复下载',
+        { ...evidence.previewSwitch, ...evidence.previewRestored }
+    )
+
     evidence.mouseInput = await ui.drawStroke([
         [0.2, 0.43],
         [0.35, 0.43],
