@@ -32,7 +32,10 @@ const (
 	CodeArchived        = "ASSISTANT_ARCHIVED"
 	CodeEventReused     = "ASSISTANT_EVENT_REUSED"
 	CodeInvalidModelURL = "ASSISTANT_INVALID_MODEL_URL"
-	CodeMasterKey       = "ASSISTANT_MODEL_KEY"
+	// CodeMasterKey is the stable public identifier consumed by the desktop
+	// StudyAssistant error map. Keep it aligned with that caller; it names the
+	// configuration error, never the secret value or env variable spelling.
+	CodeMasterKey       = "ASSISTANT_MASTER_KEY"
 	CodeModelRequired   = "ASSISTANT_MODEL_REQUIRED"
 )
 

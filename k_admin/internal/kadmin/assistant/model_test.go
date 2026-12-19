@@ -85,6 +85,7 @@ func TestModelSettingsPersistEncryptedKeyAndNeverExposePlaintext(t *testing.T) {
 	store := mustStore(t, conn)
 	masterHex := strings.Repeat("ab", 32)
 	t.Setenv(MasterKeyEnv, masterHex)
+	t.Setenv(LegacyMasterKeyEnv, "")
 	secret := "sk-test-ONLY-IN-MEMORY-9876543210"
 
 	settings, err := store.SaveModel(7, ModelSettingsUpdate{
@@ -223,6 +224,7 @@ func TestRememberFalseKeyStaysInProtectedMemoryOnly(t *testing.T) {
 	conn := newFakeConn()
 	store := mustStore(t, conn)
 	t.Setenv(MasterKeyEnv, "")
+	t.Setenv(LegacyMasterKeyEnv, "")
 	secret := "sk-nonpersistent-secret-123"
 	settings, err := store.SaveModel(7, ModelSettingsUpdate{
 		BaseURL: "https://api.example.com/v1", Model: "m", APIKey: secret, Remember: false,
@@ -330,6 +332,7 @@ func TestModelMasterKeyErrorsDoNotLeakSecrets(t *testing.T) {
 	secret := "sk-master-error-secret-456"
 
 	t.Setenv(MasterKeyEnv, "")
+	t.Setenv(LegacyMasterKeyEnv, "")
 	_, err := store.SaveModel(7, ModelSettingsUpdate{
 		BaseURL: "https://api.example.com/v1", Model: "m", APIKey: secret, Remember: true,
 	})

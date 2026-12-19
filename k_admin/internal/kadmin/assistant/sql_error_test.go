@@ -17,6 +17,7 @@ func TestSQLCompositionPlaceholdersOwnershipAndLeaseGuards(t *testing.T) {
 	conn := newFakeConn()
 	store := mustStore(t, conn)
 	t.Setenv(MasterKeyEnv, strings.Repeat("ef", 32))
+	t.Setenv(LegacyMasterKeyEnv, "")
 
 	if err := EnsureSchema(conn); err != nil {
 		t.Fatalf("EnsureSchema: %v", err)

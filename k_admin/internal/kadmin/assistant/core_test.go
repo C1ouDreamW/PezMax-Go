@@ -156,6 +156,7 @@ func TestModelMajorGradePreferencesAreStoredSeparatelyFromProfile(t *testing.T) 
 	conn := newFakeConn()
 	store := mustStore(t, conn, WithAllowLoopback())
 	t.Setenv(MasterKeyEnv, "")
+	t.Setenv(LegacyMasterKeyEnv, "")
 	if _, err := store.SaveProfile(7, Profile{Major: "数学", Grade: "本科"}); err != nil {
 		t.Fatalf("SaveProfile: %v", err)
 	}
@@ -260,6 +261,7 @@ func TestProfileAndModelIsolationBetweenUsers(t *testing.T) {
 	conn := newFakeConn()
 	store := mustStore(t, conn, WithAllowLoopback())
 	t.Setenv(MasterKeyEnv, "")
+	t.Setenv(LegacyMasterKeyEnv, "")
 	if _, err := store.SaveProfile(7, Profile{Major: "数学", Grade: "本科", Subjects: []string{"math"}}); err != nil {
 		t.Fatalf("user7 profile: %v", err)
 	}

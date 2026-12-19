@@ -15,23 +15,49 @@ import (
 const (
 	// MasterKeyEnv is intentionally separate from any model API key env or
 	// database record. It must contain exactly 64 hex characters (32 bytes).
-	MasterKeyEnv = "PESMAX_ASSISTANT_MASTER_KEY"
+	MasterKeyEnv = "PEZMAX_ASSISTANT_MASTER_KEY"
+	// LegacyMasterKeyEnv keeps the pre-release PESMAX misspelling readable for
+	// deployments that already configured it. New deployments should use
+	// MasterKeyEnv. When both variables are set to different values we fail
+	// closed instead of guessing which key owns existing ciphertext.
+	LegacyMasterKeyEnv = "PESMAX_ASSISTANT_MASTER_KEY"
 	// MasterKeyHexLength is 32 bytes encoded as 64 hexadecimal characters.
 	MasterKeyHexLength = 64
 )
 
 var modelKeyAADPrefix = []byte("ptmj_assistant_model:v1:")
 
-func loadMasterKeyFromEnv() ([]byte, error) {
-	raw, ok := os.LookupEnv(MasterKeyEnv)
-	if !ok || strings.TrimSpace(raw) == "" {
-		return nil, ErrMasterKeyMissing
+func lookupMasterKeyEnv(name string) (string, bool) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return "", false
 	}
 	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) != MasterKeyHexLength {
+	if trimmed == "" {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func loadMasterKeyFromEnv() ([]byte, error) {
+	canonical, hasCanonical := lookupMasterKeyEnv(MasterKeyEnv)
+	legacy, hasLegacy := lookupMasterKeyEnv(LegacyMasterKeyEnv)
+	if !hasCanonical && !hasLegacy {
+		return nil, ErrMasterKeyMissing
+	}
+	// Never include either variable's value in the error: a conflicting or
+	// malformed master key is itself secret material.
+	if hasCanonical && hasLegacy && canonical != legacy {
+		return nil, fmt.Errorf("%w: conflicting master key environment variables", ErrMasterKeyInvalid)
+	}
+	raw := canonical
+	if !hasCanonical {
+		raw = legacy
+	}
+	if len(raw) != MasterKeyHexLength {
 		return nil, fmt.Errorf("%w: expected 64 hex characters", ErrMasterKeyInvalid)
 	}
-	decoded, err := hex.DecodeString(trimmed)
+	decoded, err := hex.DecodeString(raw)
 	if err != nil || len(decoded) != 32 {
 		return nil, fmt.Errorf("%w: expected 64 hex characters", ErrMasterKeyInvalid)
 	}
