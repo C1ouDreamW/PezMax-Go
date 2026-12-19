@@ -33,7 +33,7 @@ type Backend interface {
 	GetConversation(int64, string) (Conversation, error)
 	RenameConversation(int64, string, string) (Conversation, error)
 	UpdateConversation(int64, string, string, string) (Conversation, error)
-	ArchiveConversation(int64, string) error
+	ArchiveConversation(int64, string) (Conversation, error)
 	ListEvents(int64, string, int64, int) (EventPage, error)
 	BeginTurn(int64, string, TurnRequest) (TurnAccepted, error)
 	FinishTurn(int64, string, string, int64, string) (PublicEvent, error)

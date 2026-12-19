@@ -1,0 +1,22 @@
+# Lab kadmin proxy image. Build with the repository root as context.
+# Storage and DSH workers live in PezMax-Agent/assistantd, never this proxy.
+FROM golang:1.22-bookworm AS build
+WORKDIR /src/k_admin
+ENV GOPROXY=https://goproxy.cn,direct GOSUMDB=off
+COPY ./k_admin/go.mod ./k_admin/go.sum ./
+COPY ./PezMax-Agent/go.mod ./PezMax-Agent/go.sum ../PezMax-Agent/
+RUN go mod download
+COPY ./k_admin/ ./
+RUN CGO_ENABLED=0 go build -trimpath -o /out/k_admin .
+
+FROM debian:bookworm-slim
+WORKDIR /app
+COPY --from=build /out/k_admin ./k_admin
+ENV TZ=Asia/Shanghai \
+    KADMIN_APP_PORT=9033 \
+    KADMIN_SOFFICE_BIN=soffice \
+    KADMIN_CONVERT_TIMEOUT=2m \
+    KADMIN_CONVERT_CONCURRENCY=2
+EXPOSE 9033
+VOLUME ["/app/uploads", "/tmp"]
+ENTRYPOINT ["./k_admin"]

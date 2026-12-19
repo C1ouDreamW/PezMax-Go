@@ -1,6 +1,7 @@
 package kadmin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -51,9 +52,32 @@ type assistantHTTP struct {
 	enabled bool
 }
 
+const assistantServiceBackendKey = "assistant_service_request_backend"
+
+func (h *assistantHTTP) backendFor(c *gin.Context) assistantBackend {
+	if value, exists := c.Get(assistantServiceBackendKey); exists {
+		if backend, ok := value.(assistantBackend); ok {
+			return backend
+		}
+	}
+	return h.backend
+}
+
 func (s *Store) registerAssistantRoutes(datum *gin.RouterGroup, backend assistantBackend, runner assistantRunner, enabled bool) {
 	api := &assistantHTTP{backend: backend, runner: runner, enabled: enabled}
 	group := datum.Group("/assistant", s.requireDatumAuth())
+	group.Use(func(c *gin.Context) {
+		if backend == nil {
+			c.Next()
+			return
+		}
+		if provider, ok := backend.(interface {
+			ForRequest(context.Context, string) assistantBackend
+		}); ok {
+			c.Set(assistantServiceBackendKey, provider.ForRequest(c.Request.Context(), tokenFromRequest(c)))
+		}
+		c.Next()
+	})
 	group.GET("/capabilities", api.capabilities)
 	group.GET("/profile", api.getProfile)
 	group.PUT("/profile", api.saveProfile)
@@ -75,6 +99,24 @@ func assistantFailure(c *gin.Context, status int, code, message string) {
 }
 
 func assistantError(c *gin.Context, err error) {
+	var serviceErr *assistantServiceError
+	if errors.As(err, &serviceErr) {
+		message := "助手服务暂时不可用"
+		switch serviceErr.StatusCode {
+		case http.StatusUnauthorized:
+			message = "请先登录"
+		case http.StatusNotFound:
+			message = "助手资源不存在"
+		case http.StatusConflict:
+			message = "会话状态已变化，请刷新后重试"
+		case http.StatusBadRequest:
+			message = "助手请求参数不正确"
+		case http.StatusServiceUnavailable:
+			message = "服务端凭据或助手服务未就绪"
+		}
+		assistantFailure(c, serviceErr.StatusCode, serviceErr.Code, message)
+		return
+	}
 	switch code := assistant.ErrorCode(err); code {
 	case assistant.CodeBusy:
 		assistantFailure(c, http.StatusConflict, code, "该会话正在生成，请先停止或刷新")
@@ -127,7 +169,7 @@ func (h *assistantHTTP) getProfile(c *gin.Context) {
 	if !ok || !assistantConversationsOnly(h.backend, c) {
 		return
 	}
-	profile, err := h.backend.GetProfile(owner)
+	profile, err := h.backendFor(c).GetProfile(owner)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -145,7 +187,7 @@ func (h *assistantHTTP) saveProfile(c *gin.Context) {
 		assistantFailure(c, http.StatusBadRequest, "ASSISTANT_INVALID_INPUT", "学习画像格式不正确")
 		return
 	}
-	updated, err := h.backend.SaveProfile(owner, input)
+	updated, err := h.backendFor(c).SaveProfile(owner, input)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -158,7 +200,7 @@ func (h *assistantHTTP) manageSubjects(c *gin.Context) {
 	if !ok || !assistantConversationsOnly(h.backend, c) {
 		return
 	}
-	backend, supported := h.backend.(assistantSubjectBackend)
+	backend, supported := h.backendFor(c).(assistantSubjectBackend)
 	if !supported {
 		assistantFailure(c, http.StatusServiceUnavailable, "ASSISTANT_UNAVAILABLE", "科目管理服务未启用")
 		return
@@ -194,7 +236,7 @@ func (h *assistantHTTP) getModel(c *gin.Context) {
 	if !ok || !assistantConversationsOnly(h.backend, c) {
 		return
 	}
-	model, err := h.backend.GetModel(owner)
+	model, err := h.backendFor(c).GetModel(owner)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -212,7 +254,7 @@ func (h *assistantHTTP) saveModel(c *gin.Context) {
 		assistantFailure(c, http.StatusBadRequest, "ASSISTANT_INVALID_INPUT", "模型设置格式不正确")
 		return
 	}
-	updated, err := h.backend.SaveModel(owner, input)
+	updated, err := h.backendFor(c).SaveModel(owner, input)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -225,7 +267,7 @@ func (h *assistantHTTP) listConversations(c *gin.Context) {
 	if !ok || !assistantConversationsOnly(h.backend, c) {
 		return
 	}
-	rows, err := h.backend.ListConversations(owner)
+	rows, err := h.backendFor(c).ListConversations(owner)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -246,7 +288,7 @@ func (h *assistantHTTP) createConversation(c *gin.Context) {
 		assistantFailure(c, http.StatusBadRequest, "ASSISTANT_INVALID_INPUT", "会话标题格式不正确")
 		return
 	}
-	conversation, err := h.backend.CreateConversation(owner, input.Title, input.Workspace)
+	conversation, err := h.backendFor(c).CreateConversation(owner, input.Title, input.Workspace)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -259,7 +301,7 @@ func (h *assistantHTTP) getConversation(c *gin.Context) {
 	if !ok || !assistantConversationsOnly(h.backend, c) {
 		return
 	}
-	conversation, err := h.backend.GetConversation(owner, c.Param("id"))
+	conversation, err := h.backendFor(c).GetConversation(owner, c.Param("id"))
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -280,7 +322,7 @@ func (h *assistantHTTP) renameConversation(c *gin.Context) {
 		assistantFailure(c, http.StatusBadRequest, "ASSISTANT_INVALID_INPUT", "会话标题格式不正确")
 		return
 	}
-	conversation, err := h.backend.UpdateConversation(owner, c.Param("id"), input.Title, input.Workspace)
+	conversation, err := h.backendFor(c).UpdateConversation(owner, c.Param("id"), input.Title, input.Workspace)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -293,7 +335,7 @@ func (h *assistantHTTP) archiveConversation(c *gin.Context) {
 	if !ok || !assistantConversationsOnly(h.backend, c) {
 		return
 	}
-	conversation, err := h.backend.GetConversation(owner, c.Param("id"))
+	conversation, err := h.backendFor(c).GetConversation(owner, c.Param("id"))
 	if err == nil && conversation.State == assistant.ConversationStateRunning && h.runner != nil {
 		// Archive also stops its worker. Publication must still pass the archived guard.
 		err = h.runner.Stop(owner, conversation.ID, conversation.Generation)
@@ -302,7 +344,7 @@ func (h *assistantHTTP) archiveConversation(c *gin.Context) {
 		assistantError(c, err)
 		return
 	}
-	conversation, err = h.backend.ArchiveConversation(owner, c.Param("id"))
+	conversation, err = h.backendFor(c).ArchiveConversation(owner, c.Param("id"))
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -332,7 +374,7 @@ func (h *assistantHTTP) events(c *gin.Context) {
 		}
 		limit = parsed
 	}
-	page, err := h.backend.ListEvents(owner, c.Param("id"), after, limit)
+	page, err := h.backendFor(c).ListEvents(owner, c.Param("id"), after, limit)
 	if err != nil {
 		assistantError(c, err)
 		return
@@ -363,14 +405,14 @@ func (h *assistantHTTP) turn(c *gin.Context) {
 		assistantFailure(c, http.StatusBadRequest, "ASSISTANT_INVALID_INPUT", "提问格式不正确")
 		return
 	}
-	accepted, err := h.backend.BeginTurn(owner, c.Param("id"), input)
+	accepted, err := h.backendFor(c).BeginTurn(owner, c.Param("id"), input)
 	if err != nil {
 		assistantError(c, err)
 		return
 	}
 	if !accepted.Replayed {
 		if err := h.runner.Start(owner, c.Param("id"), accepted, strings.TrimSpace(input.Text), tokenFromRequest(c)); err != nil {
-			_, _ = h.backend.FinishTurn(owner, c.Param("id"), accepted.RequestID, accepted.Generation, assistant.TurnStateFailed)
+			_, _ = h.backendFor(c).FinishTurn(owner, c.Param("id"), accepted.RequestID, accepted.Generation, assistant.TurnStateFailed)
 			assistantFailure(c, http.StatusServiceUnavailable, "ASSISTANT_RUNTIME_UNAVAILABLE", "助手执行服务暂时不可用")
 			return
 		}
@@ -388,7 +430,7 @@ func (h *assistantHTTP) stop(c *gin.Context) {
 		assistantFailure(c, http.StatusBadRequest, "ASSISTANT_INVALID_INPUT", "停止请求格式不正确")
 		return
 	}
-	event, err := h.backend.Stop(owner, c.Param("id"), input.RequestID, input.Generation)
+	event, err := h.backendFor(c).Stop(owner, c.Param("id"), input.RequestID, input.Generation)
 	if err != nil {
 		assistantError(c, err)
 		return

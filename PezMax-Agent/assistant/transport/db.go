@@ -131,6 +131,15 @@ func validatePostgresConfig(cfg PostgresConfig) error {
 	default:
 		return fmt.Errorf("%w: sslmode is not supported", ErrInvalidConfig)
 	}
+	return requireDedicatedDatabase(cfg.Name, cfg.User)
+}
+
+func requireDedicatedDatabase(name, user string) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	user = strings.ToLower(strings.TrimSpace(user))
+	if !strings.HasPrefix(name, "assistant") || !strings.HasPrefix(user, "assistant") {
+		return fmt.Errorf("%w: assistant database and role must be dedicated", ErrInvalidConfig)
+	}
 	return nil
 }
 
@@ -196,7 +205,7 @@ func (c *goAdminConnector) Connect(ctx context.Context) (Database, error) {
 		_ = connection.Close()
 		return nil, ErrUnavailable
 	}
-	return &GoAdminDatabase{connection: connection}, nil
+	return &GoAdminDatabase{connection: connection, database: c.database}, nil
 }
 
 // GoAdminDatabase adapts GoAdmin's db.Connection to assistant.Connection and
@@ -204,6 +213,7 @@ func (c *goAdminConnector) Connect(ctx context.Context) (Database, error) {
 // transaction calls go straight to the real connection.
 type GoAdminDatabase struct {
 	connection db.Connection
+	database   config.Database
 }
 
 var _ Database = (*GoAdminDatabase)(nil)
@@ -263,7 +273,32 @@ func (d *GoAdminDatabase) Ping(ctx context.Context) error {
 	if err := raw.PingContext(ctx); err != nil {
 		return ErrUnavailable
 	}
-	return nil
+	return verifyDedicatedConnection(ctx, d.connection, d.database)
+}
+
+func verifyDedicatedConnection(ctx context.Context, connection db.Connection, expected config.Database) error {
+	if err := ctx.Err(); err != nil {
+		return ErrUnavailable
+	}
+	rows, err := connection.Query("SELECT current_user AS username, current_database() AS dbname")
+	if err != nil || len(rows) != 1 {
+		return ErrUnavailable
+	}
+	name, user := "", ""
+	if value, ok := rows[0]["dbname"].(string); ok {
+		name = value
+	} else if value, ok := rows[0]["dbname"].([]byte); ok {
+		name = string(value)
+	}
+	if value, ok := rows[0]["username"].(string); ok {
+		user = value
+	} else if value, ok := rows[0]["username"].([]byte); ok {
+		user = string(value)
+	}
+	if name != strings.TrimSpace(expected.Name) || user != strings.TrimSpace(expected.User) {
+		return ErrInvalidConfig
+	}
+	return ctx.Err()
 }
 
 // SchemaReady checks every private table and the migrated workspace column.

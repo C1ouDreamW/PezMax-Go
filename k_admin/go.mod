@@ -195,3 +195,7 @@ require (
 )
 
 replace github.com/ugorji/go => github.com/ugorji/go v1.2.11
+
+require github.com/PezMax/PezMax-Go/PezMax-Agent v0.0.0
+
+replace github.com/PezMax/PezMax-Go/PezMax-Agent => ../PezMax-Agent

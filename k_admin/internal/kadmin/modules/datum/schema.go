@@ -13,8 +13,6 @@ package datum
 import (
 	"fmt"
 
-	"github.com/GoAdminGroup/go-admin/internal/kadmin/assistant"
-
 	"github.com/GoAdminGroup/go-admin/modules/db"
 )
 
@@ -290,7 +288,9 @@ var schemaStatements = func() []string {
 	)`,
 		`CREATE INDEX IF NOT EXISTS idx_ink_user_update ON ptmj_ink_page (user_id, update_time)`,
 	}
-	return append(legacy, assistant.SchemaStatements()...)
+	// Assistant state is owned and initialized by the standalone Agent
+	// service. Business schema migration must not create its private tables.
+	return legacy
 }()
 
 // The old bookmark-only key prevented two users from saving the same bookmark.

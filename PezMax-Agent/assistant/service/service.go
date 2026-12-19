@@ -36,33 +36,12 @@ const (
 	CodeInternal           = "ASSISTANT_INTERNAL"
 )
 
-// Backend mirrors the migrated assistant store contract except Archive:
-// Store.ArchiveConversation returns the full Conversation (required by the
-// standalone archive contract) while shared contracts.Backend predates that
-// return shape. The service therefore declares the exact usable surface and
-// adapts archive by type assertion without touching shared contracts.
-type Backend interface {
-	GetProfile(int64) (assistant.Profile, error)
-	SaveProfile(int64, assistant.Profile) (assistant.Profile, error)
-	GetModel(int64) (assistant.ModelSettings, error)
-	SaveModel(int64, assistant.ModelSettingsUpdate) (assistant.ModelSettings, error)
-	CreateConversation(int64, string, ...string) (assistant.Conversation, error)
-	ListConversations(int64) ([]assistant.Conversation, error)
-	GetConversation(int64, string) (assistant.Conversation, error)
-	RenameConversation(int64, string, string) (assistant.Conversation, error)
-	UpdateConversation(int64, string, string, string) (assistant.Conversation, error)
-	ListEvents(int64, string, int64, int) (assistant.EventPage, error)
-	BeginTurn(int64, string, assistant.TurnRequest) (assistant.TurnAccepted, error)
-	FinishTurn(int64, string, string, int64, string) (assistant.PublicEvent, error)
-	Stop(int64, string, string, int64) (assistant.PublicEvent, error)
-}
+// Backend is the shared public contract, including the complete archived
+// Conversation returned to the Desktop UI. It is an alias, not a second store.
+type Backend = assistant.Backend
 
 type archiveConversationBackend interface {
 	ArchiveConversation(int64, string) (assistant.Conversation, error)
-}
-
-type legacyArchiveBackend interface {
-	ArchiveConversation(int64, string) error
 }
 
 // Options are all injectable dependencies. Backend/Subjects/Runner are the
@@ -450,19 +429,6 @@ func (s *Service) archiveConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	if archiver, ok := s.options.Backend.(archiveConversationBackend); ok {
 		archived, err := archiver.ArchiveConversation(auth.ownerID, id)
-		if err != nil {
-			writeAssistantError(w, err)
-			return
-		}
-		success(w, archived)
-		return
-	}
-	if legacy, ok := s.options.Backend.(legacyArchiveBackend); ok {
-		if err := legacy.ArchiveConversation(auth.ownerID, id); err != nil {
-			writeAssistantError(w, err)
-			return
-		}
-		archived, err := s.options.Backend.GetConversation(auth.ownerID, id)
 		if err != nil {
 			writeAssistantError(w, err)
 			return

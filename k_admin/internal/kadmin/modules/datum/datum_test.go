@@ -109,16 +109,14 @@ func TestEnsureSchemaCreatesAllTablesIdempotently(t *testing.T) {
 			created++
 		}
 	}
-	if created != 20 {
-		t.Fatalf("created %d tables, want 20", created)
+	if created != 15 {
+		t.Fatalf("created %d tables, want 15", created)
 	}
 	tables := []string{
 		"ptmj_user", "ptmj_security", "ptmj_file", "ptmj_file_download", "ptmj_file_favorite",
 		"ptmj_report", "ptmj_bookmark", "ptmj_bookmark_favorite", "ptmj_bookmark_report", "ptmj_notification",
 		"ptmj_ebook", "ptmj_ebook_download", "ptmj_ebook_favorite", "ptmj_ebook_report",
 		"ptmj_ink_page",
-		"ptmj_assistant_profile", "ptmj_assistant_conversation", "ptmj_assistant_request",
-		"ptmj_assistant_event", "ptmj_assistant_model",
 	}
 	for _, table := range tables {
 		found := false
@@ -139,6 +137,18 @@ func TestEnsureSchemaCreatesAllTablesIdempotently(t *testing.T) {
 	}
 	if conn.statementCount() != first*2 {
 		t.Fatalf("rerun executed %d statements, want %d", conn.statementCount()-first, first)
+	}
+}
+
+func TestBusinessSchemaDoesNotCreateAssistantTables(t *testing.T) {
+	conn := newScriptedConn()
+	if err := EnsureSchema(conn); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	for _, statement := range conn.executed {
+		if strings.Contains(statement, "ptmj_assistant_") || strings.Contains(statement, "CREATE TABLE IF NOT EXISTS assistant_owner") {
+			t.Fatalf("production business migration includes assistant-private tables")
+		}
 	}
 }
 

@@ -3,11 +3,8 @@ package kadmin
 import (
 	"fmt"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 
-	"github.com/GoAdminGroup/go-admin/internal/kadmin/assistant"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/generated"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/codegen"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
@@ -42,7 +39,7 @@ type Store struct {
 	loadRank        *loadrank.Sampler
 	datumConverter  *convert.Converter
 	converterOnce   sync.Once
-	assistantCore   *assistant.Store
+	assistantCore   assistantBackend
 	assistantRunner assistantRunner
 	assistantClose  func()
 }
@@ -101,26 +98,15 @@ func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	}
 	s.security = newSecurityService(s.auth)
 	s.datum = newDatumIdentity(s.auth.keyPrefix+":datum", s.auth.redis, datumSessionTTL())
-	// Business tables heal at startup so the datum handlers (and any
-	// migrated database) also prepare the five assistant-owned tables.
+	// Business tables are independent from the assistant's private service
+	// database. Production must not create assistant tables on its own DB.
 	if err := datum.EnsureSchema(s.conn); err != nil {
 		return nil, fmt.Errorf("初始化 datum 业务表失败: %w", err)
 	}
-	if assistantEnabled() {
-		if err := assistant.EnsureSchema(s.conn); err != nil {
-			return nil, fmt.Errorf("初始化助手数据表失败: %w", err)
-		}
-	}
-	var assistantOptions []assistant.Option
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("KADMIN_ASSISTANT_ALLOW_LOOPBACK")), "true") {
-		assistantOptions = append(assistantOptions, assistant.WithAllowLoopback())
-	}
-	core, err := assistant.NewStore(s.conn, assistantOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("初始化助手存储失败: %w", err)
-	}
+	core, runner, closeAssistant := newAssistantServiceGateway(assistantEnabled())
 	s.assistantCore = core
-	s.assistantRunner, s.assistantClose = newAssistantRuntime(s.assistantCore)
+	s.assistantRunner = runner
+	s.assistantClose = closeAssistant
 	if err := s.syncDefaultPermissions(); err != nil {
 		return nil, fmt.Errorf("同步默认权限失败: %w", err)
 	}

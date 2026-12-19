@@ -21,6 +21,8 @@ type fakeGoAdminConnection struct {
 	closed   int
 	queryErr error
 	closeErr error
+	name     string
+	user     string
 }
 
 func (f *fakeGoAdminConnection) Query(query string, args ...any) ([]map[string]any, error) {
@@ -28,7 +30,31 @@ func (f *fakeGoAdminConnection) Query(query string, args ...any) ([]map[string]a
 	if f.queryErr != nil {
 		return nil, f.queryErr
 	}
+	if strings.Contains(query, "current_user") && f.name != "" && f.user != "" {
+		return []map[string]any{{"dbname": f.name, "username": f.user}}, nil
+	}
 	return nil, nil
+}
+
+func TestPrivateDatabaseRequiresDedicatedRoleAndActualIdentity(t *testing.T) {
+	if err := requireDedicatedDatabase("ptmj", "assistant_test"); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("business database must not be reused: %v", err)
+	}
+	if err := requireDedicatedDatabase("assistant_lab", "postgres"); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("shared privileged role must not be reused: %v", err)
+	}
+	if err := requireDedicatedDatabase("assistant_lab", "assistant_lab"); err != nil {
+		t.Fatalf("dedicated lab database should be accepted: %v", err)
+	}
+	conn := &fakeGoAdminConnection{name: "assistant_lab", user: "assistant_lab"}
+	cfg := config.Database{Name: "assistant_lab", User: "assistant_lab"}
+	if err := verifyDedicatedConnection(context.Background(), conn, cfg); err != nil {
+		t.Fatalf("matching private connection identity failed: %v", err)
+	}
+	conn.name = "ptmj"
+	if err := verifyDedicatedConnection(context.Background(), conn, cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("wrong database identity must fail closed: %v", err)
+	}
 }
 
 func (f *fakeGoAdminConnection) Exec(query string, args ...any) (sql.Result, error) {
