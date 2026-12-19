@@ -94,7 +94,7 @@ function delayed() {
 
 test('Go public master-key error code matches StudyAssistant error copy mapping', async () => {
     const errorsSource = readFileSync(
-        new URL('../../k_admin/internal/kadmin/assistant/errors.go', import.meta.url),
+        new URL('../../PezMax-Agent/assistant/errors.go', import.meta.url),
         'utf8'
     )
     const vueSource = readFileSync(
