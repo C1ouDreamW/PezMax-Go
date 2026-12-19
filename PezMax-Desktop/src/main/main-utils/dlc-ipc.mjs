@@ -1,10 +1,19 @@
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { createDlcService } from './dlc-service.mjs'
 import { assistantScope } from './assistant-ipc.mjs'
 
 const DLC_SCHEME = 'pezmax-dlc'
 const ARTIFACT_ID = /^art_[0-9a-f]{16,64}$/
+const GENERATED_DOCUMENT = {
+  docx: { ext: '.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', zip: true },
+  pptx: { ext: '.pptx', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', zip: true },
+  xlsx: { ext: '.xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', zip: true },
+  md: { ext: '.md', mime: 'text/markdown', zip: false }
+}
+const MAX_GENERATED_DOCUMENTS = 3
+const MAX_GENERATED_DOCUMENT_BYTES = 4 * 1024 * 1024
 const SYNC_ID = '[A-Za-z0-9._:-]{1,128}'
 const SYNC_PATHS = [
   ['GET', new RegExp('^/v1/study/memory$')],
@@ -150,7 +159,68 @@ export function registerDlcIpc({
     return parsed
   }
 
-  function assistantCall(ctx, action, payload) {
+    async function stageGeneratedDocuments(ctx, result) {
+      if (!result || typeof result !== 'object' || !Array.isArray(result.documents)) return result
+      const candidates = result.documents.slice(0, MAX_GENERATED_DOCUMENTS)
+      delete result.documents
+      const staged = []
+      for (const raw of candidates) {
+        const base = raw && typeof raw === 'object' ? raw : {}
+        const format = typeof base.format === 'string' ? base.format : ''
+        const rule = GENERATED_DOCUMENT[format]
+        const fail = (message) => {
+          staged.push({
+            id: typeof base.id === 'string' ? base.id.slice(0, 40) : '', skill: 'academic-documents',
+            theme: 'academic-clear', format, title: typeof base.title === 'string' ? base.title.slice(0, 200) : '',
+            filename: typeof base.filename === 'string' ? safeFilename(base.filename, '') : '',
+            size: Number.isSafeInteger(base.size) ? base.size : 0, ...(typeof base.sha256 === 'string' ? { sha256: base.sha256.slice(0, 64) } : {}),
+            ...(rule ? { mediaType: rule.mime } : {}), error: message
+          })
+        }
+        if (!rule) { fail('文档格式不受固定 skill 支持'); continue }
+        const filename = safeFilename(base.filename, '')
+        if (typeof base.id !== 'string' || !/^doc_[0-9a-f]{20}$/.test(base.id) ||
+            typeof base.title !== 'string' || !base.title.trim() || base.title.length > 200 ||
+            typeof base.filename !== 'string' || !base.filename || filename !== base.filename ||
+            !filename.toLowerCase().endsWith(rule.ext) || filename.length > 180 ||
+            base.skill !== 'academic-documents' || base.theme !== 'academic-clear' ||
+            base.mediaType !== rule.mime || !Number.isSafeInteger(base.size) || base.size < 64 || base.size > MAX_GENERATED_DOCUMENT_BYTES ||
+            typeof base.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(base.sha256) ||
+            typeof base.base64 !== 'string' || base.base64.length < 80 || base.base64.length > Math.ceil(MAX_GENERATED_DOCUMENT_BYTES / 3) * 4 + 4 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(base.base64)) {
+          fail('生成的文档元数据无效，未保存'); continue
+        }
+        let data
+        try { data = Buffer.from(base.base64, 'base64') } catch { data = null }
+        if (!data || data.length !== base.size || createHash('sha256').update(data).digest('hex') !== base.sha256 ||
+            (rule.zip ? !(data[0] === 0x50 && data[1] === 0x4b && data[2] === 0x03 && data[3] === 0x04) : data.includes(0))) {
+          fail('生成的文档内容校验失败，未保存'); continue
+        }
+        try {
+          const form = new FormData()
+          form.set('title', base.title)
+          form.append('file', new Blob([data], { type: rule.mime }), filename)
+          let response
+          try {
+            response = await fetch(`${serviceUrl.replace(/\/+$/, '')}/v1/study/artifacts`, {
+              method: 'POST', headers: { Accept: 'application/json', Authorization: `Bearer ${ctx.token}` }, body: form
+            })
+          } catch { throw new Error('unavailable') }
+          let parsed = null
+          try { parsed = JSON.parse(await response.text()) } catch { parsed = null }
+          if (!response.ok || !ARTIFACT_ID.test(String(parsed?.id || ''))) throw new Error('failed')
+          staged.push({
+            id: base.id, skill: base.skill, theme: base.theme, format, title: base.title, filename,
+            size: base.size, sha256: base.sha256, mediaType: rule.mime, attachmentId: parsed.id
+          })
+        } catch {
+          fail('文档已生成，但本机暂存同步失败，请稍后重试')
+        }
+      }
+      result.documents = staged
+      return result
+    }
+    async function assistantCall(ctx, action, payload) {
     const service = getAssistantService?.()
     if (!service) throw new Error('助手模块尚未就绪，请稍后重试')
     const scope = assistantScope({ server: catalogBaseUrl, userId: ctx.userId })
@@ -160,15 +230,16 @@ export function registerDlcIpc({
     if (action === 'clear') return service.clear(scope)
     if (action === 'cancel') return service.cancel(payload?.requestId, owner)
     if (action === 'knowledge') return knowledgeCall(service, scope, payload, owner)
-    if (action === 'run') {
-      const input = { ...(payload || {}), platformToken: ctx.token }
-      return service.run(scope, input, owner, event => {
-        const win = mainWindow()
-        if (win && !win.isDestroyed()) {
-          try { win.webContents.send('dlc:assistant-progress', { ...event, requestId: input.requestId }) } catch { /* window closed */ }
-        }
-      })
-    }
+      if (action === 'run') {
+        const input = { ...(payload || {}), platformToken: ctx.token }
+        const result = await service.run(scope, input, owner, event => {
+          const win = mainWindow()
+          if (win && !win.isDestroyed()) {
+            try { win.webContents.send('dlc:assistant-progress', { ...event, requestId: input.requestId }) } catch { /* window closed */ }
+          }
+        })
+        return stageGeneratedDocuments(ctx, result)
+      }
     throw new Error('不支持的助手操作')
   }
   function forwardProgress(event, requestId) {
@@ -236,7 +307,7 @@ export function registerDlcIpc({
     let data
     try { data = Buffer.from(await response.arrayBuffer()) } catch { throw new Error('附件下载失败，请稍后重试') }
     if (data.length > 32 * 1024 * 1024) throw new Error('附件超过本机下载上限')
-    const result = await dialog.showSaveDialog(mainWindow(), { title: '保存回答附件', defaultPath: safe })
+      const result = await dialog.showSaveDialog(mainWindow(), { title: '保存生成文档', defaultPath: safe })
     if (result.canceled || !result.filePath) return { saved: false }
     try { fsImpl.writeFileSync(result.filePath, data) } catch { throw new Error('附件保存失败，请选择有权限的目录') }
     return { saved: true }

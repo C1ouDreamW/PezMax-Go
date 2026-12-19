@@ -135,5 +135,9 @@ def redact(value, secrets):
     if isinstance(value, list):
         return [redact(item, secrets) for item in value]
     if isinstance(value, dict):
-        return {key: redact(item, secrets) for key, item in value.items()}
+        # Generated document bytes are base64 from the trusted local generator,
+        # never model- or provider-authored text. Redacting arbitrary substrings
+        # inside that encoding could corrupt an otherwise valid Office file.
+        return {key: item if key == "base64" and isinstance(item, str) else redact(item, secrets)
+                for key, item in value.items()}
     return value

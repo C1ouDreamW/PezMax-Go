@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 from typing import TypedDict
@@ -6,9 +7,11 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
 from .contracts import bounded_history, json_text
+from .document_skill import DOCUMENT_TOOL, TOOL_NAME as DOCUMENT_TOOL_NAME, generate_document, public_document
 from .errors import AgentError
 from .sources import sources_from_catalog
 from .telemetry import RunMetrics
+from .tools import SEARCH_TOOL
 
 MAX_MODEL_ROUNDS = 5
 MAX_SEARCHES = 8
@@ -21,6 +24,7 @@ class AssistantState(TypedDict):
     rounds: int
     searches: int
     content: str
+    documents: list[dict]
 
 
 def build_graph(model, catalog, on_progress=lambda event: None, metrics=None):
@@ -30,12 +34,13 @@ def build_graph(model, catalog, on_progress=lambda event: None, metrics=None):
     async def call_model(state: AssistantState):
         on_progress({"status": "正在整理检索结果…" if state["rounds"] else "正在理解你的需求…"})
         allow_tools = state["rounds"] < MAX_MODEL_ROUNDS - 1 and state["searches"] < MAX_SEARCHES
-        if "on_text" in inspect.signature(model.complete).parameters:
-            message = await model.complete(
-                state["messages"], allow_tools=allow_tools,
-                on_text=lambda delta: on_progress({"delta": delta}))
-        else:
-            message = await model.complete(state["messages"], allow_tools=allow_tools)
+        parameters = inspect.signature(model.complete).parameters
+        options = {"allow_tools": allow_tools}
+        if "on_text" in parameters:
+            options["on_text"] = lambda delta: on_progress({"delta": delta})
+        if "tools" in parameters:
+            options["tools"] = [SEARCH_TOOL, DOCUMENT_TOOL]
+        message = await model.complete(state["messages"], **options)
         return {"messages": [*state["messages"], message], "rounds": state["rounds"] + 1}
 
     def after_model(state: AssistantState):
@@ -45,10 +50,23 @@ def build_graph(model, catalog, on_progress=lambda event: None, metrics=None):
     async def search(state: AssistantState):
         messages, resources = list(state["messages"]), dict(state["resources"])
         reports, count = list(state["reports"]), state["searches"]
+        documents = list(state["documents"])
         for call in messages[-1]["tool_calls"]:
             function = call["function"]
-            if function["name"] != "search_resources":
-                result = {"error": "不支持此工具；只能使用 search_resources 检索目录"}
+            if function["name"] == DOCUMENT_TOOL_NAME:
+                on_progress({"status": "正在生成本机学术文档…"})
+                try:
+                    arguments = json.loads(function["arguments"])
+                    document = await asyncio.to_thread(generate_document, arguments, existing=len(documents))
+                    documents.append(document)
+                    result = {"ok": True, "document": public_document(document),
+                              "note": "文件已在本机生成并交给桌面端暂存；最终回答请如实说明文件名与格式。"}
+                except (ValueError, TypeError):
+                    result = {"error": "文档生成参数不是有效JSON，请修正后重试"}
+                except AgentError as error:
+                    result = {"error": str(error)}
+            elif function["name"] != "search_resources":
+                result = {"error": "不支持此工具；只能使用 search_resources 检索目录或 create_document 生成本机文档"}
             elif count >= MAX_SEARCHES:
                 result = {"error": "达到本轮8次查询上限，请向用户总结已有结果"}
             else:
@@ -69,7 +87,7 @@ def build_graph(model, catalog, on_progress=lambda event: None, metrics=None):
                         raise
                     result = {"error": str(error)}
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json_text(result)})
-        return {"messages": messages, "resources": resources, "reports": reports, "searches": count}
+        return {"messages": messages, "resources": resources, "reports": reports, "searches": count, "documents": documents}
 
     def finalize(state: AssistantState):
         messages = list(state["messages"])
@@ -107,9 +125,10 @@ async def run_assistant(model, catalog, *, history, question, on_progress=lambda
     with tracing_context(enabled=False):
         state = await graph.ainvoke({
             "messages": [*bounded_history(history), {"role": "user", "content": question.strip()}],
-            "resources": {}, "reports": [], "rounds": 0, "searches": 0, "content": "",
+            "resources": {}, "reports": [], "rounds": 0, "searches": 0, "content": "", "documents": [],
         }, config={"recursion_limit": 16})
     return {"messages": bounded_history(state["messages"]), "content": state["content"],
             "resources": list(state["resources"].values()), "reports": state["reports"],
+            "documents": state["documents"],
             "sources": sources_from_catalog(state["resources"].values()),
             "diagnostics": metrics.snapshot(modelCalls=state["rounds"], searches=state["searches"])}

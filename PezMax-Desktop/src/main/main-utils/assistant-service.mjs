@@ -9,7 +9,11 @@ function redact(value, secrets) {
     return value
   }
   if (Array.isArray(value)) return value.map(item => redact(item, secrets))
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secrets)]))
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      // Binary document bytes from the trusted local generator are base64, not
+      // model text; skipping them prevents accidental corruption of the file.
+      key, key === 'base64' && typeof item === 'string' ? item : redact(item, secrets)
+    ]))
   return value
 }
 

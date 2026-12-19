@@ -350,11 +350,45 @@ export function normalizeResources(value) {
   return value.slice(0, MAX_RESOURCES).filter(isPlainObject)
 }
 
+export const GENERATED_DOCUMENT_FORMATS = Object.freeze(['docx', 'pptx', 'xlsx', 'md'])
+const GENERATED_MIME = {
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  md: 'text/markdown'
+}
+
+// The fixed documents skill stages files through the trusted desktop main
+// process. The renderer only receives bounded metadata + an artifact id; it
+// never accepts model-authored paths, URLs or base64 file data.
+export function normalizeGeneratedDocuments(value) {
+  if (!Array.isArray(value)) return []
+  const result = []
+  for (const raw of value.slice(0, 3)) {
+    if (!isPlainObject(raw) || !GENERATED_DOCUMENT_FORMATS.includes(raw.format)) continue
+    const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 200) : ''
+    const filename = typeof raw.filename === 'string' ? raw.filename.slice(0, 180) : ''
+    if (!title || !filename || !/^[^/\\\x00-\x1f]+$/.test(filename) ||
+        !filename.toLowerCase().endsWith(`.${raw.format}`) || raw.mediaType !== GENERATED_MIME[raw.format] ||
+        !Number.isSafeInteger(raw.size) || raw.size < 0 || raw.size > 4 * 1024 * 1024) continue
+    const attachmentId = typeof raw.attachmentId === 'string' && /^art_[0-9a-f]{16,64}$/.test(raw.attachmentId) ? raw.attachmentId : ''
+    const error = !attachmentId && typeof raw.error === 'string' ? raw.error.trim().slice(0, 180) : ''
+    result.push({
+      skill: 'academic-documents', theme: 'academic-clear', format: raw.format, title, filename,
+      size: raw.size, mediaType: GENERATED_MIME[raw.format],
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(error ? { error } : {})
+    })
+  }
+  return result
+}
+
 export function normalizeAssistantResult(raw) {
   const content = isPlainObject(raw) && typeof raw.content === 'string' ? raw.content : ''
   const sources = normalizeSources(raw?.sources)
   const resources = normalizeResources(raw?.resources)
-  return { content, sources, resources }
+  const documents = normalizeGeneratedDocuments(raw?.documents)
+  return { content, sources, resources, documents }
 }
 
 // A sidebar title is derived once from the first request, on the device that

@@ -108,6 +108,17 @@
                   <p v-else class="plain-text">{{ message.text }}</p>
                 </template>
                 <div v-else class="message-text markdown-body" @click="handleMarkdownClick($event)"><div v-html="renderMarkdown(message.text)"></div></div>
+                <div v-if="message.role === 'assistant' && documentAttachments(message).length" class="documents" aria-label="已生成的文档">
+                  <div class="documents-label">文档已生成</div>
+                  <div v-for="doc in documentAttachments(message)" :key="doc.id" class="document-card">
+                    <div class="document-icon" :class="doc.format">{{ doc.format.toUpperCase() }}</div>
+                    <div class="document-info">
+                      <b>{{ doc.title || doc.filename }}</b>
+                      <small>{{ doc.filename }} · {{ formatDocumentSize(doc.size) }}</small>
+                    </div>
+                    <button type="button" class="document-save" :disabled="savingAttachmentId === doc.id" :title="'保存到本机：' + doc.filename" @click="saveDocumentAttachment(doc)">{{ savingAttachmentId === doc.id ? '保存中…' : '保存到本机' }}</button>
+                  </div>
+                </div>
                 <div v-if="message.sources?.length" class="sources">
                   <div class="sources-title"><span>Sources</span><small>{{ message.sources.length }} 个来源</small></div>
                   <template v-for="(source, sIndex) in message.sources" :key="source.id">
@@ -272,6 +283,7 @@ const messagesEl = ref(null)
 const inputEl = ref(null)
 const editInputEl = ref(null)
 const savingSession = ref(false)
+const savingAttachmentId = ref('')
 const copiedId = ref('')
 const editingMessageId = ref('')
 const editDraft = ref('')
@@ -543,7 +555,7 @@ function sessionMarkdown(session) {
   }
   return lines.join('\n').trimEnd() + '\n'
 }
-async function saveCurrentSession() {
+  async function saveCurrentSession() {
   if (!current.value || savingSession.value || !canSaveSession.value) return
   savingSession.value = true; clearAlert()
   try {
@@ -552,9 +564,39 @@ async function saveCurrentSession() {
     const result = await callHostMethod(host, 'saveSession', { title, filename, content: sessionMarkdown(current.value) })
     if (result?.saved) flashNotice('会话已保存')
   } catch (err) { setError(err, '保存会话失败', saveCurrentSession) }
-  finally { savingSession.value = false }
-}
-async function copyMessage(message) {
+    finally { savingSession.value = false }
+  }
+  function formatDocumentSize(size) {
+    if (!Number.isFinite(size) || size < 0) return ''
+    if (size < 1024) return `${size} B`
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+    return `${(size / 1024 / 1024).toFixed(1)} MB`
+  }
+  function documentAttachments(message) {
+    if (!Array.isArray(message?.attachments)) return []
+    const out = []
+    for (const att of message.attachments) {
+      if (!att || typeof att !== 'object' || typeof att.id !== 'string' || !/^art_[0-9a-f]{16,64}$/.test(att.id)) continue
+      const filename = typeof att.filename === 'string' ? att.filename : ''
+      const format = (filename.toLowerCase().match(/\.(docx|pptx|xlsx|md)$/) || [])[1]
+      if (!format) continue
+      out.push({ ...att, filename, format, size: Number.isFinite(att.size) ? att.size : 0 })
+    }
+    return out
+  }
+  async function saveDocumentAttachment(doc) {
+    if (!doc?.id || savingAttachmentId.value) return
+    savingAttachmentId.value = doc.id
+    try {
+      const saved = await callHostMethod(host, 'saveArtifact', doc.id, doc.filename)
+      if (saved?.saved) flashNotice(`文档已保存：${doc.filename}`)
+    } catch (err) {
+      setError(err, '保存生成文档失败', () => saveDocumentAttachment(doc))
+    } finally {
+      savingAttachmentId.value = ''
+    }
+  }
+  async function copyMessage(message) {
   try {
     await callHostMethod(host, 'copyText', String(message.text ?? ''))
     copiedId.value = message.id
@@ -682,9 +724,12 @@ async function executeTurn(sessionId, turn) {
     if (!result.content.trim()) throw new Error('本机模型没有返回文字回答')
     streamingText.value = ''
     if (cancelledTurns.has(turn.id) || disposed) return
-    resourceCache.set(turn.id, indexTurnResources(result.sources, result.resources))
-    if (localChunks?.length) evidenceCache.set(turn.id, localChunks)
-    await finishTurn(sessionId, turn, 'completed', result.content, result.sources, [])
+      resourceCache.set(turn.id, indexTurnResources(result.sources, result.resources))
+      if (localChunks?.length) evidenceCache.set(turn.id, localChunks)
+      const attachments = result.documents.filter(doc => doc.attachmentId).map(doc => doc.attachmentId)
+      const stagingErrors = result.documents.filter(doc => doc.error).map(doc => doc.error)
+      await finishTurn(sessionId, turn, 'completed', result.content, result.sources, attachments)
+      if (stagingErrors.length) setError(new Error(stagingErrors[0]), '生成文档暂存失败')
   } catch (err) {
     if (!cancelledTurns.has(turn.id) && !disposed) {
       if (isTransientTurnConflict(err)) { if (current.value?.id === sessionId) await refreshCurrent(true).catch(() => {}) }
@@ -890,7 +935,18 @@ button.ghost { border-color:transparent; background:transparent; color:var(--mut
 .markdown-body .katex-display { overflow-x:auto; overflow-y:hidden; padding:4px 0; margin:.8em 0; } .markdown-body .katex { font-size:1.07em; }
 .live-label { display:inline-flex; align-items:center; gap:5px; color:var(--blue); font-size:10.5px; } .live-label i { width:6px; height:6px; border-radius:50%; background:var(--blue); animation:pulse 1.2s ease-in-out infinite; }
 .stream-cursor { display:inline-block; width:7px; height:15px; background:var(--blue); border-radius:1.5px; margin-left:2px; vertical-align:-2px; animation:blink 1s steps(2) infinite; }
-.sources { margin-top:13px; padding-top:10px; border-top:1px solid #e8eef6; display:flex; flex-direction:column; gap:5px; }
+  .documents { margin-top:14px; display:flex; flex-direction:column; gap:7px; }
+  .documents-label { font-size:10px; font-weight:650; color:#6d7f95; letter-spacing:.08em; }
+  .document-card { display:flex; align-items:center; gap:11px; width:100%; max-width:640px; padding:10px 12px; border:1px solid #d9e3ed; border-radius:12px; background:#fbfcfe; }
+  .document-icon { flex:none; display:grid; place-items:center; width:42px; height:46px; border-radius:6px 12px 6px 6px; background:#1f365c; color:#fff; font-family:Calibri, "Segoe UI", sans-serif; font-size:9.5px; font-weight:700; letter-spacing:.04em; }
+  .document-icon.pptx { background:#2b6f73; } .document-icon.xlsx { background:#2d654f; } .document-icon.md { background:#53657c; }
+  .document-info { display:flex; flex-direction:column; gap:3px; min-width:0; flex:1; }
+  .document-info b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:650; color:#203653; }
+  .document-info small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; color:#78899e; }
+  .document-save { flex:none; padding:6px 11px; border:1px solid #c8d4e1; border-radius:8px; background:#fff; color:#254463; font-size:11.5px; white-space:nowrap; transition:background .16s ease, border-color .16s ease; }
+  .document-save:hover:not(:disabled) { background:#eef3f8; border-color:#aebfd1; }
+  .document-save:disabled { opacity:.55; }
+  .sources { margin-top:13px; padding-top:10px; border-top:1px solid #e8eef6; display:flex; flex-direction:column; gap:5px; }
 .sources-title { display:flex; align-items:center; gap:7px; font-size:10.5px; font-weight:650; color:#697b93; text-transform:uppercase; letter-spacing:.07em; } .sources-title small { font-weight:400; color:#9aa8ba; text-transform:none; letter-spacing:0; }
 .source-row { display:flex; align-items:center; gap:8px; text-align:left; border:1px solid transparent; background:#f7f9fd; padding:5px 8px; border-radius:8px; color:#39557d; font-size:12px; width:100%; line-height:1.55; text-decoration:none; } .source-row:hover:not(.disabled) { background:#edf4ff; border-color:#d1e1fa; color:var(--blue-deep); }
 .source-row.disabled { opacity:.62; cursor:default; } .source-row.link { color:var(--blue-deep); }

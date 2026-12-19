@@ -65,3 +65,15 @@
 - 实测通过 Enter 从编辑态发送新请求，同一会话只剩 1 条 user + 1 条 assistant，用户文本/回答/标题同步更新，无异常。
 - 顺带修复 Vue `<Transition>/<TransitionGroup>` 在 iframe/减少动态效果环境下未触发 `transitionend` 导致隐藏幽灵节点残留的问题：消息、提示、状态与模态全部改为纯 CSS 进入动画，不再依赖 JS 过渡清理；修复后 idle 状态、消息计数与操作按钮均准确，无残留 `.status`/`.message-leave-active` 节点。
 - 发布签名包 `study-assistant 0.2.7`：1,932,901 bytes，SHA-256 `dbf9c4dfb36ffb4edf97b70f5a1cf1b556d7f3a915b3cc538b576fc7a21121f3`。DLC 包 8 项测试全部通过。之前已实现的后端 Markdown 记忆、重写/编辑重发、隐藏记忆入口、保存会话、会话右键管理/拖动顺序保持有效。
+
+## Librarian 0.2.9：固定 `academic-documents` 文档生成 skill（2026-12-19 后续）
+
+详细契约、学术样式、参考项目和边界见 [学习助手固定 skill](study-assistant-skills.md)。
+
+- 新增固定能力 `ACADEMIC_DOCUMENT_SKILL` / `create_document`：模型只提交受 Pydantic 严格校验的结构化文档规格，本机生成可编辑的原生 **DOCX / PPTX / XLSX** 及 **Markdown**；默认主题 `academic-clear`（A4/16:9、海军蓝+青灰、衬线正文/无衬线标题、浅色表格、细线页脚、克制的封面与提示框）。工具说明限定用户明确要制作/导出文档时才调用；普通回合/真实模型实测按工具调用走，没有硬编码关键词路由。
+- 依赖固定：`python-docx==1.1.2`、`python-pptx==1.0.2`、`openpyxl==3.1.5` 及锁文件传递依赖；冻结运行时用 `scripts/build.py` 重建，PyInstaller 收录 `pptx/templates/default.pptx` 等数据，`--check` ready。
+- 安全边界：无任意 URL/路径/模板/宏/外部图片/网络字体/凭证进入生成器；标题/表格/文件名校验与清理（控制字符、NUL、路径分隔符、Windows 保留名）；XLSX 字符串强制 `data_type='s'` 防公式注入；每回合 ≤3 份、每份 ≤4 MiB（覆盖 base64 后低于桌面 8 MiB NDJSON 行上限）；主进程验证格式/MIME/扩展名/ID/大小/SHA-256/ZIP 魔数/MD 无 NUL，再暂存到现有同步 artifacts。工具结果只向模型返回安全元数据；renderer 只接正常元数据/附件 id；`redact()` 保留可信生成器产出的 base64，防止编码被误改。
+- 测试：新增 `PezMax-Agent/tests/test_document_skill.py` 10 项（原生 ZIP/OOXML 重新打开、A4/16:9、字体/主题色/表格、PPTX 拆分/备注、MD front matter/公式/转义、XLSX 冻结/筛选/公式注入、无效规格、文件名、脱敏、fake model 工具调用/安全错误）；Python Agent 全部 **70** 项通过；桌面 `assistant-service/assistant-process/dlc-service` **20** 项通过；Librarian 包 **9** 项通过。
+- 真实 lab Electron 验收（临时 raw Desktop + 已登录临时模型配置）：新会话请求生成学术 PPTX，模型实际调用 `create_document`，界面生成“PPTX / 离散数学期末复习 / 离散数学期末复习.pptx · 41.7 KB / 保存到本机”卡片，回合终态 idle、无异常。持久附件 `art_5f749dbd09b918390ed7d041568863f2` 为 **42,689 字节**，SHA-256 `47bd4ff911e44e14997fd6522dc19e4306f268d4cd340f706a865095f389a832`，独立下载后与生成结果一致，python-pptx 重新打开：4 页（封面+三节）、13.333×7.5in、标题/副题/作者日期、欧拉图页原生表格（`1F365C` 表头/白字）、要点、提示框、讲者备注、页眉页脚/页码均存在。重启 Electron 后卡片和附件仍显示。
+- 发布签名包 `study-assistant 0.2.9`：1,936,994 bytes，SHA-256 `eda6b7d71d433639b716cd3f7cd1aaca3f3d41350bf0d594df00f9c31fc5e614`；实测 profile 已安装/启用该版本，嵌入 iframe，工作树 dlc-center（raw lab build 已重建）。
+- **未完成人工路径**：本轮未通过原生保存对话框选择路径并确认文档落盘；卡片“保存到本机”使用既有 `saveArtifact` 宿主能力（对话框标题改为“保存生成文档”）。DOCX/XLSX/MD 做了生成器/结构安全测试，未逐一发真实模型调用；打包版单独人工验收仍未做。

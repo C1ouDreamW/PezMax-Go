@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import {
   buildHistory, buildQuestion, extractMemoryContext, isAllowedSyncRequest, isSafeHttpUrl,
-  loadOrCreateDeviceId, makeRequestId, memoryEditorText, normalizeSources,
+  loadOrCreateDeviceId, makeRequestId, memoryEditorText, normalizeGeneratedDocuments, normalizeSources,
   normalizeAssistantResult, titleFromRequest, turnActionPath, validateMemoryJson
 } from './src/lib/core.mjs'
 import { callAssistant, callSync, unwrapHostResult } from './src/lib/host.mjs'
@@ -92,6 +92,31 @@ test('JSON memory editor rejects unknown fields and invalid timestamps without s
   assert.equal(memoryEditorText({ major: 'x', grade: { value: '大一', asOfTerm: '2025春' }, courses: [], preferences: [] }).includes('apiKey'), false)
 })
 
+test('generated documents are metadata-only for the renderer and strict about approved formats', () => {
+  const art = `art_${'a'.repeat(32)}`
+  const md = {
+    format: 'md', title: '复习笔记', filename: '复习笔记.md', size: 120,
+    mediaType: 'text/markdown', attachmentId: art
+  }
+  assert.deepEqual(normalizeGeneratedDocuments([md]), [{
+    skill: 'academic-documents', theme: 'academic-clear', format: 'md', title: '复习笔记',
+    filename: '复习笔记.md', size: 120, mediaType: 'text/markdown', attachmentId: art
+  }])
+  const rejected = normalizeGeneratedDocuments([
+    { ...md, filename: '../evil.md' }, { ...md, filename: 'evil.exe' }, { ...md, size: 9e9 },
+    { ...md, mediaType: 'text/html' }, { ...md, format: 'exe' }, { ...md, attachmentId: 'javascript:1' },
+    { ...md, format: 'pptx', filename: 'deck.md', mediaType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }
+  ])
+  assert.deepEqual(rejected, [])
+  const failed = normalizeGeneratedDocuments([{ ...md, attachmentId: '', error: '文档已生成，但本机暂存同步失败，请稍后重试' }])
+  assert.equal(failed[0].error, '文档已生成，但本机暂存同步失败，请稍后重试')
+  assert.equal(normalizeGeneratedDocuments([{ ...md, attachmentId: '', error: 'x'.repeat(500) }])[0].error.length, 180)
+  const normalized = normalizeAssistantResult({ content: '已生成', documents: [md, { format: 'exe' }], sources: [] })
+  assert.equal(normalized.documents.length, 1)
+  assert.equal(normalized.documents[0].attachmentId, art)
+  assert.equal('base64' in normalized.documents[0], false)
+})
+
 test('built package is one self-contained signed-DLC HTML file with no direct network access', () => {
   const out = join(root, 'dist', 'study-assistant.html')
   if (!existsSync(out)) return
@@ -108,6 +133,7 @@ test('built package is one self-contained signed-DLC HTML file with no direct ne
   assert.ok(html.includes('保存会话') && html.includes('重新生成本轮回答') && html.includes('修改这条消息'))
   assert.ok(html.includes('message-action') && html.includes('edit-textarea') && html.includes('edit-send'))
   assert.ok(html.includes('session-menu') && html.includes('session-rename'))
+  assert.ok(html.includes('document-card') && html.includes('保存到本机') && html.includes('academic-documents'))
   assert.ok(!html.includes('本版仅手动管理记忆') && !html.includes('记忆启用') && !html.includes('打开记忆'))
   assert.ok(!html.includes('保存 study-answer') && !html.includes('回答附件'))
 })
