@@ -169,6 +169,32 @@ function document(value) {
     }
 }
 
+// Local RAG returns only citations that survived inspect_knowledge. Validate
+// their public metadata again so the renderer receives a fixed, non-secret
+// source list rather than the model's or store's extra fields.
+export function normalizeKnowledgeSources(value) {
+    if (value === undefined) return []
+    if (!Array.isArray(value) || value.length > 8) fail()
+    return value.map((source) => {
+        if (
+            !source ||
+            source.kind !== 'knowledge' ||
+            typeof source.id !== 'string' ||
+            !/^s[1-9]\d?$/.test(source.id) ||
+            typeof source.title !== 'string' ||
+            !source.title.trim() ||
+            source.title.length > 300
+        )
+            fail()
+        const result = { id: source.id, kind: 'knowledge', title: source.title, documentId: id(source.documentId) }
+        if (source.location !== undefined) {
+            if (!Number.isInteger(source.location) || source.location < 0 || source.location > 100000) fail()
+            result.location = source.location
+        }
+        return result
+    })
+}
+
 export function normalizeKnowledgeResult(value, request) {
     if (!value || typeof value !== 'object') fail()
     const coverage = {}
@@ -312,6 +338,7 @@ export function normalizeKnowledgeResult(value, request) {
         return { text: answer.text, citations }
     })
     result.content = value.content
+    if (request.action === 'ask') result.sources = normalizeKnowledgeSources(value.sources)
     return result
 }
 

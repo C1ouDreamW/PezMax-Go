@@ -25,7 +25,7 @@ let packageVersion = ''
 let disposed = false
 let stopProgress = () => {}
 const allowedMethods = new Set([
-  'context', 'sync', 'assistant', 'uploadAnswerArtifact', 'saveArtifact', 'openExternal', 'openResource'
+  'context', 'sync', 'assistant', 'knowledge', 'uploadAnswerArtifact', 'saveArtifact', 'openExternal', 'openResource'
 ])
 
 function post(message) {

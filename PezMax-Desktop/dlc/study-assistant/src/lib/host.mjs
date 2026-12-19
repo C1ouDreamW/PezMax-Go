@@ -72,6 +72,10 @@ export function requireHost() {
       if (!ASSISTANT_ACTIONS.includes(action)) throw new Error('不支持的助手操作')
       return send('assistant', { action, payload })
     },
+    knowledge: (action, payload) => {
+      if (!['list', 'import', 'delete', 'search', 'ask'].includes(action)) throw new Error('不支持的本机资料操作')
+      return send('knowledge', { action, payload })
+    },
     onAssistantProgress: callback => {
       progressListeners.add(callback)
       return () => progressListeners.delete(callback)
@@ -106,6 +110,12 @@ export async function callAssistant(host, action, payload) {
   if (!host || typeof host.assistant !== 'function') throw new Error('DLC 宿主桥不可用')
   if (!ASSISTANT_ACTIONS.includes(action)) throw new Error('不支持的助手操作')
   return unwrapHostResult(await host.assistant(action, payload))
+}
+
+export async function callKnowledge(host, action, payload = {}) {
+  if (!host || typeof host.knowledge !== 'function') throw new Error('DLC 宿主桥不可用')
+  if (!['list', 'import', 'delete', 'search', 'ask'].includes(action)) throw new Error('不支持的本机资料操作')
+  return unwrapHostResult(await host.knowledge(action, payload))
 }
 
 export async function callHostMethod(host, name, ...args) {

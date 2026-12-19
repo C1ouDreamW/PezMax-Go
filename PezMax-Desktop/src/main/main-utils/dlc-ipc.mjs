@@ -154,6 +154,7 @@ export function registerDlcIpc({
     if (action === 'save') return service.save(scope, payload)
     if (action === 'clear') return service.clear(scope)
     if (action === 'cancel') return service.cancel(payload?.requestId, owner)
+    if (action === 'knowledge') return knowledgeCall(service, scope, payload, owner)
     if (action === 'run') {
       const input = { ...(payload || {}), platformToken: ctx.token }
       return service.run(scope, input, owner, event => {
@@ -164,6 +165,21 @@ export function registerDlcIpc({
       })
     }
     throw new Error('不支持的助手操作')
+  }
+  function forwardProgress(event, requestId) {
+    const win = mainWindow()
+    if (!win || win.isDestroyed()) return
+    try { win.webContents.send('dlc:assistant-progress', { ...event, requestId }) } catch { /* window closed */ }
+  }
+  function knowledgeCall(service, scope, payload, owner) {
+    if (!service.runLocalRag || !payload || typeof payload !== 'object') throw new Error('不支持的本机资料操作')
+    if (typeof payload.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(payload.requestId)) {
+      throw new Error('请求标识无效')
+    }
+    const input = payload
+    return service.runLocalRag(scope, input, owner, event => {
+      forwardProgress({ ...event, requestId: input.requestId }, input.requestId)
+    })
   }
 
   async function uploadAnswerArtifact(ctx, payload) {
@@ -273,8 +289,15 @@ export function registerDlcIpc({
         case 'sync':
           return success(await syncFetch(ctx, String(args?.method || '').toUpperCase(), args?.path, args?.body))
         case 'assistant': {
-          if (!['config', 'save', 'clear', 'run', 'cancel'].includes(args?.action)) throw new Error('不支持的助手操作')
+          if (!['config', 'save', 'clear', 'run', 'cancel', 'knowledge'].includes(args?.action)) throw new Error('不支持的助手操作')
           return success(await assistantCall(ctx, args.action, args?.payload))
+        }
+        case 'knowledge': {
+          if (!['list', 'import', 'delete', 'search', 'ask'].includes(args?.action)) throw new Error('不支持的本机资料操作')
+          const service = getAssistantService?.()
+          if (!service) throw new Error('助手模块尚未就绪，请稍后重试')
+          const scope = assistantScope({ server: catalogBaseUrl, userId: ctx.userId })
+          return success(await knowledgeCall(service, scope, { ...(args?.payload || {}), action: args.action }, ctx.owner))
         }
         case 'uploadAnswerArtifact':
           return success(await uploadAnswerArtifact(ctx, args))
