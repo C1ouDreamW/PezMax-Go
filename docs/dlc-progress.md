@@ -54,3 +54,9 @@
 - 仍未人工完成：原生保存对话框选择任意路径并验证文档落盘（读取/重写/会话保存对话框曾打开；最终文档保存复用 `saveArtifact`）；独立打包安装包的 UI 冒烟；所有四个文档格式逐一真实模型验收。
 - 生成的文档卡片历史持久化依赖现有同步 artifact；内存中只有元数据/附件 id，不把二进制传给模型或 iframe。
 - 旧 DSH `subject-manager` 已无可用入口；任何历史文档/迁移测试里出现相关名称仅作归档或负向断言。
+
+## 5. 推送与 PR（2026-12-19）
+
+- PR **#24** `feat/assistant-dlc` → `main`：学习助手底层、同步后端与移除旧科目 Skill：<https://github.com/PezMax/PezMax-Go/pull/24>
+- PR **#25** `feat/dlc-center` → `feat/assistant-dlc`（stacked）：最终 Librarian DLC、流式/RAG/会话、固定学术文档 skill 与本交付文档：<https://github.com/PezMax/PezMax-Go/pull/25>
+- 仓库核实：GitHub 上 `PezMax/PezMax-Desktop` 与 `PezMax/PezMax-Agent` 为只读旧独立仓（Desktop README 明示已停止维护），只有 `PezMax/PezMax-Go` 为可写活动仓；因此两条交付线以同一仓的两个 stacked PR 提交，未直接改 main、未合 PR、未触碰生产环境。
