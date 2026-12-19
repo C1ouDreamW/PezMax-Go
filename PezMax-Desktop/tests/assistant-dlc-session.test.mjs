@@ -4,6 +4,7 @@ import { isReactive, reactive, watch } from 'vue'
 import {
     createDlcSession,
     groupConversations,
+    normalizeSubjectName,
     workspaceSuggestions
 } from '../src/renderer/utils/assistant-dlc-session.mjs'
 import { assistantLocales, assistantTranslator } from '../src/renderer/utils/assistant-dlc-i18n.mjs'
@@ -182,6 +183,7 @@ test('event cursor refuses regression and model key never enters public state', 
 test('first use opens model settings; real course names drive groups and suggestions', async () => {
     const request = api()
     request.getModel = async () => ({ model: '', baseUrl: '', hasApiKey: false })
+    request.list = async () => ({ rows: [] })
     request.getProfile = async () => ({
         ...profile,
         subjects: ['计算机视觉', '矩阵论', '计算机视觉']
@@ -189,13 +191,14 @@ test('first use opens model settings; real course names drive groups and suggest
     const session = createDlcSession({ request })
     await session.initialize()
     assert.equal(session.state.modelOpen, true)
+    assert.equal(session.state.workspace, 'global', 'no subject is chosen automatically')
     assert.deepEqual(workspaceSuggestions(session.state.profile), ['计算机视觉', '矩阵论'])
     assert.deepEqual(
         groupConversations(
             [{ ...conversation }, { ...conversation, id: 'g', workspace: 'global' }],
             session.state.profile
         ).map((item) => item.workspace),
-        ['global', '计算机视觉']
+        ['global', '计算机视觉', '矩阵论']
     )
     assert.deepEqual(
         Object.keys(assistantLocales.en).sort(),
@@ -205,6 +208,129 @@ test('first use opens model settings; real course names drive groups and suggest
         assistantTranslator('en')('subjectFind', { subject: 'Computer Vision' }),
         'Find approved resources for Computer Vision'
     )
+    assert.equal(assistantTranslator('zh')('global'), '默认工作区')
+    assert.equal(assistantTranslator('zh')('aiDisclaimer'), '内容由AI生成，可能会出错')
+    assert.equal(assistantTranslator('en')('aiDisclaimer'), 'AI-generated content may be inaccurate.')
+    session.dispose()
+})
+
+test('new chats stay in the default workspace until a subject folder is chosen', async () => {
+    const created = []
+    const request = api()
+    request.list = async () => ({ rows: created.map((item) => ({ ...item })) })
+    request.create = async (input) => {
+        const row = { ...conversation, id: `conv_${created.length + 1}`, workspace: input.workspace, version: 1 }
+        created.push(row)
+        return { ...row }
+    }
+    request.get = async (id) => ({ ...created.find((item) => item.id === id) })
+    request.events = async (_id, after = 0) => ({ events: [], nextAfter: after })
+    const session = createDlcSession({ request })
+    await session.initialize()
+    assert.equal(session.state.workspace, 'global')
+    assert.deepEqual(
+        groupConversations(session.state.conversations, session.state.profile).map((group) => group.workspace),
+        ['global', '计算机视觉']
+    )
+    await session.newConversation()
+    assert.equal(created[0].workspace, 'global')
+    assert.equal(session.state.selected.workspace, 'global')
+
+    session.chooseWorkspace('计算机视觉')
+    assert.equal(session.state.selected, null, 'choosing a folder opens a fresh context')
+    assert.equal(session.state.workspace, '计算机视觉')
+    await session.newConversation()
+    assert.equal(created[1].workspace, '计算机视觉')
+    assert.equal(session.state.selected.workspace, '计算机视觉')
+    session.dispose()
+})
+
+test('subject folders create, rename and delete while preserving profile fields and moving chats', async () => {
+    let revision = 1
+    let savedProfile = {
+        major: '计算机科学', grade: '本科', subjects: ['高等数学'], goal: '期末复习',
+        preferences: { language: 'zh' }, revision
+    }
+    const savedPayloads = []
+    const rows = [{ ...conversation, id: 'conv_math', title: '高数复习', workspace: '高等数学' }]
+    const request = {
+        ...api(),
+        getProfile: async () => ({ ...savedProfile, subjects: [...savedProfile.subjects] }),
+        list: async () => ({ rows: rows.map((item) => ({ ...item })) }),
+        get: async (id) => ({ ...rows.find((item) => item.id === id) }),
+        events: async (_id, after = 0) => ({ events: [], nextAfter: after }),
+        create: async (input) => {
+            const row = { ...conversation, id: 'conv_code', title: '程序设计问题', workspace: input.workspace, version: 1 }
+            rows.push(row)
+            return { ...row }
+        },
+        update: async (id, input) => {
+            const row = rows.find((item) => item.id === id)
+            Object.assign(row, { title: input.title, workspace: input.workspace, version: row.version + 1 })
+            return { ...row }
+        },
+        saveProfile: async (input) => {
+            savedPayloads.push(input)
+            revision += 1
+            savedProfile = { ...input, revision }
+            return { ...savedProfile, subjects: [...input.subjects], preferences: { ...input.preferences } }
+        }
+    }
+    const session = createDlcSession({ request })
+    await session.initialize()
+    assert.equal(session.state.selected.id, 'conv_math')
+
+    await session.createSubject(' 程序设计 ')
+    assert.deepEqual(session.state.profile.subjects, ['高等数学', '程序设计'])
+    assert.equal(session.state.workspace, '程序设计')
+    assert.equal(session.state.selected, null)
+
+    await session.newConversation()
+    assert.equal(session.state.selected.id, 'conv_code')
+    assert.equal(session.state.selected.workspace, '程序设计')
+
+    await session.renameSubject('程序设计', '编程')
+    assert.equal(rows.find((item) => item.id === 'conv_code').workspace, '编程')
+    assert.equal(session.state.selected.workspace, '编程')
+    assert.equal(session.state.workspace, '编程')
+    assert.deepEqual(session.state.profile.subjects, ['高等数学', '编程'])
+
+    await session.deleteSubject('编程')
+    assert.equal(rows.find((item) => item.id === 'conv_code').workspace, 'global')
+    assert.equal(session.state.selected.workspace, 'global')
+    assert.equal(session.state.workspace, 'global')
+    assert.deepEqual(session.state.profile.subjects, ['高等数学'])
+
+    await session.select(rows.find((item) => item.id === 'conv_math'))
+    await session.renameSubject('高等数学', '高数')
+    assert.equal(rows.find((item) => item.id === 'conv_math').workspace, '高数')
+    assert.equal(session.state.workspace, '高数')
+    assert.equal(session.state.selected.workspace, '高数')
+    assert.equal(session.state.profile.major, '计算机科学')
+    assert.equal(session.state.profile.grade, '本科')
+    assert.equal(session.state.profile.goal, '期末复习')
+    assert.deepEqual(session.state.profile.preferences, { language: 'zh' })
+    assert.deepEqual(
+        groupConversations(session.state.conversations, session.state.profile).map((group) => [
+            group.workspace,
+            group.rows.map((item) => item.id)
+        ]),
+        [['global', ['conv_code']], ['高数', ['conv_math']]]
+    )
+    assert.equal(savedPayloads.every((payload) => payload.major === '计算机科学' && payload.grade === '本科'), true)
+
+    await assert.rejects(session.createSubject('   '), (error) => error.code === 'ASSISTANT_SUBJECT_REQUIRED')
+    await assert.rejects(session.createSubject('默认工作区'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
+    await assert.rejects(session.createSubject('default workspace'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
+    await assert.rejects(session.createSubject('高数'), (error) => error.code === 'ASSISTANT_SUBJECT_DUPLICATE')
+    await assert.rejects(session.createSubject('a\u0000b'), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
+    assert.equal(normalizeSubjectName('高等数学'), '高等数学')
+    await assert.rejects(session.renameSubject('global', '其他'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
+    await assert.rejects(session.deleteSubject('global'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
+    await assert.rejects(session.renameSubject('不存在的科目', '其他'), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
+    assert.throws(() => normalizeSubjectName('课'.repeat(65)), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
+    session.state.profile.subjects = Array.from({ length: 12 }, (_, index) => `科目${index + 1}`)
+    await assert.rejects(session.createSubject('新科目'), (error) => error.code === 'ASSISTANT_SUBJECT_LIMIT')
     session.dispose()
 })
 

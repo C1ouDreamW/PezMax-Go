@@ -5,13 +5,18 @@ import { reactive } from 'vue'
 
 test('first mount opens model configuration, then guides a real course profile and welcome', async () => {
     const calls = []
+    let savedProfile = { major: '', grade: '', subjects: [], goal: '', preferences: {} }
     const api = {
         capabilities: async () => { calls.push('capabilities'); return { enabled: true, features: { documents: false } } },
         getProfile: async () => { calls.push('profile'); return { major: '', grade: '', subjects: [], goal: '', preferences: {} } },
         getModel: async () => { calls.push('model'); return { model: '', baseUrl: '', hasApiKey: false, remember: false } },
         list: async () => { calls.push('list'); return { rows: [] } },
         saveModel: async input => ({ baseUrl: input.baseUrl, model: input.model, hasApiKey: true, remember: false }),
-        saveProfile: async input => ({ ...input, revision: 1 }),
+        saveProfile: async input => {
+            calls.push('saveProfile')
+            savedProfile = { ...input, revision: (savedProfile.revision || 0) + 1 }
+            return structuredClone(savedProfile)
+        },
         get: async () => { throw new Error('empty welcome must not select a conversation') },
         events: async () => { throw new Error('empty welcome must not load thread events') }
     }
@@ -33,9 +38,79 @@ test('first mount opens model configuration, then guides a real course profile a
         await flush()
         assert.equal(bindings.state.profileOpen, false)
         assert.equal(bindings.userStore.nickName, 'Xiaoyu')
-        assert.ok(bindings.greeting.value.length > 0)
+        assert.equal(bindings.state.workspace, 'global', 'saving a profile must not redirect new chats into a subject')
+        assert.equal(bindings.welcomeTitle.value, '今天想学点什么？')
+        assert.equal(bindings.workspaceLabel('global'), '默认工作区')
+        assert.deepEqual(bindings.groups.value.map(group => group.workspace), ['global', '高等数学'])
+        assert.equal(bindings.t('aiDisclaimer'), '内容由AI生成，可能会出错')
+        bindings.chooseWorkspace('高等数学')
+        await flush()
         assert.equal(bindings.state.workspace, '高等数学')
+        assert.equal(bindings.welcomeTitle.value, '想在高等数学里学点什么？')
         assert.ok(bindings.suggestions.value.every(suggestion => suggestion.text.includes('高等数学')))
+    } finally {
+        application.dispose()
+    }
+})
+
+test('subject folders are created, renamed and removed through the real component handlers', async () => {
+    const calls = []
+    let savedProfile = {
+        major: '软件工程', grade: '本科', subjects: ['高等数学'], goal: '', preferences: {}, revision: 1
+    }
+    const api = {
+        capabilities: async () => ({ enabled: true, features: { documents: false } }),
+        getProfile: async () => structuredClone(savedProfile),
+        getModel: async () => ({ baseUrl: 'https://model.invalid/v1', model: 'fixture-model', hasApiKey: true, remember: false }),
+        list: async () => ({ rows: [] }),
+        get: async () => { throw new Error('no conversations in this fixture') },
+        events: async () => { throw new Error('no conversations in this fixture') },
+        create: async () => { throw new Error('not used') },
+        update: async () => { throw new Error('not used') },
+        saveProfile: async input => {
+            calls.push(input.subjects)
+            savedProfile = { ...input, revision: savedProfile.revision + 1 }
+            return structuredClone(savedProfile)
+        }
+    }
+    const application = await mountAssistant('StudyAssistant', { active: true, enabled: true }, {
+        '@/store/modules/user': { default: () => ({ id: 7, token: 'fixture-session', nickName: 'Xiaoyu' }) }
+    }, { api })
+    try {
+        const { bindings, flush } = application
+        assert.deepEqual(bindings.groups.value.map(group => group.workspace), ['global', '高等数学'])
+        bindings.openCreateSubject()
+        bindings.subjectEditor.name = '  程序设计 '
+        await bindings.saveSubject()
+        await flush()
+        assert.equal(bindings.subjectEditor.open, false)
+        assert.deepEqual(bindings.state.profile.subjects, ['高等数学', '程序设计'])
+        assert.equal(bindings.state.workspace, '程序设计')
+        assert.equal(bindings.welcomeTitle.value, '想在程序设计里学点什么？')
+
+        bindings.openCreateSubject()
+        bindings.subjectEditor.name = '高等数学'
+        await bindings.saveSubject()
+        assert.equal(bindings.subjectEditor.open, true)
+        assert.equal(bindings.subjectEditor.error, '这个科目已经存在。')
+        bindings.closeSubjectEditor()
+
+        bindings.openRenameSubject('程序设计')
+        bindings.subjectEditor.name = '编程'
+        await bindings.saveSubject()
+        await flush()
+        assert.deepEqual(bindings.state.profile.subjects, ['高等数学', '编程'])
+        assert.equal(bindings.state.workspace, '编程')
+
+        bindings.askDeleteSubject('编程')
+        assert.equal(bindings.deleteTarget.value, '编程')
+        await bindings.confirmDeleteSubject()
+        await flush()
+        assert.equal(bindings.deleteTarget.value, '')
+        assert.deepEqual(bindings.state.profile.subjects, ['高等数学'])
+        assert.equal(bindings.state.workspace, 'global')
+        assert.deepEqual(bindings.groups.value.map(group => group.workspace), ['global', '高等数学'])
+        assert.deepEqual(calls, [['高等数学', '程序设计'], ['高等数学', '编程'], ['高等数学']])
     } finally {
         application.dispose()
     }

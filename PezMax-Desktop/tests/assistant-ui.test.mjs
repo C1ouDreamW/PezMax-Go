@@ -71,7 +71,8 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
         'StopOutlined',
         'ProfileOutlined', 'ReadOutlined', 'MessageOutlined', 'UserOutlined',
         'MenuFoldOutlined', 'MenuUnfoldOutlined', 'MoreOutlined', 'EditOutlined',
-        'CheckCircleOutlined', 'InfoCircleOutlined', 'SendOutlined'
+        'CheckCircleOutlined', 'InfoCircleOutlined', 'SendOutlined',
+        'DownOutlined', 'FolderOutlined', 'RightOutlined'
     ]
     const exports = {
         vue: Vue,
