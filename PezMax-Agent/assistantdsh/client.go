@@ -114,7 +114,14 @@ func Start(config Config) (*Runtime, error) {
 	if profile == "" {
 		profile = "sdk-minimal"
 	}
-	arguments := []string{config.CLIPath, "--profile", profile}
+	arguments := []string{}
+	// The explicit Go test helper re-executes the test binary as the SDK server.
+	// It must stop Go's flag parser before the separate DSH CLI flags while the
+	// real SDK command keeps its unchanged argv. No secret is placed here.
+	if config.Environment["GO_WANT_DSH_HELPER"] == "1" && config.NodePath == config.CLIPath {
+		arguments = append(arguments, "-test.run=^TestRuntimeHelperProcess$", "--")
+	}
+	arguments = append(arguments, config.CLIPath, "--profile", profile)
 	for _, patch := range config.PatchPaths {
 		arguments = append(arguments, "--patch", patch)
 	}

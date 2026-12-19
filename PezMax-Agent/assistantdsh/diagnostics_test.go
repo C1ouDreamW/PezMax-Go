@@ -44,4 +44,7 @@ func TestMissingArtifactOnlyDisclosesPublicPackageIdentifier(t *testing.T) {
 	if got := diagnosticClass("Cannot find module '/private/owner/better_sqlite3.node'"); got != "sqlite_native_artifact_missing" {
 		t.Fatalf("native SQLite class must not include a private path: %s", got)
 	}
+	if got := diagnosticClass("Cannot find module '/private/owner/package.json'"); got != "missing_program_asset:package.json" {
+		t.Fatalf("program asset basename should remain without the private directory: %s", got)
+	}
 }
