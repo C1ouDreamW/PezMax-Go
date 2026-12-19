@@ -279,3 +279,26 @@ test('search result failure maps to organize error, and batch helper correlates 
   assert.equal(serialized.includes('hidden'), false);
   assert.equal(serialized.includes('资源目录暂不可用'), false);
 });
+
+test('redactText masks credential assignments in JSON, quoted keys and plain text', () => {
+  const fixtures = [
+    '{"api_key":"literal-json-key-7314"}',
+    '{"password":"literal-json-password-8270"}',
+    "{'token':'literal-single-quoted-token-5291'}",
+    '{"nested":{"secret":"literal-nested-secret-2203"}}',
+    'apiKey = literal-unquoted-key-5416',
+    '{"authorization":"literal-authorization-value-6048"}',
+  ];
+  const scrubbed = redactText(fixtures.join('\n'));
+  for (const secret of [
+    'literal-json-key-7314', 'literal-json-password-8270', 'literal-single-quoted-token-5291',
+    'literal-nested-secret-2203', 'literal-unquoted-key-5416', 'literal-authorization-value-6048',
+  ]) {
+    assert.equal(scrubbed.includes(secret), false, `projection leaked credential: ${secret}`);
+  }
+  assert.ok(scrubbed.includes('[redacted]'));
+  // Preserve ordinary text and key names: this is sanitization, not loss of
+  // every legitimate mention of credentials in prose or a JSON document.
+  assert.ok(scrubbed.includes('api_key'));
+  assert.ok(redactText('普通文本 /subject-manager').includes('/subject-manager'));
+});

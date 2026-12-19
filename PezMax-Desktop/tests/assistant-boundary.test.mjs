@@ -205,7 +205,7 @@ test('synthetic DOM copy actions only copy public message text and ignore hidden
     }
 })
 
-test('offline reproducer: late saveProfile/saveModel after dispose rehydrates old owner state (expected guard is a no-op)', async () => {
+test('late saveProfile/saveModel responses after dispose cannot rehydrate an old owner', async () => {
     const pendingProfile = delayed()
     const pendingModel = delayed()
     const request = {
@@ -232,13 +232,13 @@ test('offline reproducer: late saveProfile/saveModel after dispose rehydrates ol
     await savingProfile
     await savingModel
 
-    // Reproduces current assistant-dlc-session.mjs behavior after logout/account
-    // switch. Expected behavior is an epoch-guarded no-op (shown by the helper
-    // below); production fix belongs to the frontend owner worker.
+    // A disposed session must remain cleared even if the old API promises settle
+    // later. The original backend response cannot be cancelled, but its owner
+    // and view epochs make it harmless to discard.
     assert.equal(session.state.ready, false)
-    assert.equal(session.state.profile.major, '旧账号迟到专业')
-    assert.deepEqual(session.state.profile.subjects, ['旧账号迟到科目'])
-    assert.equal(session.state.model.model, '旧账号迟到模型')
+    assert.equal(session.state.profile.major, '')
+    assert.deepEqual(session.state.profile.subjects, [])
+    assert.equal(session.state.model.model, '')
 
     function applyOnlyIfCurrent(ownerEpoch, currentEpoch, apply) {
         if (ownerEpoch !== currentEpoch) return false
@@ -274,14 +274,35 @@ function subjectFixture({ gateProfileSave } = {}) {
             if (gateProfileSave) await slow.promise
             profile = { ...input, revision: profile.revision + 1 }
             return { ...profile, subjects: [...input.subjects], preferences: { ...input.preferences } }
+        },
+        manageSubjects: async input => {
+            const mutations = []
+            if (input.action === 'rename') {
+                profile = { ...profile, subjects: profile.subjects.map(name => name === input.name ? input.newName : name), revision: profile.revision + 1 }
+                for (const row of rows) if (row.workspace === input.name) row.workspace = input.newName
+                mutations.push({ kind: 'rename', name: input.newName })
+            }
+            if (input.action === 'delete') {
+                profile = { ...profile, subjects: profile.subjects.filter(name => name !== input.name), revision: profile.revision + 1 }
+                for (const row of rows) if (row.workspace === input.name) row.workspace = 'global'
+                mutations.push({ kind: 'deleteMovedTo', workspace: 'global' })
+            }
+            return {
+                profile: { ...profile, subjects: [...profile.subjects] },
+                workspace: input.action === 'rename' ? input.newName : 'global',
+                conversations: rows.map(row => ({ ...row })),
+                changed: input.name,
+                movedConversations: mutations.length
+            }
         }
     }
     return { request, rows, slow, getProfile: () => profile }
 }
 
-test('offline reproducer: concurrent subject rename/delete loses one profile mutation; a separated serialization helper preserves both', async () => {
-    // Current production composition reads profile/conversations before each
-    // request, so concurrent rename/delete operations overwrite each other.
+test('unified subject actions serialize mutations server-side and cannot lose another mutation', async () => {
+    // The manage endpoint is both single-flight and atomic in this fixture.
+    // The client must apply the authoritative response rather than construct
+    // profile/conversations from two independent requests.
     const concurrent = subjectFixture({ gateProfileSave: true })
     const session = createDlcSession({ request: concurrent.request })
     await session.initialize()
@@ -289,8 +310,9 @@ test('offline reproducer: concurrent subject rename/delete loses one profile mut
     const deleting = session.deleteSubject('B')
     concurrent.slow.resolve()
     await Promise.all([renaming, deleting])
-    assert.deepEqual(concurrent.getProfile().subjects, ['A2', 'B'],
-        'reproducer: delete of B was overwritten by the stale rename profile snapshot')
+    assert.deepEqual(concurrent.getProfile().subjects, ['A2'],
+        'both subject mutations survive the unified manage endpoint')
+    assert.deepEqual(session.state.conversations.map(row => [row.id, row.workspace]), [['c1', 'A2']])
     assert.equal(session.state.workspace, 'A2')
     session.dispose()
 
@@ -315,4 +337,44 @@ test('offline reproducer: concurrent subject rename/delete loses one profile mut
     assert.deepEqual(serializedSession.state.conversations.map(row => [row.id, row.workspace]), [['c1', 'A2']])
     assert.equal(serializedSession.state.workspace, 'A2')
     serializedSession.dispose()
+})
+
+test('late conversation update/archive and list responses after dispose cannot restore old state', async () => {
+    const editing = delayed()
+    const archiving = delayed()
+    const listing = delayed()
+    let firstList = true
+    const conversation = {
+        id: 'old-conversation', title: '旧会话', workspace: 'A', state: 'idle', version: 1, generation: 0, lastSeq: 0
+    }
+    const request = {
+        capabilities: async () => ({ enabled: true }),
+        getProfile: async () => ({ major: '甲专业', grade: '本科', subjects: ['A'], preferences: {} }),
+        getModel: async () => ({ model: 'm', baseUrl: 'https://model.invalid/v1', hasApiKey: true, remember: false }),
+        list: async () => {
+            if (firstList) { firstList = false; return { rows: [] } }
+            return listing.promise
+        },
+        get: async id => ({ ...conversation, id }),
+        events: async () => ({ events: [], nextAfter: 0 }),
+        update: async () => editing.promise,
+        archive: async () => archiving.promise,
+    }
+    const session = createDlcSession({ request })
+    await session.initialize()
+    await session.select(conversation)
+    const pendingUpdate = session.update(conversation, 'B', '不应回填的旧标题')
+    const pendingArchive = session.archive(conversation)
+    const pendingList = session.refreshConversations()
+    session.dispose()
+    editing.resolve({ ...conversation, workspace: 'B', title: '不应回填的旧标题', version: 2 })
+    archiving.resolve({ ...conversation, state: 'archived' })
+    listing.resolve({ rows: [{ ...conversation, title: '不应回填的旧标题', version: 3 }] })
+    await Promise.all([pendingUpdate, pendingArchive, pendingList])
+    assert.equal(session.state.ready, false)
+    assert.equal(session.state.selected, null)
+    assert.deepEqual(session.state.events, [])
+    assert.deepEqual(session.state.conversations, [])
+    assert.equal(session.state.workspace, 'global')
+    assert.equal(session.state.nextAfter, 0)
 })

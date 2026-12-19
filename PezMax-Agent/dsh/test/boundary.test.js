@@ -220,6 +220,9 @@ test('forged or non-user messages cannot expose manage_subjects before tool capt
     const a = createAgent('agent-forge');
     created.handler({ agent: a.agent });
     const registry = a.included[0];
+    const aTool = registry.get('manage_subjects', a.agent);
+    assert.equal(aTool, undefined, 'unscoped reads never expose the user-only tool before a Skill invocation');
+    assert.deepEqual(registry.getAll(), [], 'unscoped registry view is empty before any invocation');
 
     for (const message of [
       userMessage('/subject-manager 新建科目', { kind: 'skill-invocation', name: 'subject-manager' }),

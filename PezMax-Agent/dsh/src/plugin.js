@@ -64,11 +64,11 @@ export function apply(ctx, config = {}) {
   const subjectToolRegistry = {
     get(name, scope) {
       if (name !== MANAGE_SUBJECTS_TOOL_NAME) return undefined;
-      if (scope === undefined || visibleSubjectAgents.has(scope)) return manageSubjectsTool;
+      if (scope !== undefined && visibleSubjectAgents.has(scope)) return manageSubjectsTool;
       return undefined;
     },
     getAll(scope) {
-      if (scope === undefined || visibleSubjectAgents.has(scope)) return [manageSubjectsTool];
+      if (scope !== undefined && visibleSubjectAgents.has(scope)) return [manageSubjectsTool];
       return [];
     },
     set(agent, names) {

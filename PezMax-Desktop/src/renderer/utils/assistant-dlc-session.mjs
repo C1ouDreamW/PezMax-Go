@@ -204,8 +204,9 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         }
     }
     async function refreshConversations(snapshot = epoch) {
+        const life = accountEpoch
         const result = await request.list()
-        if (snapshot !== epoch || disposed) return
+        if (disposed || life !== accountEpoch || snapshot !== epoch) return
         state.conversations = result.rows || []
         if (state.selected) {
             const latest = state.conversations.find((item) => item.id === state.selected.id)
@@ -347,8 +348,11 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         }
     }
     async function saveProfile(profile) {
+        const life = accountEpoch
+        const local = epoch
         const subjects = [...(profile.subjects || [])]
         const saved = await request.saveProfile(profileInput(profile, subjects))
+        if (disposed || life !== accountEpoch || local !== epoch) return state.profile
         state.profile = storedProfile(saved)
         state.profileOpen = false
         const known = new Set([
@@ -359,19 +363,29 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         if (!state.workspace || !known.has(state.workspace)) state.workspace = DEFAULT_WORKSPACE
     }
     async function saveModel(model) {
-        state.model = await request.saveModel(model)
+        const life = accountEpoch
+        const local = epoch
+        const saved = await request.saveModel(model)
+        if (disposed || life !== accountEpoch || local !== epoch) return state.model
+        state.model = saved
         state.modelOpen = false
     }
     async function update(conversation, workspace, title) {
+        const life = accountEpoch
+        const local = epoch
         const changed = await request.update(conversation.id, {
             title: title ?? conversation.title,
             workspace
         })
+        if (disposed || life !== accountEpoch || local !== epoch) return
         if (state.selected?.id === changed.id) state.selected = { ...state.selected, ...changed }
-        await refreshConversations()
+        await refreshConversations(local)
     }
     async function archive(conversation) {
+        const life = accountEpoch
+        const local = epoch
         await request.archive(conversation.id)
+        if (disposed || life !== accountEpoch || local !== epoch) return
         if (state.selected?.id === conversation.id) {
             stopPolling()
             epoch++
@@ -381,7 +395,7 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
             state.events = []
             state.nextAfter = 0
         }
-        await refreshConversations()
+        await refreshConversations(local)
     }
     // Selecting a subject folder opens a fresh workspace context without
     // creating a server conversation until the user sends the first message.

@@ -31,8 +31,8 @@ export function redactText(value, secrets = []) {
   out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]');
   out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{6,}\b/g, '[redacted]');
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, '[redacted]');
-  out = out.replace(/\b(api[_-]?key|authorization|proxy-authorization|password|passwd|secret|token)\s*([:=])\s*["']?([^\s"',;}]+)/gi,
-    '$1$2[redacted]');
+  out = out.replace(/\b(api[_-]?key|authorization|proxy-authorization|password|passwd|secret|token)(["']?\s*[:=]\s*["']?)([^\s"',;}]+)/gi,
+    (_, key, separator) => `${key}${separator}[redacted]`);
   return out;
 }
 
