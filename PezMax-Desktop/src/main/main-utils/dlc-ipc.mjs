@@ -14,10 +14,15 @@ const SYNC_PATHS = [
   ['POST', new RegExp('^/v1/study/sessions$')],
   ['POST', new RegExp(`^/v1/study/sessions/${SYNC_ID}/turns$`)],
   ['POST', new RegExp(`^/v1/study/sessions/${SYNC_ID}/turns/${SYNC_ID}/(start|finish|stop)$`)],
+  ['POST', new RegExp(`^/v1/study/sessions/${SYNC_ID}/turns/${SYNC_ID}/rewrite$`)],
   ['POST', new RegExp(`^/v1/study/sessions/${SYNC_ID}/takeover$`)],
+  ['PATCH', new RegExp(`^/v1/study/sessions/${SYNC_ID}$`)],
+  ['DELETE', new RegExp(`^/v1/study/sessions/${SYNC_ID}$`)],
+  ['PUT', new RegExp('^/v1/study/sessions/order$')],
   ['POST', new RegExp('^/v1/study/memory/remember$')],
   ['PUT', new RegExp('^/v1/study/memory$')],
-  ['PUT', new RegExp('^/v1/study/memory/enabled$')]
+  ['PUT', new RegExp('^/v1/study/memory/enabled$')],
+  ['PUT', new RegExp('^/v1/study/memory/markdown$')]
 ]
 
 function safeError(error) {
@@ -56,13 +61,13 @@ export function isSafeExternalHttpUrl(value) {
 function safeFilename(raw, fallback = 'attachment.md') {
   let value = typeof raw === 'string' ? raw.replace(/[\\/]/g, '_') : ''
   value = value.split('').filter(char => char.charCodeAt(0) >= 0x20 && char !== '\x7f' &&
-    !'"\'<>|?*'.includes(char)).join('').trim().slice(0, 180)
+    !'"\'<>|?*:'.includes(char)).join('').trim().slice(0, 180)
   if (!value || value === '.' || value === '..') return fallback
   return value
 }
 
 export function registerDlcIpc({
-  ipcMain, app, protocol, dialog, shell, fsImpl = fs,
+  ipcMain, app, protocol, dialog, shell, clipboard, fsImpl = fs,
   getMainWindow, getAssistantService, catalogBaseUrl,
   serviceUrl, trustKeys, allowInsecureHttp
 }) {
@@ -319,6 +324,36 @@ export function registerDlcIpc({
           win.show()
           win.focus()
           return success({ opened: true })
+        }
+        case 'copyText': {
+          const text = args?.text
+          if (typeof text !== 'string' || !text || Buffer.byteLength(text, 'utf8') > 1024 * 1024) throw new Error('无法复制空内容或超大文本')
+          if (!clipboard || typeof clipboard.writeText !== 'function') throw new Error('无法访问本机剪贴板')
+          clipboard.writeText(text)
+          return success({ copied: true })
+        }
+        case 'saveSession': {
+          const content = args?.content
+          if (typeof content !== 'string' || !content.trim() || Buffer.byteLength(content, 'utf8') > 8 * 1024 * 1024) {
+            throw new Error('无法保存空会话或超大内容')
+          }
+          if (args?.title !== undefined && (typeof args.title !== 'string' || args.title.length > 300)) throw new Error('无法保存：会话标题无效')
+          let filename = safeFilename(args?.filename, 'session.md')
+          if (!/\.md$/i.test(filename)) filename += '.md'
+          const win = mainWindow()
+          if (!win) throw new Error('无法保存会话：主窗口不可用')
+          const result = await dialog.showSaveDialog(win, {
+            title: '保存会话',
+            defaultPath: filename,
+            filters: [{ name: 'Markdown', extensions: ['md'] }]
+          })
+          if (result.canceled || !result.filePath) return success({ saved: false })
+          try {
+            fsImpl.writeFileSync(result.filePath, content, 'utf8')
+          } catch {
+            throw new Error('无法写入所选位置，请选择有权限的文件夹后重试')
+          }
+          return success({ saved: true })
         }
         default:
           throw Object.assign(new Error('DLC 宿主桥操作无效'), { code: 'INVALID_INPUT', status: 400 })

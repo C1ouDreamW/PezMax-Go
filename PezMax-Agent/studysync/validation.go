@@ -25,6 +25,7 @@ const (
 	maxPreferenceValueBytes  = 2000
 	maxPreferenceScopeBytes  = 128
 	maxPreferenceSourceBytes = 500
+	maxMemoryMarkdownBytes   = 128 * 1024
 
 	maxSessionTitleBytes     = 200
 	maxTurnTextBytes         = 100000
@@ -36,6 +37,7 @@ const (
 	maxArtifactTitleBytes    = 200
 	maxArtifactFilenameBytes = 200
 	maxRequestBodyBytes      = 2 << 20
+	maxSessionsPerUser       = 5000
 )
 
 var (

@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, globalShortcut, dialog, net, safeStorage, session, protocol } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, globalShortcut, dialog, net, safeStorage, session, protocol, clipboard } from 'electron'
 import { join, dirname } from 'path'
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -344,7 +344,7 @@ app.whenReady().then(() => {
       : pathToFileURL(join(__dirname, '../renderer/index.html')).href
   })
   dlcBridge = registerDlcIpc({
-    ipcMain, app, protocol, dialog, shell, BrowserWindow,
+    ipcMain, app, protocol, dialog, shell, BrowserWindow, clipboard,
     getMainWindow: () => mainWindow,
     getAssistantService: () => assistantBridge?.service,
     catalogBaseUrl: __PEZMAX_CATALOG_BASE_URL__,

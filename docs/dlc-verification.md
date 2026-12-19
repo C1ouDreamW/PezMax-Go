@@ -44,3 +44,16 @@
 - SSE 已真实验收：`ChatCompletionsModel` 在 `on_text` 存在时对所有模型轮发 `stream:true`；解析真实上游 `data:` 增量并立即发 `{delta}`，工具调用按分片组装 `tool_calls`，缺 `[DONE]`/截断/非法分片拒绝；跨 chunk 的 API Key 替换后不泄漏。修改 `provider.py`/`graph.py` 后 Python 流测试 4 项、graph 5 项、CLI CLI round-trip 3 项通过并重建冻结 Agent。Electron 仍走 raw bridge (`dlc:assistant-progress` → iframe `progress` → `subscribeProgress`)，真实目录回答 DOM 在生成阶段观察到流式长度 104→118→140，结束后呈现最终 Markdown/LaTeX，无重复/伪造块。
 - 说明：本机 RAG 的模型输出是带精确引用的 JSON，必须完整生成并通过 `inspect_knowledge` 后才返回；当前只对最终文本核验后渲染并同步，不把未核验的原始 JSON 流到界面。平台目录路径和普通文本回答已真实 SSE 流式。
 - 测试：DLC 包 8 项通过（含标题与 self-contained/no-network/KaTeX 标记）；主进程 knowledge/assistant/dlc 22 项通过；Python 上述 12 项通过。仍未宣称：真实自动 remember、PDF/DOCX 自动生成、旧“新的学习会话”历史回填标题，以及 Saiku worker 成功（本机模型网关 503/过期导致工人 0 改动，最终由 lead 直接实现）。
+
+## Librarian 0.2.4：精简文案、隐性 Markdown 记忆、会话操作（2026-12-19 后续）
+
+- 发布签名包 `study-assistant 0.2.4`：1,939,181 bytes，SHA-256 `63d50c62c257187e437684ed5ed40e20f5d9af627e50d8027eb30f3b9ee3568a`。实验室 Go 同步容器升级为 `pezmax-studysync:lab-dlc-prefs-20261219`（实验目录替换重建，不动生产）。
+- 文案：`composer` 下只保留“内容由AI生成，可能会出错。”，长说明/欢迎长副标题已删；无头像。界面无“记忆”按钮与记忆管理模态，仅保留隐性 `memory/context` 注入。
+- 记忆存储：新增 Go `PUT /v1/study/memory/markdown`，Markdown 原文为权威，仅存 `memory.md`，`memory.json` 只保存元数据且不复制正文；任意自由 Markdown（≤128 KiB）可保存，修订冲突、超限、未知字段拒绝，休眠拒绝自动 remember，重启不重投影覆盖。旧的固定结构 API 保留为兼容；Librarian 0.2.4 已无显式管理入口。自动 remember 仍未接通，因此未来“自动记偏好”不在本次实测范围。
+- 会话操作 API：`PATCH /sessions/{sid}` 重命名、`DELETE /sessions/{sid}` 删除（活动回合须先停止）、`PUT /sessions/order` 保存拖动顺序；新会话头插，顺序重启后保留；不按科目分组。
+- 自动标题补强：Go 首条用户消息也会为默认标题/空标题会话派生≤28字符标题；`rewrite` 替换首轮时随修改文本更新标题。新会话请求由前端传入标题，后端兜底。
+- 消息操作：助手消息“复制 / 重写”；用户消息“复制 / 修改重发”。重写在最新已终态回合上替换为新 ready 回合（同 prompt），修改重发替换最新回合的用户文本与回答，旧消息不残留；更早消息修改重发由客户端创建新会话分支。客户端 `turnActionPath` 允许 `rewrite`。
+- Electron 实测：新建提问后自动标题、助手“重写”走完忙碌→新回答（同文本）、用户“修改重发”提示词改为“请只回复：修改重发成功…”后同一会话仅 1 条用户/1 条助手且回答正确、标题同步更新；助手与用户“复制”按钮显示“已复制”，系统剪贴板实际为“只回复：修改重发成功。不要调用工具。”。
+- 会话列表实测：右键出现“重命名/删除会话”；重命名为“复习计划·重命名验收”后顶部和侧栏同步，刷新 iframe 与重启 Electron 后保留；拖动第一项到第三位后顺序为 `[原第二项, 第三项, 重命名会话, 原第四项]`，重启后服务端顺序仍一致；右键删除二次确认后条目消失、标题回退到下一会话、提示“会话已删除”，无运行时异常。新包 8 项测试含新同步白名单/rewrite 路径/无记忆 UI/无附件按钮断言；Go `studysync` 全部测试通过（新增 Markdown 记忆、重写/编辑重发/标题、重命名/删除/排序与重启持久化）。
+- “保存会话”：回答下自动上传/保存附件按钮已删除；右上角改为“保存会话”，调用主进程 `dialog.showSaveDialog` 选位置后写整段 Markdown 会话。实测点击后系统出现原生 `保存会话` 窗口（PID 29756）；CUA 访问 Electron 的批准请求超时，未人工确认保存路径与落盘，该限制不回退为其他系统输入绕过。成功写盘分支代码已接 `fs.writeFileSync(result.filePath, content,'utf8')`，取消返回 `{saved:false}`。
+- 仍待真实自动验收：原生保存对话框选择路径并落盘后的文件内容、记忆自动写入；Saiku 最近任务仍为 503/凭据过期失败，未成功派工。

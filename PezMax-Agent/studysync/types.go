@@ -1,7 +1,9 @@
 package studysync
 
-// MemoryDocument is the single source of truth for a user's study memory.
-// JSON is authoritative; memory.md is always regenerated from this document.
+// MemoryDocument is the management projection for a user's study memory.
+// Legacy structured records are rendered into memory.md on save. New free-form
+// memory uses Format="markdown": memory.md is the authoritative content and
+// memory.json stores only metadata (Markdown is never duplicated into JSON).
 type MemoryDocument struct {
 	Enabled     bool         `json:"enabled"`
 	Revision    int64        `json:"revision"`
@@ -10,6 +12,8 @@ type MemoryDocument struct {
 	Grade       *Grade       `json:"grade"`
 	Courses     []Course     `json:"courses"`
 	Preferences []Preference `json:"preferences"`
+	Format      string       `json:"format,omitempty"`
+	Markdown    *string      `json:"markdown,omitempty"`
 }
 
 type Grade struct {
@@ -51,6 +55,19 @@ type memoryInput struct {
 	Grade        *Grade       `json:"grade"`
 	Courses      []Course     `json:"courses"`
 	Preferences  []Preference `json:"preferences"`
+}
+
+// Free-form memory grows through plain Markdown so future preference types
+// (study habits, explanation style, goals, tools, etc.) need no schema change.
+type memoryMarkdownInput struct {
+	BaseRevision *int64  `json:"baseRevision"`
+	Markdown     *string `json:"markdown"`
+}
+
+type turnRewriteInput struct {
+	RequestID string  `json:"requestId"`
+	DeviceID  string  `json:"deviceId"`
+	Text      *string `json:"text"`
 }
 
 type enabledInput struct {
@@ -136,6 +153,18 @@ type sessionListResponse struct {
 
 type sessionCreateInput struct {
 	Title *string `json:"title"`
+}
+
+type sessionRenameInput struct {
+	Title *string `json:"title"`
+}
+
+type sessionOrderInput struct {
+	IDs []string `json:"ids"`
+}
+
+type sessionOrderFile struct {
+	IDs []string `json:"ids"`
 }
 
 type turnCreateInput struct {

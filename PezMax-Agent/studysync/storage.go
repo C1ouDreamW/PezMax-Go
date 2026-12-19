@@ -156,6 +156,17 @@ func (s *Server) readMemory(userKey string) (MemoryDocument, bool, string, error
 		return MemoryDocument{}, false, "", errors.New("stored memory revision is invalid")
 	}
 	normalizeMemoryDoc(&doc)
+	if doc.Format == "markdown" {
+		mdPath := filepath.Join(s.userDir(userKey), "memory.md")
+		data, err := os.ReadFile(mdPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return MemoryDocument{}, false, "", err
+		}
+		// memory.md is canonical for free-form memory; JSON holds metadata only.
+		content := string(data)
+		doc.Markdown = &content
+		return doc, true, content, nil
+	}
 	markdown := renderMemoryMarkdown(doc)
 	// memory.json is the source of truth. Repair a missing or stale Markdown
 	// projection on every load so a crash between the two writes self-heals.
@@ -177,6 +188,18 @@ func (s *Server) saveMemory(userKey string, doc MemoryDocument) error {
 	dir := s.userDir(userKey)
 	if err := s.ensureUserDir(userKey); err != nil {
 		return err
+	}
+	if doc.Format == "markdown" {
+		if doc.Markdown == nil {
+			return errors.New("markdown memory content is missing")
+		}
+		content := *doc.Markdown
+		meta := doc
+		meta.Markdown = nil
+		if err := writeJSONAtomic(dir, "memory.json", meta); err != nil {
+			return err
+		}
+		return writeAtomic(dir, "memory.md", []byte(content), 0o600)
 	}
 	markdown := renderMemoryMarkdown(doc)
 	if err := writeJSONAtomic(dir, "memory.json", doc); err != nil {
@@ -344,13 +367,80 @@ func (s *Server) listSessions(userKey string) ([]SessionSummary, error) {
 			TurnCount:    len(session.Turns),
 		})
 	}
+	order, err := s.readSessionOrder(userKey)
+	if err != nil {
+		return nil, err
+	}
+	rank := make(map[string]int, len(order))
+	for i, sid := range order {
+		rank[sid] = i
+	}
 	sort.Slice(summaries, func(i, j int) bool {
+		ri, iOrdered := rank[summaries[i].ID]
+		rj, jOrdered := rank[summaries[j].ID]
+		if iOrdered && jOrdered {
+			return ri < rj
+		}
+		if iOrdered != jOrdered {
+			return iOrdered
+		}
 		if summaries[i].UpdatedAt == summaries[j].UpdatedAt {
 			return summaries[i].ID < summaries[j].ID
 		}
 		return summaries[i].UpdatedAt > summaries[j].UpdatedAt
 	})
 	return summaries, nil
+}
+
+func (s *Server) readSessionOrder(userKey string) ([]string, error) {
+	path := filepath.Join(s.userDir(userKey), "session-order.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var file sessionOrderFile
+	if err := json.Unmarshal(data, &file); err != nil || file.IDs == nil {
+		return nil, errors.New("stored session order is invalid")
+	}
+	seen := make(map[string]struct{}, len(file.IDs))
+	for _, sid := range file.IDs {
+		if !isValidSessionID(sid) {
+			return nil, errors.New("stored session order is invalid")
+		}
+		if _, duplicate := seen[sid]; duplicate {
+			return nil, errors.New("stored session order has duplicates")
+		}
+		seen[sid] = struct{}{}
+	}
+	return file.IDs, nil
+}
+
+func (s *Server) writeSessionOrder(userKey string, ids []string) error {
+	if ids == nil {
+		ids = []string{}
+	}
+	if err := s.ensureUserDir(userKey); err != nil {
+		return err
+	}
+	return writeJSONAtomic(s.userDir(userKey), "session-order.json", sessionOrderFile{IDs: ids})
+}
+
+func (s *Server) prependSessionOrder(userKey, sid string) error {
+	ids, err := s.readSessionOrder(userKey)
+	if err != nil {
+		return err
+	}
+	next := make([]string, 0, len(ids)+1)
+	next = append(next, sid)
+	for _, existing := range ids {
+		if existing != sid {
+			next = append(next, existing)
+		}
+	}
+	return s.writeSessionOrder(userKey, next)
 }
 
 func (s *Server) artifactSidecarPath(userKey, id string) string {

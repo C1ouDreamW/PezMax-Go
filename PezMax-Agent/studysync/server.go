@@ -304,6 +304,13 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, userKey string
 		}
 		s.handleMemoryRemember(w, r, userKey)
 		return
+	case len(parts) == 4 && parts[2] == "memory" && parts[3] == "markdown":
+		if r.Method != http.MethodPut {
+			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
+			return
+		}
+		s.handleMemoryMarkdownPut(w, r, userKey)
+		return
 	case len(parts) == 4 && parts[2] == "memory" && parts[3] == "enabled":
 		if r.Method != http.MethodPut {
 			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
@@ -322,11 +329,20 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, userKey string
 		}
 		return
 	case len(parts) == 4 && parts[2] == "sessions":
-		if r.Method != http.MethodGet {
-			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
+		if parts[3] == "order" && r.Method == http.MethodPut {
+			s.handleSessionOrder(w, r, userKey)
 			return
 		}
-		s.handleSessionGet(w, r, userKey, parts[3])
+		switch r.Method {
+		case http.MethodGet:
+			s.handleSessionGet(w, r, userKey, parts[3])
+		case http.MethodPatch:
+			s.handleSessionRename(w, r, userKey, parts[3])
+		case http.MethodDelete:
+			s.handleSessionDelete(w, r, userKey, parts[3])
+		default:
+			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
+		}
 		return
 	case len(parts) == 5 && parts[2] == "sessions" && parts[4] == "turns":
 		if r.Method != http.MethodPost {
@@ -354,6 +370,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, userKey string
 			s.handleTurnFinish(w, r, userKey, parts[3], parts[5])
 		case "stop":
 			s.handleTurnStop(w, r, userKey, parts[3], parts[5])
+		case "rewrite":
+			s.handleTurnRewrite(w, r, userKey, parts[3], parts[5])
 		default:
 			writeError(w, http.StatusNotFound, codeNotFound, nil)
 		}

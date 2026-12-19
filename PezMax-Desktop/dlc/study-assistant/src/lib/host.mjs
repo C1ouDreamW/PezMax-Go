@@ -83,7 +83,9 @@ export function requireHost() {
     uploadAnswerArtifact: payload => send('uploadAnswerArtifact', payload),
     saveArtifact: (artifactId, filename) => send('saveArtifact', { artifactId, filename }),
     openExternal: url => send('openExternal', { url }),
-    openResource: resource => send('openResource', resource)
+    openResource: resource => send('openResource', resource),
+    copyText: text => send('copyText', { text }),
+    saveSession: payload => send('saveSession', payload)
   }
 }
 

@@ -6,7 +6,7 @@ import test from 'node:test'
 import {
   buildHistory, buildQuestion, extractMemoryContext, isAllowedSyncRequest, isSafeHttpUrl,
   loadOrCreateDeviceId, makeRequestId, memoryEditorText, normalizeSources,
-  normalizeAssistantResult, titleFromRequest, validateMemoryJson
+  normalizeAssistantResult, titleFromRequest, turnActionPath, validateMemoryJson
 } from './src/lib/core.mjs'
 import { callAssistant, callSync, unwrapHostResult } from './src/lib/host.mjs'
 
@@ -20,6 +20,14 @@ test('DLC host adapter only reaches the allow-listed study sync requests', async
   }
   assert.equal(isAllowedSyncRequest('GET', '/v1/study/memory/context'), true)
   assert.equal(isAllowedSyncRequest('POST', '/v1/study/sessions/ses_x/turns'), true)
+  assert.equal(isAllowedSyncRequest('POST', '/v1/study/sessions/ses_x/turns/turn_x/rewrite'), true)
+  assert.equal(isAllowedSyncRequest('PATCH', '/v1/study/sessions/ses_x'), true)
+  assert.equal(isAllowedSyncRequest('DELETE', '/v1/study/sessions/ses_x'), true)
+  assert.equal(isAllowedSyncRequest('PUT', '/v1/study/sessions/order'), true)
+  assert.equal(isAllowedSyncRequest('PUT', '/v1/study/memory/markdown'), true)
+  assert.equal(isAllowedSyncRequest('PATCH', '/v1/study/sessions/../../admin'), false)
+  assert.equal(turnActionPath(`ses_${'a'.repeat(32)}`, `turn_${'b'.repeat(32)}`, 'rewrite'), `/v1/study/sessions/ses_${'a'.repeat(32)}/turns/turn_${'b'.repeat(32)}/rewrite`)
+  assert.throws(() => turnActionPath(`ses_${'a'.repeat(32)}`, `turn_${'b'.repeat(32)}`, 'delete-all'), /不支持的回合操作/)
   assert.equal(isAllowedSyncRequest('GET', 'https://evil.example/v1/study/memory'), false)
   assert.equal(isAllowedSyncRequest('GET', '/v1/study/memory/context?token=x'), false)
   assert.equal(isAllowedSyncRequest('DELETE', '/v1/study/memory'), false)
@@ -96,6 +104,11 @@ test('built package is one self-contained signed-DLC HTML file with no direct ne
   assert.ok(html.includes('Librarian') && !html.includes('我的知识库'))
   assert.ok(html.includes('katex-display') || html.includes('.katex'))
   assert.ok(!html.includes('>你</div>') && !html.includes('avatar'))
+  assert.ok(html.includes('内容由AI生成，可能会出错。'))
+  assert.ok(html.includes('保存会话') && html.includes('修改并重发') && html.includes('重写'))
+  assert.ok(html.includes('session-menu') && html.includes('session-rename'))
+  assert.ok(!html.includes('本版仅手动管理记忆') && !html.includes('记忆启用') && !html.includes('打开记忆'))
+  assert.ok(!html.includes('保存 study-answer') && !html.includes('回答附件'))
 })
 
 test('first request gives a concise deterministic session title without losing unicode', () => {

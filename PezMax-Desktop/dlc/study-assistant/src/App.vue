@@ -6,10 +6,37 @@
         <button class="new-chat" title="新会话" @click="newSession"><span class="plus">＋</span> 新会话</button>
         <div class="side-label">最近会话</div>
         <div class="session-list">
-          <button v-for="item in sessions" :key="item.id" :class="['session-item', { active: current?.id === item.id }]" @click="selectSession(item.id)">
-            <span class="session-title">{{ item.title || '未命名会话' }}</span>
-            <small>{{ sessionState(item) }} · {{ formatSync(item.updatedAt) || '刚刚' }}</small>
-          </button>
+          <div
+            v-for="item in sessions"
+            :key="item.id"
+            class="session-row"
+            :class="{ dragging: dragSessionId === item.id, 'drag-over': dragOverId === item.id && dragSessionId !== item.id }"
+            draggable="true"
+            @dragstart="onDragStart($event, item)"
+            @dragover.prevent="onDragOver(item)"
+            @drop.prevent="onDropSession(item)"
+            @dragend="onDragEnd"
+            @contextmenu.prevent.stop="openSessionMenu($event, item)"
+          >
+            <input
+              v-if="renamingId === item.id"
+              v-model="renameDraft"
+              class="session-rename"
+              :aria-label="'重命名会话'"
+              maxlength="70"
+              @click.stop
+              @keydown.enter.prevent="commitRename(item)"
+              @keydown.esc.prevent="cancelRename"
+              @blur="commitRename(item)"
+            />
+            <template v-else>
+              <button type="button" :class="['session-item', { active: current?.id === item.id }]" @click="selectSession(item.id)">
+                <span class="session-title">{{ item.title || '未命名会话' }}</span>
+                <small>{{ sessionState(item) }} · {{ formatSync(item.updatedAt) || '刚刚' }}</small>
+              </button>
+              <button type="button" class="session-more" title="会话操作" aria-label="会话操作" @click.stop="openSessionMenu($event, item)">⋯</button>
+            </template>
+          </div>
           <p v-if="!sessions.length" class="side-empty">还没有会话，写下第一条要求就会创建。</p>
         </div>
         <div class="side-account"><span class="account-dot"></span><span>{{ user.nickName || user.userId || '本次登录' }}</span><small>{{ deviceId ? '本机执行设备' : '' }}</small></div>
@@ -24,8 +51,8 @@
         </div>
         <div class="top-actions">
           <button title="刷新会话" :disabled="loading" @click="refreshAll">刷新</button>
+          <button title="导出当前会话为 Markdown" :disabled="!canSaveSession || savingSession" @click="saveCurrentSession">{{ savingSession ? '保存中…' : '保存会话' }}</button>
           <button title="管理本机 RAG 资料" @click="openKnowledge">本机资料<span v-if="localDocsCount" class="count-badge">{{ localDocsCount }}</span></button>
-          <button @click="openMemory">记忆</button>
           <button :class="{ warn: !modelConfig.hasApiKey && !modelLoading }" @click="openModel">模型设置</button>
         </div>
       </header>
@@ -53,7 +80,7 @@
           <div class="welcome-mark">✦</div>
           <p class="welcome-kicker">{{ greeting }}{{ user.nickName ? '，' + user.nickName : '' }}</p>
           <h2>今天想学点什么？</h2>
-          <p class="welcome-sub">优先在你保存的本机资料里查找，证据不足时再回到平台目录。模型只在这台设备上生成回答。</p>
+          <p class="welcome-sub">把问题交给我，我们一步步理清。</p>
           <div v-if="!modelConfig.hasApiKey && !modelLoading" class="setup-card">
             <div><strong>先连接你的模型</strong><p>填写接口地址、模型 ID 和 API Key 后即可开始提问。</p></div>
             <button class="primary" @click="openModel">配置模型 →</button>
@@ -78,9 +105,18 @@
 
         <TransitionGroup v-else name="message" tag="div" class="message-flow">
           <article v-for="message in current.messages" :key="message.id" :class="['message', message.role]">
-            <div class="bubble">
+            <div class="bubble" :class="{ editing: editingMessageId === message.id }">
               <div class="message-meta">{{ message.role === 'user' ? '你' : 'Librarian' }}<span v-if="message.turnId === activeTurn?.id"> · 当前回合</span></div>
-              <p v-if="message.role === 'user'" class="plain-text">{{ message.text }}</p>
+              <template v-if="message.role === 'user'">
+                <div v-if="editingMessageId === message.id" class="edit-box">
+                  <textarea ref="editInputEl" v-model="editDraft" :disabled="messageActionBusy" rows="3" maxlength="2000" aria-label="修改消息" @keydown.esc.prevent="cancelEdit"></textarea>
+                  <div class="edit-actions">
+                    <button :disabled="messageActionBusy" @click="cancelEdit">取消</button>
+                    <button class="primary" :disabled="messageActionBusy || !editDraft.trim()" @click="submitEdit(message)">{{ messageActionBusy ? '发送中…' : '修改并重发' }}</button>
+                  </div>
+                </div>
+                <p v-else class="plain-text">{{ message.text }}</p>
+              </template>
               <div v-else class="message-text markdown-body" @click="handleMarkdownClick($event)"><div v-html="renderMarkdown(message.text)"></div></div>
               <div v-if="message.sources?.length" class="sources">
                 <div class="sources-title"><span>Sources</span><small>{{ message.sources.length }} 个来源</small></div>
@@ -91,8 +127,10 @@
                   </button>
                 </template>
               </div>
-              <div v-if="message.attachments?.length" class="attachments">
-                <button v-for="attachment in message.attachments" :key="attachment.id" :disabled="savingAttachment === attachment.id" @click="saveAttachment(attachment)"><span class="clip">↓</span>保存 {{ attachment.filename || '回答.md' }} · {{ formatBytes(attachment.size) }}</button>
+              <div v-if="editingMessageId !== message.id" class="message-actions">
+                <button type="button" @click="copyMessage(message)">{{ copiedId === message.id ? '已复制' : '复制' }}</button>
+                <button v-if="message.role === 'assistant'" type="button" :disabled="!canRewriteMessage(message)" title="重新生成本轮回答" @click="rewriteAssistant(message)">重写</button>
+                <button v-else type="button" :disabled="!canEditMessage()" title="修改并重新发送这条要求" @click="startEdit(message)">修改重发</button>
               </div>
             </div>
           </article>
@@ -122,7 +160,7 @@
             </div>
           </div>
         </div>
-        <p class="composer-footnote">优先检索本机资料并核对引用；没有足够依据时再查找平台目录。回答由本机 Agent 生成。</p>
+        <p class="composer-footnote">内容由AI生成，可能会出错。</p>
       </footer>
     </main>
 
@@ -148,19 +186,23 @@
       </div>
     </Transition>
 
-    <Transition name="modal">
-      <div v-if="memoryOpen" class="modal-mask" @click.self="memoryOpen = false">
-        <div class="modal wide" role="dialog" aria-modal="true" aria-label="学习记忆">
-          <h2>学习记忆</h2>
-          <p class="modal-note">关闭后会休眠：已有记录保留，但不会注入本机回答；仍可在这里手动纠正或清空。重新开启即恢复。此版不执行自动 remember。</p>
-          <div class="memory-switch"><label><input type="checkbox" :checked="!!memory?.enabled" :disabled="memoryBusy" @change="toggleMemory" /> 记忆启用</label><span>{{ memory ? `修订 ${memory.revision} · ${memory.enabled ? '已开启' : '已休眠'}` : '未读取' }}</span></div>
-          <p class="modal-note">直接编辑结构化 JSON。服务端严格校验未知字段、课程状态、补考尝试和带时区的考试时间；冲突时不会覆盖。</p>
-          <textarea v-model="memoryText" class="memory-editor" spellcheck="false" rows="17"></textarea>
-          <p v-if="memoryMessage" class="modal-message">{{ memoryMessage }}</p><p v-if="memoryError" class="modal-error">{{ memoryError }}</p>
-          <div class="modal-actions"><button @click="reloadMemory">重新读取</button><button class="primary" :disabled="memoryBusy" @click="saveMemory">{{ memoryBusy ? '保存中…' : '保存手动修改' }}</button></div>
-        </div>
+    <template v-if="sessionMenu">
+      <div class="session-menu-mask" @click="closeSessionMenu" @contextmenu.prevent="closeSessionMenu"></div>
+      <div class="session-menu" role="menu" :style="{ left: sessionMenu.x + 'px', top: sessionMenu.y + 'px' }" @contextmenu.prevent>
+        <template v-if="sessionMenu.mode === 'delete'">
+          <p class="session-menu-title">删除这个会话？</p>
+          <p class="session-menu-note">删除后无法恢复。</p>
+          <div class="session-menu-row">
+            <button type="button" @click="closeSessionMenu">取消</button>
+            <button type="button" class="danger" :disabled="menuBusy" @click="confirmDeleteSession">{{ menuBusy ? '删除中…' : '删除' }}</button>
+          </div>
+        </template>
+        <template v-else>
+          <button type="button" role="menuitem" @click="beginRename(sessionMenu.item)">重命名</button>
+          <button type="button" role="menuitem" class="danger-text" :disabled="!!sessionMenu.item.activeTurnId" :title="sessionMenu.item.activeTurnId ? '请先停止活动回合' : '删除会话'" @click="askDeleteSession">删除会话</button>
+        </template>
       </div>
-    </Transition>
+    </template>
 
     <Transition name="modal">
       <div v-if="knowledgeOpen" class="modal-mask" @click.self="knowledgeOpen = false">
@@ -202,10 +244,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import 'katex/dist/katex.min.css'
 import { renderMarkdown } from './lib/markdown.mjs'
 import {
-  buildHistory, buildQuestion, extractMemoryContext, formatBytes, formatError, indexTurnResources,
+  buildHistory, buildQuestion, extractMemoryContext, formatError, indexTurnResources,
   isPlainObject, isTransientTurnConflict, loadOrCreateDeviceId, makeRequestId, memoryContextPath,
-  memoryEditorText, memoryEnabledPath, memoryPath, normalizeSources, normalizeAssistantResult,
-  resolveSourceNode, sessionPath, sessionsPath, sliceChars, titleFromRequest, turnActionPath, turnsPath, validateMemoryJson
+  normalizeSources, normalizeAssistantResult,
+  resolveSourceNode, sessionPath, sessionsPath, sliceChars, titleFromRequest, turnActionPath, turnsPath
 } from './lib/core.mjs'
 import { callAssistant, callHostMethod, callKnowledge, callSync, requireHost, subscribeProgress } from './lib/host.mjs'
 
@@ -230,15 +272,29 @@ const notice = ref('')
 const sidebarOpen = ref(true)
 const messagesEl = ref(null)
 const inputEl = ref(null)
-const savingAttachment = ref('')
+const editInputEl = ref(null)
+const savingSession = ref(false)
+const copiedId = ref('')
+const editingMessageId = ref('')
+const editDraft = ref('')
+const messageActionBusy = ref(false)
+const sessionMenu = ref(null)
+const renamingId = ref('')
+const renameDraft = ref('')
+const renameBusy = ref(false)
+const menuBusy = ref(false)
+const dragSessionId = ref('')
+const dragOverId = ref('')
+const orderBusy = ref(false)
 const resourceCache = new Map()
 const evidenceCache = new Map()
 const activeTurn = computed(() => current.value?.activeTurnId ? (current.value.turns || []).find(turn => turn.id === current.value.activeTurnId) || null : null)
+const lastTurn = computed(() => current.value?.turns?.at(-1) || null)
+const canSaveSession = computed(() => !!current.value && (current.value.messages?.length || 0) > 0)
 const canStop = computed(() => activeTurn.value && ['ready', 'running'].includes(activeTurn.value.state))
 const modelConfig = reactive({ baseUrl: '', model: '', hasApiKey: false, remember: false, canRemember: false })
 const modelForm = reactive({ baseUrl: '', model: '', apiKey: '', remember: false })
 const modelOpen = ref(false), modelBusy = ref(false), modelMessage = ref(''), modelError = ref(''), modelLoading = ref(true)
-const memory = ref(null), memoryText = ref(''), memoryOpen = ref(false), memoryBusy = ref(false), memoryMessage = ref(''), memoryError = ref('')
 const knowledgeOpen = ref(false), knowledgeBusy = ref(false), knowledgeDocs = ref([]), knowledgeError = ref(''), knowledgeMessage = ref(''), confirmDeleteId = ref('')
 const localDocsCount = computed(() => knowledgeDocs.value.length)
 const evidence = ref(null)
@@ -255,6 +311,8 @@ let orphanCount = 0
 let disposed = false
 let pollTimer = null
 let stopProgress = () => {}
+let copyTimer = null
+let noticeTimer = null
 
 function formatSync(value) {
   const date = new Date(value)
@@ -283,6 +341,11 @@ function useSuggestion(prompt) {
 function clearAlert() { error.value = ''; syncError.value = ''; errorRetry.value = null }
 function setError(err, fallback, retry = null) {
   error.value = formatError(err, fallback); errorRetry.value = retry; syncError.value = ''
+}
+function flashNotice(message) {
+  notice.value = message
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => { if (notice.value === message) notice.value = '' }, 1800)
 }
 async function retryLast() {
   const action = errorRetry.value
@@ -326,30 +389,6 @@ async function forgetModelKey() {
   catch (err) { modelError.value = formatError(err, '移除模型 Key 失败') } finally { modelBusy.value = false }
 }
 
-async function refreshMemoryDoc() { memory.value = await callSync(host, 'GET', memoryPath()); memoryText.value = memoryEditorText(memory.value) }
-async function openMemory() {
-  memoryMessage.value = ''; memoryError.value = ''; memoryOpen.value = true
-  try { await refreshMemoryDoc() } catch (err) { memoryError.value = formatError(err, '读取记忆失败') }
-}
-async function reloadMemory() { memoryError.value = ''; memoryMessage.value = ''; try { await refreshMemoryDoc() } catch (err) { memoryError.value = formatError(err, '读取记忆失败') } }
-async function toggleMemory(event) {
-  if (!memory.value || memoryBusy.value) return
-  memoryBusy.value = true; memoryError.value = ''; memoryMessage.value = ''
-  try {
-    memory.value = await callSync(host, 'PUT', memoryEnabledPath(), { enabled: !!event.target.checked, baseRevision: memory.value.revision })
-    memoryMessage.value = memory.value.enabled ? '记忆已开启；下一轮回答会重新使用已保存的记录。' : '记忆已休眠；记录保留，本轮不会注入，自动更新被拒绝。'
-  } catch (err) { event.target.checked = !!memory.value.enabled; memoryError.value = formatError(err, '切换记忆失败') }
-  finally { memoryBusy.value = false }
-}
-async function saveMemory() {
-  if (memoryBusy.value || !memory.value) return
-  const checked = validateMemoryJson(memoryText.value)
-  if (!checked.ok) { memoryError.value = checked.error; return }
-  memoryBusy.value = true; memoryError.value = ''; memoryMessage.value = ''
-  try { memory.value = await callSync(host, 'PUT', memoryPath(), { ...checked.value, baseRevision: memory.value.revision }); memoryText.value = memoryEditorText(memory.value); memoryMessage.value = '记忆已保存；服务端重新生成了可读投影。' }
-  catch (err) { memoryError.value = formatError(err, '保存记忆失败') } finally { memoryBusy.value = false }
-}
-
 async function refreshKnowledgeDocs() {
   const result = await callKnowledge(host, 'list', { requestId: makeRequestId() })
   knowledgeDocs.value = Array.isArray(result?.knowledge?.documents) ? result.knowledge.documents : []
@@ -387,7 +426,7 @@ async function refreshCurrent(silent = false) {
 }
 async function refreshAll() {
   clearAlert(); loading.value = true
-  try { await refreshSessions(); if (current.value) await refreshCurrent(); else if (!composingNew.value && sessions.value.length) await selectSession(sessions.value[0].id); notice.value = '已刷新同步状态'; setTimeout(() => { if (notice.value === '已刷新同步状态') notice.value = '' }, 1800) }
+  try { await refreshSessions(); if (current.value) await refreshCurrent(); else if (!composingNew.value && sessions.value.length) await selectSession(sessions.value[0].id); flashNotice('已刷新同步状态') }
   catch (err) { setError(err, '刷新同步失败', refreshAll) } finally { loading.value = false }
 }
 async function selectSession(id) {
@@ -397,10 +436,173 @@ async function selectSession(id) {
 }
 async function newSession() {
   if (sending.value) return
-  clearAlert(); notice.value = ''; streamingText.value = ''
+  clearAlert(); notice.value = ''; streamingText.value = ''; closeSessionMenu(); cancelEdit()
   // A click is local only: create the server session when the first request is sent, with its title.
   current.value = null; composingNew.value = true; draft.value = ''; lastSync.value = ''
   sidebarOpen.value = false; await nextTick(); inputEl.value?.focus()
+}
+
+function openSessionMenu(event, item) {
+  if (menuBusy.value) return
+  const x = Math.max(8, Math.min(event.clientX || 0, (globalThis.innerWidth || 1200) - 190))
+  const y = Math.max(8, Math.min(event.clientY || 0, (globalThis.innerHeight || 800) - 130))
+  sessionMenu.value = { x, y, item, mode: 'menu' }
+  editingMessageId.value = ''
+}
+function closeSessionMenu() {
+  if (menuBusy.value) return
+  sessionMenu.value = null
+}
+function askDeleteSession() {
+  if (!sessionMenu.value) return
+  sessionMenu.value = { ...sessionMenu.value, mode: 'delete' }
+}
+async function beginRename(item) {
+  sessionMenu.value = null; renamingId.value = item.id; renameDraft.value = item.title || ''
+  await nextTick()
+  const input = document.querySelector('.session-rename')
+  input?.focus(); input?.select?.()
+}
+function cancelRename() { renamingId.value = ''; renameDraft.value = '' }
+async function commitRename(item) {
+  if (renameBusy.value || renamingId.value !== item.id) return
+  const title = renameDraft.value.replace(/\s+/g, ' ').trim()
+  if (!title || title === item.title) { cancelRename(); return }
+  renameBusy.value = true
+  try {
+    const updated = await callSync(host, 'PATCH', sessionPath(item.id), { title })
+    const savedTitle = typeof updated?.title === 'string' && updated.title ? updated.title : title
+    if (current.value?.id === item.id) current.value = { ...current.value, title: savedTitle }
+    const local = sessions.value.find(s => s.id === item.id)
+    if (local) local.title = savedTitle
+    cancelRename(); await refreshSessions()
+  } catch (err) { setError(err, '重命名会话失败'); cancelRename() }
+  finally { renameBusy.value = false }
+}
+async function confirmDeleteSession() {
+  if (menuBusy.value || !sessionMenu.value) return
+  const item = sessionMenu.value.item
+  menuBusy.value = true
+  try {
+    await callSync(host, 'DELETE', sessionPath(item.id))
+    sessionMenu.value = null
+    const wasCurrent = current.value?.id === item.id
+    await refreshSessions()
+    if (wasCurrent) {
+      current.value = null; streamingText.value = ''; lastSync.value = ''
+      if (sessions.value.length) await selectSession(sessions.value[0].id)
+      else composingNew.value = true
+    }
+    flashNotice('会话已删除')
+  } catch (err) { setError(err, '删除会话失败') }
+  finally { menuBusy.value = false }
+}
+function onDragStart(event, item) {
+  if (orderBusy.value || renamingId.value) { event.preventDefault(); return }
+  dragSessionId.value = item.id; closeSessionMenu()
+  try { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', item.id) } catch { /* drag preview */ }
+}
+function onDragOver(item) {
+  if (!dragSessionId.value || dragSessionId.value === item.id || orderBusy.value) return
+  dragOverId.value = item.id
+}
+function onDragEnd() { dragSessionId.value = ''; dragOverId.value = '' }
+async function onDropSession(target) {
+  const sourceId = dragSessionId.value
+  dragOverId.value = ''
+  if (!sourceId || sourceId === target.id || orderBusy.value) return
+  const list = [...sessions.value]
+  const from = list.findIndex(s => s.id === sourceId)
+  const to = list.findIndex(s => s.id === target.id)
+  dragSessionId.value = ''
+  if (from < 0 || to < 0) return
+  const [moved] = list.splice(from, 1); list.splice(to, 0, moved)
+  sessions.value = list; orderBusy.value = true
+  try { await callSync(host, 'PUT', `${sessionsPath()}/order`, { ids: list.map(s => s.id) }) }
+  catch (err) { setError(err, '保存会话顺序失败'); await refreshSessions().catch(() => {}) }
+  finally { orderBusy.value = false }
+}
+
+function sessionMarkdown(session) {
+  const lines = [`# ${session.title || '学习会话'}`, '']
+  for (const message of session.messages || []) {
+    if (!isPlainObject(message) || typeof message.text !== 'string') continue
+    lines.push(message.role === 'user' ? '## 你' : '## Librarian', '', message.text.trim(), '')
+    if (message.role === 'assistant' && Array.isArray(message.sources) && message.sources.length) {
+      lines.push('### Sources', '')
+      message.sources.forEach((source, index) => {
+        const title = String(source?.title || '来源').replace(/\s+/g, ' ').trim()
+        const href = source?.kind === 'web' && typeof source.href === 'string' ? ` – <${source.href}>` : ''
+        lines.push(`${index + 1}. ${title}${href}`)
+      })
+      lines.push('')
+    }
+  }
+  return lines.join('\n').trimEnd() + '\n'
+}
+async function saveCurrentSession() {
+  if (!current.value || savingSession.value || !canSaveSession.value) return
+  savingSession.value = true; clearAlert()
+  try {
+    const title = String(current.value.title || '学习会话')
+    const filename = `${title.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 80) || '学习会话'}.md`
+    const result = await callHostMethod(host, 'saveSession', { title, filename, content: sessionMarkdown(current.value) })
+    if (result?.saved) flashNotice('会话已保存')
+  } catch (err) { setError(err, '保存会话失败', saveCurrentSession) }
+  finally { savingSession.value = false }
+}
+async function copyMessage(message) {
+  try {
+    await callHostMethod(host, 'copyText', String(message.text ?? ''))
+    copiedId.value = message.id
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => { if (copiedId.value === message.id) copiedId.value = '' }, 1600)
+  } catch (err) { setError(err, '复制失败') }
+}
+function canEditMessage() {
+  return !!current.value && !!lastTurn.value && !activeTurn.value && !runningLocal.value && !sending.value && !messageActionBusy.value
+}
+function canRewriteMessage(message) {
+  return !!current.value && !!lastTurn.value && message.role === 'assistant' && message.turnId === lastTurn.value.id &&
+    lastTurn.value.state === 'completed' && !activeTurn.value && !runningLocal.value && !messageActionBusy.value
+}
+function startEdit(message) {
+  if (!canEditMessage()) return
+  editingMessageId.value = message.id; editDraft.value = message.text || ''
+  void nextTick(() => { editInputEl.value?.[0]?.focus?.() || document.querySelector('.edit-box textarea')?.focus() })
+}
+function cancelEdit() {
+  if (messageActionBusy.value) return
+  editingMessageId.value = ''; editDraft.value = ''
+}
+async function submitEdit(message) {
+  const text = editDraft.value.trim()
+  if (!text || messageActionBusy.value || !current.value) return
+  if (!modelConfig.hasApiKey) { await openModel(); return }
+  messageActionBusy.value = true; clearAlert()
+  try {
+    if (message.turnId === lastTurn.value?.id) {
+      await callSync(host, 'POST', turnActionPath(current.value.id, message.turnId, 'rewrite'), { requestId: makeRequestId(), deviceId, text })
+      editingMessageId.value = ''; editDraft.value = ''
+      await refreshCurrent(); await refreshSessions()
+    } else {
+      const created = await callSync(host, 'POST', sessionsPath(), { title: titleFromRequest(text) })
+      await callSync(host, 'POST', turnsPath(created.id), { requestId: makeRequestId(), deviceId, text })
+      current.value = created; composingNew.value = false; editingMessageId.value = ''; editDraft.value = ''
+      await refreshCurrent(); await refreshSessions()
+    }
+  } catch (err) { setError(err, '修改后重发失败') }
+  finally { messageActionBusy.value = false }
+}
+async function rewriteAssistant(message) {
+  if (!canRewriteMessage(message) || !current.value) return
+  if (!modelConfig.hasApiKey) { await openModel(); return }
+  messageActionBusy.value = true; clearAlert()
+  try {
+    await callSync(host, 'POST', turnActionPath(current.value.id, message.turnId, 'rewrite'), { requestId: makeRequestId(), deviceId })
+    await refreshCurrent(); await refreshSessions()
+  } catch (err) { setError(err, '重写回答失败') }
+  finally { messageActionBusy.value = false }
 }
 
 async function finishTurn(sessionId, turn, state, text, sources, attachments) {
@@ -465,15 +667,10 @@ async function executeTurn(sessionId, turn) {
     }
     if (!result.content.trim()) throw new Error('本机模型没有返回文字回答')
     streamingText.value = ''
-    let attachments = []
-    try {
-      const artifact = await callHostMethod(host, 'uploadAnswerArtifact', { title: 'Librarian 回答 · ' + new Date().toLocaleString(), filename: `study-answer-${Date.now()}.md`, content: result.content })
-      if (artifact?.id) attachments = [artifact.id]
-    } catch { /* optional markdown artifact */ }
     if (cancelledTurns.has(turn.id) || disposed) return
     resourceCache.set(turn.id, indexTurnResources(result.sources, result.resources))
     if (localChunks?.length) evidenceCache.set(turn.id, localChunks)
-    await finishTurn(sessionId, turn, 'completed', result.content, result.sources, attachments)
+    await finishTurn(sessionId, turn, 'completed', result.content, result.sources, [])
   } catch (err) {
     if (!cancelledTurns.has(turn.id) && !disposed) {
       if (isTransientTurnConflict(err)) { if (current.value?.id === sessionId) await refreshCurrent(true).catch(() => {}) }
@@ -544,13 +741,6 @@ function openLocalEvidence(source, turnId) {
   if (!hit) { notice.value = '历史回合未缓存本机原文片段；可以在本页重新提问以核对本机引用。'; return }
   evidence.value = { title: hit.title || source.title, location: hit.location, text: hit.text }
 }
-async function saveAttachment(attachment) {
-  if (!attachment?.id || savingAttachment.value) return
-  savingAttachment.value = attachment.id; error.value = ''
-  try { const result = await callHostMethod(host, 'saveArtifact', attachment.id, attachment.filename); notice.value = result?.saved ? `已保存 ${attachment.filename || '回答附件'}` : '已取消保存' }
-  catch (err) { setError(err, '保存附件失败', () => saveAttachment(attachment)) } finally { savingAttachment.value = '' }
-}
-
 watch(() => current.value?.id, () => { orphanCount = 0 })
 
 onMounted(async () => {
@@ -565,7 +755,6 @@ onMounted(async () => {
   try {
     await Promise.all([
       refreshModel(), refreshSessions().catch(err => { syncError.value = formatError(err, '同步暂时不可用') }),
-      callSync(host, 'GET', memoryPath()).then(doc => { memory.value = doc }).catch(() => {}),
       refreshKnowledgeDocs().catch(() => {})
     ])
     if (sessions.value.length) await selectSession(sessions.value[0].id)
@@ -573,14 +762,15 @@ onMounted(async () => {
   pollTimer = setInterval(async () => {
     if (disposed) return
     try {
-      await refreshSessions(); syncError.value = ''
+      if (!orderBusy.value && !dragSessionId.value) await refreshSessions()
+      syncError.value = ''
       if (current.value) await refreshCurrent(true)
       else if (!composingNew.value && sessions.value.length) await selectSession(sessions.value[0].id)
     } catch (err) { if (!error.value) syncError.value = formatError(err, '同步暂时不可用，已保留当前页面') }
   }, 1400)
 })
 onBeforeUnmount(() => {
-  disposed = true; if (pollTimer) clearInterval(pollTimer); stopProgress()
+  disposed = true; if (pollTimer) clearInterval(pollTimer); if (copyTimer) clearTimeout(copyTimer); if (noticeTimer) clearTimeout(noticeTimer); stopProgress()
   if (executingRequestId) void callAssistant(host, 'cancel', { requestId: executingRequestId }).catch(() => {})
 })
 </script>
@@ -729,6 +919,36 @@ button.ghost { border-color:transparent; background:transparent; color:var(--mut
 @keyframes pulse { 0%,100% { opacity:.35; transform:scale(.85); } 50% { opacity:1; transform:scale(1); } }
 @keyframes blink { 50% { opacity:0; } }
 
-@media (max-width: 860px) { .topbar { align-items:flex-start; padding:12px 14px; } .topbar p { display:none; } .messages { padding:20px 15px 12px; } .composer { padding:9px 14px 10px; } .suggestion-grid { grid-template-columns:1fr; max-width:420px; } .suggestion-card { flex-direction:row; flex-wrap:wrap; align-items:center; } .suggestion-glyph { margin-bottom:0; } .suggestion-card > span:last-child { flex-basis:100%; } .alert { padding:9px 14px; } .composer-footnote { display:none; } .model-pill { display:none; } }
+.session-row { position:relative; display:flex; align-items:stretch; border-radius:11px; transition:opacity .18s ease, box-shadow .18s ease, transform .18s ease; }
+.session-row .session-item { flex:1; min-width:0; width:100%; padding-right:30px; }
+.session-row:hover .session-item:not(.active) { background:rgba(255,255,255,.72); }
+.session-row.dragging { opacity:.4; transform:scale(.985); }
+.session-row.drag-over { box-shadow:0 -2px 0 var(--blue); }
+.session-more { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:25px; height:25px; padding:0; border:0; border-radius:7px; background:transparent; color:#7f91a8; opacity:0; font-size:15px; line-height:1; transition:opacity .15s ease, background .15s ease; }
+.session-row:hover .session-more, .session-more:focus-visible { opacity:1; }
+.session-more:hover:not(:disabled) { background:#dbe8fb; color:var(--blue-deep); border-color:transparent; }
+.session-rename { width:100%; margin:0; padding:9px 10px; border:1px solid #7da4e8; border-radius:10px; background:#fff; font-size:12.5px; outline:none; box-shadow:0 0 0 3px rgba(46,108,229,.1); }
+.session-menu-mask { position:fixed; inset:0; z-index:35; }
+.session-menu { position:fixed; z-index:36; width:178px; display:flex; flex-direction:column; gap:2px; padding:6px; background:#fff; border:1px solid var(--line); border-radius:12px; box-shadow:0 14px 38px rgba(20,40,75,.18); animation:menuIn .14s ease both; }
+.session-menu > button { width:100%; border:0; background:transparent; text-align:left; padding:7px 9px; font-size:12px; }
+.session-menu > button:hover:not(:disabled) { background:var(--panel); }
+.session-menu .danger-text { color:#b43b3b; }
+.session-menu-title { margin:4px 6px 2px; font-size:12.5px; font-weight:650; color:#25364e; }
+.session-menu-note { margin:0 6px 4px; font-size:11px; color:var(--muted); }
+.session-menu-row { display:flex; justify-content:flex-end; gap:6px; margin-top:4px; }
+.session-menu-row button { width:auto; }
+@keyframes menuIn { from { opacity:0; transform:translateY(-4px) scale(.97); } to { opacity:1; transform:none; } }
+.message-actions { display:flex; gap:4px; margin-top:10px; padding-top:8px; border-top:1px solid #edf1f6; opacity:.72; transition:opacity .18s ease; }
+.message:hover .message-actions, .message:focus-within .message-actions { opacity:1; }
+.message-actions button { border:0; background:transparent; color:#7b8ca3; padding:4px 8px; font-size:11px; border-radius:7px; }
+.message-actions button:hover:not(:disabled) { background:#eef4fd; color:var(--blue-deep); border-color:transparent; }
+.message.user .message-actions { justify-content:flex-end; border-top-color:rgba(120,150,200,.14); }
+.message .bubble.editing { background:#fff; border-color:#9db9ea; }
+.edit-box textarea { width:100%; border:1px solid #cbd9eb; border-radius:9px; padding:8px 10px; line-height:1.65; resize:vertical; outline:none; color:#24364f; background:#fff; }
+.edit-box textarea:focus { border-color:#7da4e8; box-shadow:0 0 0 3px rgba(46,108,229,.09); }
+.edit-actions { display:flex; justify-content:flex-end; gap:6px; margin-top:8px; }
+.edit-actions button { padding:5px 10px; font-size:11.5px; }
+
+@media (max-width: 860px) { .topbar { align-items:flex-start; padding:12px 14px; } .topbar p { display:none; } .messages { padding:20px 15px 12px; } .composer { padding:9px 14px 10px; } .suggestion-grid { grid-template-columns:1fr; max-width:420px; } .suggestion-card { flex-direction:row; flex-wrap:wrap; align-items:center; } .suggestion-glyph { margin-bottom:0; } .suggestion-card > span:last-child { flex-basis:100%; } .alert { padding:9px 14px; } .model-pill { display:none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; scroll-behavior:auto !important; } }
 </style>

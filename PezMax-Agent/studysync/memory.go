@@ -86,6 +86,8 @@ func (s *Server) handleMemoryPut(w http.ResponseWriter, r *http.Request, userKey
 	next.Grade = in.Grade
 	next.Courses = courses
 	next.Preferences = prefs
+	next.Format = ""
+	next.Markdown = nil
 	if err := s.saveMemory(userKey, next); err != nil {
 		writeError(w, http.StatusInternalServerError, codeInternal, nil)
 		return
@@ -129,6 +131,50 @@ func (s *Server) handleMemoryRemember(w http.ResponseWriter, r *http.Request, us
 	next.Grade = in.Grade
 	next.Courses = courses
 	next.Preferences = prefs
+	next.Format = ""
+	next.Markdown = nil
+	if err := s.saveMemory(userKey, next); err != nil {
+		writeError(w, http.StatusInternalServerError, codeInternal, nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, next)
+}
+
+// PUT /v1/study/memory/markdown stores arbitrary free-form Markdown as the
+// authoritative memory content. It preserves the enabled switch and uses the
+// same optimistic revision check as structured memory.
+func (s *Server) handleMemoryMarkdownPut(w http.ResponseWriter, r *http.Request, userKey string) {
+	var in memoryMarkdownInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if in.BaseRevision == nil || *in.BaseRevision < 0 || in.Markdown == nil ||
+		!validBoundedText(*in.Markdown, maxMemoryMarkdownBytes) {
+		writeError(w, http.StatusBadRequest, codeInvalidInput, nil)
+		return
+	}
+	lock := s.lockFor(userKey)
+	lock.Lock()
+	defer lock.Unlock()
+	current, _, _, err := s.readMemory(userKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, codeInternal, nil)
+		return
+	}
+	if *in.BaseRevision != current.Revision {
+		currentRevision := current.Revision
+		writeError(w, http.StatusConflict, codeRevisionConflict, &currentRevision)
+		return
+	}
+	next := current
+	next.Revision = current.Revision + 1
+	next.UpdatedAt = nowTimestamp()
+	next.Format = "markdown"
+	next.Markdown = in.Markdown
+	next.Major = ""
+	next.Grade = nil
+	next.Courses = []Course{}
+	next.Preferences = []Preference{}
 	if err := s.saveMemory(userKey, next); err != nil {
 		writeError(w, http.StatusInternalServerError, codeInternal, nil)
 		return

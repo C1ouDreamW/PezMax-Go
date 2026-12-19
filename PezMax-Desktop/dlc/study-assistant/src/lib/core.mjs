@@ -111,7 +111,7 @@ export function sessionsPath() { return '/v1/study/sessions' }
 export function sessionPath(sessionId) { return `/v1/study/sessions/${idPart(sessionId, '会话标识')}` }
 export function turnsPath(sessionId) { return `${sessionPath(sessionId)}/turns` }
 export function turnActionPath(sessionId, turnId, action) {
-  if (!['start', 'finish', 'stop'].includes(action)) throw new Error('不支持的回合操作')
+  if (!['start', 'finish', 'stop', 'rewrite'].includes(action)) throw new Error('不支持的回合操作')
   return `${sessionPath(sessionId)}/turns/${idPart(turnId, '回合标识')}/${action}`
 }
 export function memoryPath() { return '/v1/study/memory' }
@@ -129,12 +129,16 @@ export function isAllowedSyncRequest(method, path) {
       path === '/v1/study/sessions' || /^\/v1\/study\/sessions\/[A-Za-z0-9._:-]+$/.test(path)
   }
   if (m === 'PUT') {
-    return path === '/v1/study/memory' || path === '/v1/study/memory/enabled'
+    return path === '/v1/study/memory' || path === '/v1/study/memory/enabled' || path === '/v1/study/memory/markdown' ||
+      path === '/v1/study/sessions/order'
+  }
+  if (m === 'PATCH' || m === 'DELETE') {
+    return /^\/v1\/study\/sessions\/[A-Za-z0-9._:-]+$/.test(path)
   }
   if (m === 'POST') {
     return path === '/v1/study/sessions' ||
       /^\/v1\/study\/sessions\/[A-Za-z0-9._:-]+\/turns$/.test(path) ||
-      /^\/v1\/study\/sessions\/[A-Za-z0-9._:-]+\/turns\/[A-Za-z0-9._:-]+\/(start|finish|stop)$/.test(path)
+      /^\/v1\/study\/sessions\/[A-Za-z0-9._:-]+\/turns\/[A-Za-z0-9._:-]+\/(start|finish|stop|rewrite)$/.test(path)
   }
   return false
 }
