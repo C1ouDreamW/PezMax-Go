@@ -3,8 +3,9 @@
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const unique = (values) => [...new Set(values)]
 
-export function createDlcSession({ request, pollMs = 1000, idGenerator } = {}) {
+export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapState = (value) => value } = {}) {
     if (typeof request !== 'object' || !request) throw new TypeError('request API is required')
+    if (typeof wrapState !== 'function') throw new TypeError('wrapState must be a function')
     let epoch = 0
     let disposed = false
     let initializing = null
@@ -13,7 +14,7 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator } = {}) {
     let pending = false
     let activeRequestId = ''
     const makeId = idGenerator || (() => globalThis.crypto.randomUUID())
-    const state = {
+    const state = wrapState({
         profile: { major: '', grade: '', subjects: [], goal: '', preferences: {} },
         model: { model: '', baseUrl: '', hasApiKey: false, remember: false },
         capabilities: { enabled: false },
@@ -30,7 +31,7 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator } = {}) {
         modelOpen: false,
         profileOpen: false,
         ready: false
-    }
+    })
     const fail = (error) => {
         state.errorCode =
             error?.response?.error ||

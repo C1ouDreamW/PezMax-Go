@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { reactive } from 'vue'
+import { isReactive, reactive, watch } from 'vue'
 import {
     createDlcSession,
     groupConversations,
@@ -88,6 +88,25 @@ test('owner epoch ignores an abandoned conversation response', async () => {
     assert.equal(local.selected.id, 2)
     assert.equal(local.events.length, 0)
     session.dispose()
+})
+
+test('Vue state adapter observes async initialization and selection for rendering', async () => {
+    const request = api([user])
+    const session = createDlcSession({ request, wrapState: reactive })
+    const observed = []
+    const stop = watch(() => session.state.ready, (ready) => observed.push(ready), { flush: 'sync' })
+    try {
+        assert.equal(isReactive(session.state), true)
+        await session.initialize()
+        assert.equal(session.state.ready, true)
+        assert.equal(session.state.selected.id, 'conv_1')
+        assert.deepEqual(session.state.events.map((event) => event.seq), [1])
+        assert.equal(session.state.conversations.length, 1)
+        assert.deepEqual(observed, [true])
+    } finally {
+        stop()
+        session.dispose()
+    }
 })
 
 test('two clients resume through monotonic cursors with duplicate pages ignored', async () => {
