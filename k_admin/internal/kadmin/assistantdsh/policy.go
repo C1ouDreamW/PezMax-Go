@@ -63,12 +63,21 @@ func ProviderPolicy(input ProviderConfig) ([]byte, error) {
 			"reasoningEfforts": false,
 		}},
 	}
+	// sdk-minimal starts without the model adapter. A non-insert configuration
+	// patch targets an existing row and is warned/skipped when it is absent.
+	// Register the package by name instead, alongside the default model,
+	// matching the real-process smoke's fresh sdk-minimal composition.
 	rows := []map[string]any{
-		{"id": "llm-pi-ai", "config": map[string]any{"providers": map[string]any{input.Provider: provider}}},
-		{"insert": []map[string]any{{
-			"id": "agent-default-model", "name": "@deepseek-ai/dsh-agent-default-model",
-			"config": map[string]string{"provider": input.Provider, "model": input.Model},
-		}}},
+		{"insert": []map[string]any{
+			{
+				"id": "agent-default-model", "name": "@deepseek-ai/dsh-agent-default-model",
+				"config": map[string]string{"provider": input.Provider, "model": input.Model},
+			},
+			{
+				"id": "llm-pi-ai", "name": "@deepseek-ai/dsh-llm-pi-ai",
+				"config": map[string]any{"providers": map[string]any{input.Provider: provider}},
+			},
+		}},
 	}
 	return json.MarshalIndent(rows, "", "  ")
 }
