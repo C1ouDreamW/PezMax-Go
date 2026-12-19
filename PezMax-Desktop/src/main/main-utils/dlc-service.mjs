@@ -113,10 +113,11 @@ export function verifyCatalogEnvelope(envelope, trustKeys) {
       throw codedError('DLC_CATALOG_INVALID')
     }
     seen.add(item.id)
+    if (item.slot !== undefined && item.slot !== 'assistant.workspace') throw codedError('DLC_CATALOG_INVALID')
     packages.push({
       id: item.id, name: item.name.trim(), version: item.version, description: item.description,
       format: 'html', size: item.size, sha256: item.sha256, minHostVersion: item.minHostVersion,
-      publishedAt: new Date(item.publishedAt).toISOString()
+      publishedAt: new Date(item.publishedAt).toISOString(), ...(item.slot ? { slot: item.slot } : {})
     })
   }
   return { schema: 1, packages, keyId }
@@ -140,7 +141,8 @@ function normaliseState(raw) {
         !Number.isFinite(Date.parse(record.installedAt))) continue
     state.installed[id] = {
       version: record.version, sha256: record.sha256, enabled: record.enabled,
-      installedAt: new Date(record.installedAt).toISOString()
+      installedAt: new Date(record.installedAt).toISOString(),
+      ...(record.slot === 'assistant.workspace' ? { slot: record.slot } : {})
     }
   }
   return state
@@ -298,7 +300,8 @@ export function createDlcService({
       atomicWrite(target, data, 0o600)
       const next = { schema: 1, installed: { ...state.installed, [id]: {
         version: item.version, sha256: item.sha256,
-        enabled: previous ? previous.enabled : true, installedAt: now().toISOString()
+        enabled: previous ? previous.enabled : true, installedAt: now().toISOString(),
+        ...(item.slot ? { slot: item.slot } : {})
       } } }
       try { saveState(next) } catch { throw codedError('DLC_UNAVAILABLE') }
       if (previous && previous.version !== item.version) {

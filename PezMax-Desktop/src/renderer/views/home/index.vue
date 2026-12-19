@@ -3,14 +3,16 @@
     <div class="ide-body" :class="{ 'is-resizing': isResizing }">
       <ActivityBar
         :active-view="activeView"
+        :librarian-ready="librarianReady"
         @change-view="handleViewChange"
         @open-donate="donateVisible = true"
         @open-settings="settingsVisible = true"
         @open-dlc="dlcVisible = true"
+        @open-librarian="openLibrarian"
       />
 
-      <div v-if="assistantVisited" v-show="activeView === 'assistant'" class="assistant-workspace-host">
-        <AssistantWorkspace :active="activeView === 'assistant'" @open-resource="openAssistantResource" />
+      <div v-if="librarianReady" v-show="activeView === 'librarian'" class="librarian-workspace-host">
+        <LibrarianSlot v-if="activeView === 'librarian'" />
       </div>
 
       <transition name="view-fade" mode="out-in">
@@ -23,7 +25,7 @@
 
         <template v-else>
           <!-- 包装一个容器让 transition 能正确处理平级组件 -->
-          <div ref="rootRef" v-show="activeView !== 'assistant'" class="ide-main-content-wrapper loading-region">
+          <div ref="rootRef" v-show="activeView !== 'librarian'" class="ide-main-content-wrapper loading-region">
             <SidePanel
               :active-view="activeView"
               :width="panelWidth"
@@ -92,7 +94,7 @@
 
     <!-- 全局设置模块弹窗 -->
     <SettingsModal v-model="settingsVisible" />
-    <DlcCenter v-model="dlcVisible" />
+    <DlcCenter v-model="dlcVisible" @changed="refreshLibrarian" @open="openLibrarian" />
     <DonateModal v-model="donateVisible" />
 
     <ReportFileDialog
@@ -158,6 +160,8 @@ import MainEditor from './components/MainEditor.vue'
 import FileInfoDrawer from './components/FileInfoDrawer.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import DlcCenter from './components/DlcCenter.vue'
+import { dlcCall, dlcErrorText } from '@/api/dlc'
+import LibrarianSlot from '@/components/assistant/LibrarianSlot.vue'
 import { sortFileTree } from '@/utils/fileTreeSort.mjs'
 import { searchFileTree } from '@/utils/file-tree-search.mjs'
 import DonateModal from './components/DonateModal.vue'
@@ -182,7 +186,6 @@ import { listBookmarkFavorite, addBookmarkFavorite, delBookmarkFavorite } from '
 import { confirmInkNavigation } from '@/utils/ink/ink-lifecycle.mjs'
 
 defineOptions({ name: 'HomeWorkspace' })
-const AssistantWorkspace = defineAsyncComponent(() => import('@/components/assistant/AssistantWorkspace.vue'))
 
 // const activeView = ref('explorer')
 // 状态管理
@@ -198,15 +201,13 @@ const normalizeView = (v) => {
     v === 'bookmark' ||
     v === 'reportUser' ||
     v === 'ebook' ||
-    v === 'assistant' ||
+    v === 'librarian' ||
     v === 'none'
   ) return v
   return 'explorer'
 }
 
-const activeView = ref(normalizeView(route.query.view)) // explorer, rank, upload, none
-const assistantVisited = ref(false)
-watch(activeView, (view) => { if (view === 'assistant') assistantVisited.value = true }, { immediate: true })
+const activeView = ref(normalizeView(route.query.view)) // explorer, rank, upload, librarian, none
 const panelWidth = ref(260)
 const isResizing = ref(false)
 const rootRef = ref(null)
@@ -215,10 +216,34 @@ const activeTab = ref('')
 const settingsVisible = ref(false)
 const dlcVisible = ref(false)
 const donateVisible = ref(false)
+const librarianReady = ref(false)
 let disposeDlcResourceListener = () => {}
 watch(() => userStore.token, (token) => {
   if (!token) void window.electronAPI?.dlc?.closeAll?.()
+  void refreshLibrarian()
 })
+
+async function refreshLibrarian() {
+  if (!userStore.token) { librarianReady.value = false; return }
+  try {
+    const installed = await dlcCall('installed')
+    librarianReady.value = Array.isArray(installed) &&
+      installed.some(item => item.id === 'study-assistant' && item.enabled && item.slot === 'assistant.workspace')
+  } catch { librarianReady.value = false }
+  if (!librarianReady.value && activeView.value === 'librarian') {
+    void router.replace({ path: '/index', query: { view: 'explorer' } })
+  }
+}
+async function openLibrarian() {
+  if (!userStore.token) { ElMessage.warning('请先登录'); return }
+  try {
+    await dlcCall('open', { token: userStore.token, userId: String(userStore.id ?? ''), nickName: userStore.nickName || '' }, 'study-assistant')
+    if (activeView.value !== 'librarian') void router.push({ path: '/index', query: { view: 'librarian' } })
+  } catch (error) {
+    ElMessage.error(dlcErrorText(error))
+    void refreshLibrarian()
+  }
+}
 
 // 文件树数据
 //lxq    allFileTreeData：原始全量数据，fileTreeData：当前展示的数据
@@ -929,6 +954,7 @@ onMounted(async () => {
   disposeDlcResourceListener = window.electronAPI?.dlc?.onOpenResource?.((resource) => {
     void openAssistantResource(resource)
   }) || (() => {})
+  await refreshLibrarian()
   isAppLoading.value = true
   appLoadingText.value = 'Synchronizing Space...'
 
@@ -1363,7 +1389,6 @@ const handleGlobalKeydown = (e) => {
       // 检查关闭标签快捷键 (CommandOrControl+W)
       if (shortcuts.closeTab && shortcuts.closeTab.includes('W') && isCmdOrCtrl && !e.shiftKey && !e.altKey && e.key.toUpperCase() === 'W') {
         e.preventDefault()
-        if (activeView.value === 'assistant') return
         if (activeTab.value) {
           closeTab(activeTab.value)
         }
@@ -1795,7 +1820,7 @@ html.dark.has-custom-bg {
 }
 
 /* 右侧内容包裹层，解决 transition 需要单根节点的问题 */
-.assistant-workspace-host {
+.librarian-workspace-host {
   display: flex;
   flex: 1;
   min-width: 0;

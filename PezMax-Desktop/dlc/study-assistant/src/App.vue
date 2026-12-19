@@ -1,7 +1,7 @@
 <template>
   <div class="study-app">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">学</span><div><b>学习助手</b><small>PezMax DLC</small></div></div>
+      <div class="brand"><span class="brand-mark">L</span><div><b>Librarian</b><small>PezMax DLC</small></div></div>
       <button class="new-chat" @click="newSession">＋ 新会话</button>
       <div class="side-label">会话</div>
       <div class="session-list">
@@ -30,7 +30,7 @@
       <section ref="messagesEl" class="messages">
         <div v-if="!current" class="empty">
           <div class="empty-mark">✦</div>
-          <h2>让学习助手从你的要求开始</h2>
+          <h2>让 Librarian 从你的要求开始</h2>
           <p>可以问试卷结构、复习计划或解释一个概念。发送后，回合会同步到你的账号；只有本机设备执行模型调用。</p>
           <button class="primary" @click="newSession">新建会话</button>
         </div>
@@ -43,7 +43,7 @@
           <article v-for="message in current.messages" :key="message.id" :class="['message', message.role]">
             <div class="avatar">{{ message.role === 'user' ? '你' : '助' }}</div>
             <div class="bubble">
-              <div class="message-meta">{{ message.role === 'user' ? '你 · 发起设备要求' : '学习助手' }}<span v-if="message.turnId === activeTurn?.id"> · 当前回合</span></div>
+              <div class="message-meta">{{ message.role === 'user' ? '你 · 发起设备要求' : 'Librarian' }}<span v-if="message.turnId === activeTurn?.id"> · 当前回合</span></div>
               <pre class="message-text">{{ message.text }}</pre>
               <div v-if="message.sources?.length" class="sources">
                 <b>Sources</b>
@@ -130,7 +130,7 @@ import {
   resolveSourceNode, sessionPath, sessionsPath, sliceChars, turnsPath, turnActionPath,
   validateMemoryJson
 } from './lib/core.mjs'
-import { callAssistant, callHostMethod, callSync, readHost, requireHost, subscribeProgress } from './lib/host.mjs'
+import { callAssistant, callHostMethod, callSync, requireHost, subscribeProgress } from './lib/host.mjs'
 
 const host = requireHost()
 const deviceId = loadOrCreateDeviceId(globalThis.localStorage)
@@ -340,7 +340,7 @@ async function executeTurn(sessionId, turn) {
     let attachments = []
     try {
       const artifact = await callHostMethod(host, 'uploadAnswerArtifact', {
-        title: '学习助手回答 · ' + new Date().toLocaleString(),
+        title: 'Librarian 回答 · ' + new Date().toLocaleString(),
         filename: `study-answer-${Date.now()}.md`, content: result.content
       })
       if (artifact?.id) attachments = [artifact.id]

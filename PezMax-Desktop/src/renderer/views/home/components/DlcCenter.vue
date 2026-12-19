@@ -92,7 +92,7 @@ import useUserStore from '@/store/modules/user'
 import { dlcCall, dlcErrorText } from '@/api/dlc'
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'changed', 'open'])
 const userStore = useUserStore()
 const signedIn = computed(() => !!userStore.token)
 const packages = ref([])
@@ -143,6 +143,7 @@ async function act(id, operation) {
   try {
     await operation()
     await load()
+    emit('changed')
   } catch (err) {
     error.value = dlcErrorText(err)
   } finally {
@@ -163,6 +164,7 @@ async function open(id) {
   error.value = ''
   try {
     await dlcCall('open', context(), id)
+    emit('open', id)
     emit('update:modelValue', false)
   } catch (err) {
     error.value = dlcErrorText(err)

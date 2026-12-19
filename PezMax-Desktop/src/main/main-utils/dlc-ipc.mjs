@@ -1,6 +1,5 @@
 import fs from 'node:fs'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { createDlcService } from './dlc-service.mjs'
 import { assistantScope } from './assistant-ipc.mjs'
 
@@ -26,7 +25,7 @@ function safeError(error) {
   let message = typeof error?.message === 'string' ? error.message : '操作失败，请稍后重试'
   // Only short fixed Chinese messages from this module or the sync service
   // may cross IPC. Never echo filesystem paths, bearer text or upstream bodies.
-  if (!/^(请|DLC|同步|当前|仅|不支持|助手|模型|API Key|请求|已停止|无法|接口|平台|文档|搜索|资源|本地|修|回|附|记忆|身份|服务|用户)/.test(message) ||
+  if (!/^(请|DLC|同步|当前|仅|不支持|助手|模型|API Key|请求|已停止|无法|附件|接口|平台|文档|搜索|资源|本地|修|回|附|记忆|身份|服务|用户)/.test(message) ||
       message.length > 400 || /[\r\n\x00]/.test(message)) {
     message = '操作失败，请稍后重试'
   }
@@ -63,18 +62,14 @@ function safeFilename(raw, fallback = 'attachment.md') {
 }
 
 export function registerDlcIpc({
-  ipcMain, app, protocol, dialog, shell, BrowserWindow, fsImpl = fs,
+  ipcMain, app, protocol, dialog, shell, fsImpl = fs,
   getMainWindow, getAssistantService, catalogBaseUrl,
   serviceUrl, trustKeys, allowInsecureHttp
 }) {
-  const __dirname = dirname(fileURLToPath(import.meta.url))
   const manager = createDlcService({
     rootDir: join(app.getPath('userData'), 'dlc'),
-    serviceUrl, trustKeys, allowInsecureHttp, hostVersion: app.getVersion()
+    hostVersion: app.getVersion(), serviceUrl, trustKeys, allowInsecureHttp
   })
-  const windows = new Map()
-  const contexts = new Map()
-  const byId = new Map()
   let closed = false
 
   function mainWindow() { return getMainWindow?.() || null }
@@ -83,73 +78,27 @@ export function registerDlcIpc({
     if (!win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
       throw Object.assign(new Error('请从 PezMax 主窗口使用 DLC 中心'), { code: 'DLC_AUTH_REQUIRED' })
     }
+    return win
   }
-  function fromDlcWindow(event) {
-    const win = windows.get(event.sender)
-    const ctx = contexts.get(event.sender.id)
-    if (!win || win.isDestroyed() || !ctx || event.senderFrame !== event.sender.mainFrame) {
-      throw Object.assign(new Error('请从 PezMax DLC 窗口打开本包'), { code: 'DLC_NOT_CONFIGURED' })
-    }
-    return ctx
-  }
-  function contextFor(token, userId, nickName) {
+  function contextFor(token, userId, nickName, owner) {
     const tokenText = typeof token === 'string' ? token : ''
     if (!tokenText || tokenText.length > 8192 || /[\r\n\x00]/.test(tokenText)) {
       throw Object.assign(new Error('请先登录再使用 DLC 中心'), { code: 'DLC_AUTH_REQUIRED' })
     }
     return {
       token: tokenText, userId: String(userId ?? '').slice(0, 160),
-      nickName: String(nickName ?? '').slice(0, 120)
+      nickName: String(nickName ?? '').slice(0, 120), owner
     }
   }
-
-  function windowTitle(id) { return `PezMax DLC · ${id}` }
-  function closeDlcWindow(id) {
-    const win = byId.get(id)
-    if (!win) return
-    byId.delete(id)
-    try { if (!win.isDestroyed()) win.close() } catch { /* ignore */ }
-  }
-  function closeAll() {
-    for (const id of [...byId.keys()]) closeDlcWindow(id)
-  }
-  function openWindow(id, context) {
-    const pkg = manager.readEnabledPackage(id)
-    const existing = byId.get(id)
-    if (existing && !existing.isDestroyed()) {
-      if (existing.isMinimized()) existing.restore()
-      existing.show()
-      existing.focus()
-      return { opened: true, reused: true }
-    }
-    const win = new BrowserWindow({
-      width: 1180, height: 820, minWidth: 900, minHeight: 600, show: false,
-      autoHideMenuBar: true, backgroundColor: '#f7f9fc', title: windowTitle(id),
-      webPreferences: {
-        preload: join(__dirname, '../preload/dlc.js'),
-        contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true
-      }
-    })
-    const owner = win.webContents.id
-    windows.set(win.webContents, win)
-    contexts.set(owner, { ...context, packageId: id, packageVersion: pkg.version })
-    byId.set(id, win)
-    win.on('ready-to-show', () => { if (!win.isDestroyed()) win.show() })
-    win.on('closed', () => {
-      contexts.delete(owner)
-      windows.delete(win.webContents)
-      if (byId.get(id) === win) byId.delete(id)
-      try { getAssistantService()?.cancelOwner(owner) } catch { /* service may be gone during quit */ }
-    })
-    // A renderer cannot navigate this window out of its installed package.
-    win.webContents.on('will-navigate', (event, url) => {
-      if (!String(url).startsWith(`${DLC_SCHEME}://${id}/`)) event.preventDefault()
-    })
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    void win.loadURL(`${DLC_SCHEME}://${id}/index.html`)
-    return { opened: true, reused: false }
+  function slotPackage(id) {
+    if (typeof id !== 'string' || id.length > 80) throw Object.assign(new Error('DLC 内容包无效'), { code: 'DLC_PACKAGE_INVALID' })
+    const record = manager.installedRecords().find(item => item.id === id && item.enabled && item.slot === 'assistant.workspace')
+    if (!record) throw Object.assign(new Error('DLC 内容包尚未安装或未启用'), { code: 'DLC_NOT_INSTALLED' })
+    return record
   }
 
+  // Embedded DLC pages are served from the installed enabled package. The
+  // sandboxed iframe has no preload/Electron API; all IO goes through RPC below.
   protocol.handle(DLC_SCHEME, async request => {
     try {
       const url = new URL(request.url)
@@ -208,7 +157,7 @@ export function registerDlcIpc({
     if (action === 'run') {
       const input = { ...(payload || {}), platformToken: ctx.token }
       return service.run(scope, input, owner, event => {
-        const win = windows.get(eventSenderForOwner(owner))
+        const win = mainWindow()
         if (win && !win.isDestroyed()) {
           try { win.webContents.send('dlc:assistant-progress', { ...event, requestId: input.requestId }) } catch { /* window closed */ }
         }
@@ -216,7 +165,6 @@ export function registerDlcIpc({
     }
     throw new Error('不支持的助手操作')
   }
-  function eventSenderForOwner(owner) { return [...windows.values()].find(win => win.webContents.id === owner)?.webContents }
 
   async function uploadAnswerArtifact(ctx, payload) {
     const title = typeof payload?.title === 'string' ? payload.title.trim().slice(0, 200) : ''
@@ -248,7 +196,7 @@ export function registerDlcIpc({
   }
 
   async function saveArtifact(ctx, artifactId, filename) {
-    if (!ARTIFACT_ID.test(String(artifactId || ''))) throw new Error('附件标识无效')
+    if (!ARTIFACT_ID.test(String(artifactId || ''))) throw Object.assign(new Error('附件标识无效'), { code: 'INVALID_INPUT' })
     const safe = safeFilename(filename, 'attachment.bin')
     let response
     try {
@@ -276,79 +224,84 @@ export function registerDlcIpc({
   function senderGuard(handler) {
     return async (event, ...args) => {
       try {
-        fromMainWindow(event)
-        return success(await handler(...args))
-      } catch (error) { return safeError(error) }
-    }
-  }
-  function hostGuard(handler) {
-    return async (event, ...args) => {
-      try {
-        const ctx = fromDlcWindow(event)
-        return success(await handler(ctx, ...args))
+        const win = fromMainWindow(event)
+        return success(await handler(win, ...args))
       } catch (error) { return safeError(error) }
     }
   }
 
-  function ctxFromMain(args, token, userId, nickName) {
-    const context = contextFor(token, userId, nickName)
-    return { ...context, userId: context.userId }
+  function ctxFromMain(context, owner) {
+    return contextFor(context?.token, context?.userId, context?.nickName, owner)
   }
 
-  ipcMain.handle('dlc:list', senderGuard(async context => {
-    const ctx = ctxFromMain(context, context?.token, context?.userId, context?.nickName)
+  ipcMain.handle('dlc:list', senderGuard(async (_win, context) => {
+    const ctx = ctxFromMain(context, _win.webContents.id)
     return manager.list(ctx.token)
   }))
-  ipcMain.handle('dlc:install', senderGuard(async (context, id) => {
-    const ctx = ctxFromMain(context, context?.token, context?.userId, context?.nickName)
+  ipcMain.handle('dlc:install', senderGuard(async (_win, context, id) => {
+    const ctx = ctxFromMain(context, _win.webContents.id)
     const result = await manager.install(ctx.token, id)
-    closeDlcWindow(id)
-    return result
+    return { ...result, slotReady: result.package?.slot === 'assistant.workspace' && result.package?.enabled === true }
   }))
-  ipcMain.handle('dlc:enable', senderGuard(async id => manager.enable(id)))
-  ipcMain.handle('dlc:disable', senderGuard(async id => { const result = manager.disable(id); closeDlcWindow(id); return result }))
-  ipcMain.handle('dlc:uninstall', senderGuard(async id => { const result = manager.uninstall(id); closeDlcWindow(id); return result }))
-  ipcMain.handle('dlc:open', senderGuard(async (context, id) => {
-    const ctx = ctxFromMain(context, context?.token, context?.userId, context?.nickName)
-    return openWindow(id, ctx)
+  ipcMain.handle('dlc:enable', senderGuard(async (_win, id) => manager.enable(id)))
+  ipcMain.handle('dlc:disable', senderGuard(async (_win, id) => manager.disable(id)))
+  ipcMain.handle('dlc:uninstall', senderGuard(async (_win, id) => manager.uninstall(id)))
+  ipcMain.handle('dlc:open', senderGuard(async (win, context, id) => {
+    const ctx = ctxFromMain(context, win.webContents.id)
+    const record = slotPackage(id || 'study-assistant')
+    // This validates login context plus installed/enabled slot, but does not
+    // create a window. HomeWorkspace mounts the embedded iframe on this result.
+    void ctx
+    return { opened: true, embedded: true, package: { id: record.id, version: record.version, slot: record.slot } }
   }))
-  ipcMain.handle('dlc:closeAll', senderGuard(async () => { closeAll(); return { closed: true } }))
+  ipcMain.handle('dlc:closeAll', senderGuard(async () => ({ closed: true })))
+  ipcMain.handle('dlc:installed', senderGuard(async () => manager.installedRecords()))
 
-  ipcMain.handle('dlc:host-context', hostGuard(async ctx => ({
-    userId: ctx.userId, nickName: ctx.nickName, packageId: ctx.packageId, packageVersion: ctx.packageVersion
-  })))
-  ipcMain.handle('dlc:host-sync', hostGuard(async (ctx, args) => {
-    const method = String(args?.method || '').toUpperCase()
-    const path = args?.path
-    if (!isAllowedSyncRequest(method, path)) throw Object.assign(new Error('不支持的同步请求路径或方法'), { code: 'INVALID_INPUT', status: 400 })
-    return syncFetch(ctx, method, path, args?.body)
-  }))
-  ipcMain.handle('dlc:host-assistant', hostGuard(async (ctx, args) => {
-    const action = args?.action
-    if (!['config', 'save', 'clear', 'run', 'cancel'].includes(action)) throw new Error('不支持的助手操作')
-    return assistantCall(ctx, action, args?.payload)
-  }))
-  ipcMain.handle('dlc:host-upload-artifact', hostGuard(async (ctx, payload) => uploadAnswerArtifact(ctx, payload)))
-  ipcMain.handle('dlc:host-save-artifact', hostGuard(async (ctx, args) => saveArtifact(ctx, args?.artifactId, args?.filename)))
-  ipcMain.handle('dlc:host-open-external', hostGuard(async (_ctx, args) => {
-    if (!isSafeExternalHttpUrl(args?.url)) throw new Error('仅允许打开真实的网页链接')
-    await shell.openExternal(args.url)
-    return { opened: true }
-  }))
-  ipcMain.handle('dlc:host-open-resource', hostGuard(async (_ctx, resource) => {
-    if (!resource || typeof resource !== 'object' || !['file', 'ebook', 'bookmark'].includes(resource.type) ||
-        typeof resource.id !== 'string' || !resource.id || typeof resource.label !== 'string' ||
-        resource.label.length > 300 || JSON.stringify(resource).length > 128 * 1024) {
-      throw new Error('平台资料节点无效，无法打开')
-    }
-    const win = mainWindow()
-    if (!win || win.isDestroyed()) throw new Error('PezMax 主窗口不可用，无法打开资料')
-    win.webContents.send('dlc:open-resource', resource)
-    if (win.isMinimized()) win.restore()
-    win.show()
-    win.focus()
-    return { opened: true }
-  }))
+  ipcMain.handle('dlc:bridge', async (event, request) => {
+    try {
+      const win = fromMainWindow(event)
+      const ctx = contextFor(request?.context?.token, request?.context?.userId, request?.context?.nickName, win.webContents.id)
+      const packageId = request?.packageId
+      const record = slotPackage(packageId)
+      const args = request?.args
+      switch (request?.method) {
+        case 'context':
+          return success({
+            userId: ctx.userId, nickName: ctx.nickName,
+            packageId: record.id, packageVersion: record.version
+          })
+        case 'sync':
+          return success(await syncFetch(ctx, String(args?.method || '').toUpperCase(), args?.path, args?.body))
+        case 'assistant': {
+          if (!['config', 'save', 'clear', 'run', 'cancel'].includes(args?.action)) throw new Error('不支持的助手操作')
+          return success(await assistantCall(ctx, args.action, args?.payload))
+        }
+        case 'uploadAnswerArtifact':
+          return success(await uploadAnswerArtifact(ctx, args))
+        case 'saveArtifact':
+          return success(await saveArtifact(ctx, args?.artifactId, args?.filename))
+        case 'openExternal':
+          if (!isSafeExternalHttpUrl(args?.url)) throw new Error('仅允许打开真实的网页链接')
+          await shell.openExternal(args.url)
+          return success({ opened: true })
+        case 'openResource': {
+          const resource = args
+          if (!resource || typeof resource !== 'object' || !['file', 'ebook', 'bookmark'].includes(resource.type) ||
+              typeof resource.id !== 'string' || !resource.id || typeof resource.label !== 'string' ||
+              resource.label.length > 300 || JSON.stringify(resource).length > 128 * 1024) {
+            throw new Error('平台资料节点无效，无法打开')
+          }
+          win.webContents.send('dlc:open-resource', resource)
+          if (win.isMinimized()) win.restore()
+          win.show()
+          win.focus()
+          return success({ opened: true })
+        }
+        default:
+          throw Object.assign(new Error('DLC 宿主桥操作无效'), { code: 'INVALID_INPUT', status: 400 })
+      }
+    } catch (error) { return safeError(error) }
+  })
 
-  return { manager, closeAll, dispose() { if (!closed) { closed = true; closeAll() } } }
+  return { manager, closeAll() {}, dispose() { closed = true } }
 }

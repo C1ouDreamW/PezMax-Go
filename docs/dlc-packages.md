@@ -2,6 +2,8 @@
 
 DLC 是可下载、可管理的前端内容包，不是新的后端执行服务。raw PezMax 桌面端只增加通用 DLC 中心，不预编学习助手。助手界面由 DLC 包提供，在用户的设备上运行；模型调用、模型凭据、本地 Agent 和检索仍在桌面本机。DLC 内容包可以是 HTML/CSS/JS，不获得 Node、文件系统或平台 bearer。
 
+> **实现更新（2026-12-19）**：本文件最初把 DLC 打开为独立 BrowserWindow，`window.dlcHost` 也来自窗口 preload。**该部分已由内嵌方案取代**：安装并启用带 `slot: "assistant.workspace"` 的 DLC 后，raw 在旧助手位置显示动态 Librarian 入口，并在同一主页的 iframe 中挂载；iframe 通过父页面 channel 校验的 postMessage RPC 调用主进程。独立 DLC 窗口和 `preload/dlc.js` 已移除。完整目标架构见 [dlc-architecture.md](dlc-architecture.md)；本文件其余目录、签名、安装与存储规则仍然适用。
+
 ## 服务端发布接口
 
 DLC 与学习同步共用最小 Go 服务；没有新的数据库、模型或 worker。服务启动配置 `STUDY_SYNC_DLC_DIR` 指向只读发布目录（为空则 DLC 关闭，接口返回 503 `DLC_UNAVAILABLE`）。目录由部署/发布工具写入，不由用户请求修改，不访问生产：
@@ -41,7 +43,7 @@ raw 桌面端在 `ActivityBar` 增加通用“DLC 中心”入口（不显示助
 - 主进程把 bearer 仅发往固定 DLC 服务，不把 token、模型 key 或原始 provider 错误暴露给 DLC。下载、验签、哈希、校验、解包都不是 DLC HTML 自己做。
 - 状态保存在 `userData/dlc/state.json`，安装正文在 `userData/dlc/installed/<id>/<version>.html`，写文件原子替换（临时文件同目录 rename）。状态记录已安装 `id,version,sha256,enabled,installedAt`，初始没有安装包。最多支持每个 id 一个当前版本；安装新版本成功后保留 `enabled` 并移除旧版本。卸载删除安装文件并清状态。
 - 管理操作：`list`（合并签名目录+本地状态，标出 installed/updateAvailable/enabled）、`install`（下载并安装当前目录版本，默认 `enabled=true`）、`enable/disable`、`uninstall`、`open`。`open` 仅允许已安装且 enabled 的 HTML 包；同一 id 只保留一个打开窗口并聚焦。禁用/卸载/换账号/主窗口关闭时关闭相关 DLC 窗口。安装/更新/卸载中断不得留下可用半成品。
-- 打开窗口使用独立 `BrowserWindow`：`contextIsolation:true`、`nodeIntegration:false`、sandbox、只挂 DLC preload；页面由自定义协议 `pezmax-dlc://<id>/index.html` 提供，内容只从已安装且 enabled 包读取，并带只允许内联脚本/样式的严格 CSP。DLC 不能直接 `file://`、Node 或任意 IPC。
+- 内嵌挂载（取代原独立窗口）：安装并启用带 `slot:"assistant.workspace"` 的包后，HomeWorkspace 在旧助手位置显示动态 Librarian 入口，并在同一主页的 `iframe` 中从 `pezmax-dlc://<id>/index.html` 加载。iframe `sandbox="allow-scripts allow-same-origin"`（独立 custom 源，不能访问父页 file:// 数据）；页面通过随机 channel 的 `postMessage` RPC 调父页，父页校验 `event.source` 后经主窗口 IPC 调用已授权能力。CSP 只允许内联脚本/样式，`connect-src 'none'`；没有 Electron preload/Node/平台 bearer。禁用或卸载隐藏入口/卸载 iframe；不创建 `BrowserWindow`。
 
 ### DLC 页面宿主桥（preload 暴露、主进程验证）
 

@@ -30,7 +30,7 @@ function packageRecord(version = '0.1.0', body = html(), overrides = {}) {
   return {
     id: 'study-assistant', name: '学习助手', version,
     description: `description ${version}`, format: 'html', size: Buffer.byteLength(body),
-    sha256: sha256(body), minHostVersion: '2.0.0', publishedAt: '2026-12-19T12:00:00Z', ...overrides
+    sha256: sha256(body), minHostVersion: '2.0.0', publishedAt: '2026-12-19T12:00:00Z', slot: 'assistant.workspace', ...overrides
   }
 }
 
@@ -80,6 +80,11 @@ test('catalog signature must match a pinned Ed25519 key before any payload is sh
   assert.throws(() => verifyCatalogEnvelope(JSON.parse(duplicate), parseTrustKeys(trustKeys)), error => error.code === 'DLC_CATALOG_INVALID')
   const tooBig = packageRecord('0.1.0', html(), { size: 8 * 1024 * 1024 + 1 })
   assert.throws(() => verifyCatalogEnvelope(JSON.parse(envelope([tooBig])), parseTrustKeys(trustKeys)), error => error.code === 'DLC_CATALOG_INVALID')
+  const unknownSlot = packageRecord('0.1.0', html(), { slot: 'other.surface' })
+  assert.throws(() => verifyCatalogEnvelope(JSON.parse(envelope([unknownSlot])), parseTrustKeys(trustKeys)), error => error.code === 'DLC_CATALOG_INVALID')
+  const legacy = packageRecord()
+  delete legacy.slot
+  assert.equal(verifyCatalogEnvelope(JSON.parse(envelope([legacy])), parseTrustKeys(trustKeys)).packages[0].slot, undefined)
 })
 
 test('endpoint accepts only HTTPS unless lab build explicitly enables HTTP', () => {
@@ -97,8 +102,10 @@ test('install downloads, verifies size/hash/html, persists state and allows enab
     assert.equal(listed.packages[0].installed, false)
     const installed = await svc.install('lab-token', 'study-assistant')
     assert.equal(installed.package.enabled, true)
+    assert.equal(installed.package.slot, 'assistant.workspace')
     assert.equal(f.downloads(), 1)
     assert.equal(svc.installedRecords().length, 1)
+    assert.equal(svc.installedRecords()[0].slot, 'assistant.workspace')
     const stored = fs.readFileSync(path.join(f.root, 'installed', 'study-assistant', '0.1.0.html'), 'utf8')
     assert.match(stored, /Study one/)
     assert.equal(svc.disable('study-assistant').enabled, false)

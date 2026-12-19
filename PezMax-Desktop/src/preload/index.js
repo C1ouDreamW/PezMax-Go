@@ -35,6 +35,13 @@ if (process.contextIsolated) {
         uninstall: (id) => ipcRenderer.invoke('dlc:uninstall', id),
         open: (context, id) => ipcRenderer.invoke('dlc:open', context, id),
         closeAll: () => ipcRenderer.invoke('dlc:closeAll'),
+        installed: () => ipcRenderer.invoke('dlc:installed'),
+        bridge: (context, method, args, packageId) => ipcRenderer.invoke('dlc:bridge', { context, method, args, packageId }),
+        onHostProgress: (callback) => {
+          const listener = (_event, data) => callback(data)
+          ipcRenderer.on('dlc:assistant-progress', listener)
+          return () => ipcRenderer.removeListener('dlc:assistant-progress', listener)
+        },
         onOpenResource: (callback) => {
           const listener = (_event, resource) => callback(resource)
           ipcRenderer.on('dlc:open-resource', listener)

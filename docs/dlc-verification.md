@@ -24,3 +24,12 @@
 - 自动记忆 remember 未接到本版 DLC 本机 Agent；后台接口已存在，界面只提供手动编辑/启停记忆。DLC run 复用 raw 的本机 `search` Agent（目录检索+模型）；raw 的独立本地知识库/RAG 界面未并入这个 DLC。
 - 回答附件是由回答文本自动生成的 `.md`，不是 Agent 生成 PDF/DOCX。真实高数考卷不在实验室目录，Sources 仅在该轮直接返回实际来源时显示；Web 搜索工具是否存在取决于本机 Agent，本版不新增 Web 搜索。
 - 更新路径由 Node 测试用合成新版本验证；线上只发布 0.1.0，人工 UI 可测安装/启停/卸载/打开。真实模型回答、模型连接测试、保存对话框与用户界面需用户亲自验收；本轮不宣称它们已真实手工通过。
+
+## 内嵌 Librarian 更新（2026-12-19 后续）
+
+- 独立 BrowserWindow 原型已被内嵌方案取代：删除 `src/preload/dlc.js`，DLC 不再创建窗口；`LibrarianSlot.vue` 在旧 `assistant-workspace-host` 位置挂载 sandbox iframe，父页用随机 channel + `event.source` 校验，经 `dlc:bridge` 主窗口 IPC 调用同步、本机 Agent、附件、外部链接/资源打开。iframe 无 `window.electronAPI`/旧 `window.dlcHost`。
+- `dlc-service` 校验并持久化可选的 `slot:"assistant.workspace"`；`/v1/dlc/catalog` 发布 Librarian 0.2.0（103,765 bytes，SHA-256 `44b610171b32d7161abd193e65f1e7720f6292a4010a6bc01e84e80ff58adc6c`）。raw 左侧 Librarian 图标仅由本地 installed+enabled+slot 状态决定；raw 旧“找资料助手”入口、`view=assistant` 路由及“我的知识库”不再可达。
+- Electron 实测：新构建重启后，在已安装 0.1.0 且 enabled 的旧状态上由渲染器 main->catalog 识别 updateAvailable；更新到 0.2.0 后记录带 `slot`。重载后左侧 `/Librarian` 按钮出现，点击后同一主 page 变为 `view=librarian`，出现**唯一** `iframe` target `pezmax-dlc://study-assistant/index.html`（没有独立 DLC page target），`.ide-main-content-wrapper` 隐藏；iframe 标题为 `Librarian · PezMax DLC`，实际渲染同步会话列表；iframe 内无 `window.electronAPI`、无 legacy host、`window.parent !== window`。
+- 首次 iframe 在 `sandbox="allow-scripts"` 下访问 localStorage 抛 SecurityError（deviceId 持久化），已改为 `allow-scripts allow-same-origin`；独立 custom 源仍与父页 file:// 不同源。重载后页面实际渲染，父页 RPC 能读到会话列表。
+- 模块化验证：停止启用 `study-assistant` 并强制重载后，主页 Librarian 图标与 iframe 都消失，路由回到 explorer；重新启用后图标恢复，点击再次在 iframe 内打开。原 no_proxy 连接测试修复也已在真实应用中返回“连接成功”。
+- 仍由用户人工验收：真实模型在 Librarian 内发送并完成一个回合、Sources 点击和保存附件；自动 remember/真实 PDF 等边界与上节相同。
