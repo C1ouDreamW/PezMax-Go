@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -203,22 +204,27 @@ func (s *supervisor) execute(execution *execution, accepted assistant.TurnAccept
 		_, _ = s.store.FinishTurn(execution.key.ownerID, execution.key.conversationID, accepted.RequestID, accepted.Generation, outcome)
 	}()
 	if execution.ctx.Err() != nil {
+		log.Printf("assistant worker failed at stage=launch_context")
 		return
 	}
 	model, err := s.store.ModelForWorker(execution.key.ownerID)
 	if err != nil {
+		log.Printf("assistant worker failed at stage=model_for_worker; details redacted")
 		return
 	}
 	profile, err := s.store.GetProfile(execution.key.ownerID)
 	if err != nil {
+		log.Printf("assistant worker failed at stage=profile; details redacted")
 		return
 	}
 	dshSession, err := s.store.DSHSessionForWorker(execution.key.ownerID, execution.key.conversationID)
 	if err != nil {
+		log.Printf("assistant worker failed at stage=session_lookup; details redacted")
 		return
 	}
 	runtimeWorker, err := s.launch(execution.ctx, execution.key.ownerID, execution.key.conversationID, profile, model, platformToken, dshSession)
 	if err != nil {
+		log.Printf("assistant worker failed at stage=sdk.initialize; details redacted")
 		return
 	}
 	defer runtimeWorker.Interrupt()
@@ -241,7 +247,9 @@ func (s *supervisor) execute(execution *execution, accepted assistant.TurnAccept
 		)
 		return err
 	})
-	if err := runtimeWorker.Prompt(execution.ctx, dshSession, text); err == nil {
+	if err := runtimeWorker.Prompt(execution.ctx, dshSession, text); err != nil {
+		log.Printf("assistant worker failed at stage=sdk.prompt; details redacted")
+	} else {
 		outcome = assistant.TurnStateCompleted
 	}
 }
