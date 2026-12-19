@@ -218,6 +218,42 @@ func (b *assistantHTTPBackend) Stop(owner int64, id, requestID string, generatio
 		Payload: map[string]any{"requestId": requestID, "generation": generation, "state": assistant.TurnStateStopped}}, nil
 }
 
+type assistantSubjectHTTPBackend struct {
+	*assistantHTTPBackend
+	calls    []assistantSubjectHTTPCall
+	response assistant.SubjectManageResponse
+	err      error
+}
+
+type assistantSubjectHTTPCall struct {
+	owner   int64
+	request assistant.SubjectManageRequest
+}
+
+func (b *assistantSubjectHTTPBackend) ManageSubjects(owner int64, request assistant.SubjectManageRequest) (assistant.SubjectManageResponse, error) {
+	b.calls = append(b.calls, assistantSubjectHTTPCall{owner: owner, request: request})
+	if b.err != nil {
+		return assistant.SubjectManageResponse{}, b.err
+	}
+	if request.Action == assistant.SubjectActionList {
+		profile := b.profiles[owner]
+		if profile.Subjects == nil {
+			profile.Subjects = []string{}
+		}
+		if profile.Preferences == nil {
+			profile.Preferences = map[string]any{}
+		}
+		rows, err := b.ListConversations(owner)
+		if err != nil {
+			return assistant.SubjectManageResponse{}, err
+		}
+		return assistant.SubjectManageResponse{
+			Profile: profile, Workspace: assistant.GlobalWorkspace, Conversations: rows, Changed: "", MovedConversations: 0,
+		}, nil
+	}
+	return b.response, nil
+}
+
 func TestAssistantHTTPRoutesKeepIdentityLeasesAndPublicStateBounded(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const credential = "identity-fixture-password"
@@ -363,5 +399,143 @@ func TestAssistantHTTPRoutesKeepIdentityLeasesAndPublicStateBounded(t *testing.T
 	capabilities := expect(http.MethodGet, "/datum/assistant/capabilities", tokens[7], nil, http.StatusOK, "")
 	if !strings.Contains(string(capabilities.Data), `"version":"`+assistantdsh.PinnedDSHVersion+`"`) || !strings.Contains(string(capabilities.Data), `"documents":false`) || !strings.Contains(string(capabilities.Data), `"ocr":false`) {
 		t.Fatalf("capabilities exceed the phase-one contract: %s", capabilities.Data)
+	}
+}
+
+func TestAssistantSubjectManageRouteAuthSchemaAndUnavailable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const credential = "identity-fixture-password"
+	identity := &assistantIdentityFixture{users: map[int64]map[string]any{}}
+	for _, id := range []int64{7, 8} {
+		identity.users[id] = map[string]any{"id": id, "status": "1", "password": credential}
+	}
+	store := &Store{conn: identity, datum: newDatumIdentity("assistant-subject-http-fixture", newFakeSecurityRedis(), time.Hour)}
+	tokens := map[int64]string{}
+	for _, owner := range []int64{7, 8} {
+		token, _, err := store.datum.IssueSession(owner, credential)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens[owner] = token
+	}
+	base := newAssistantHTTPBackend()
+	base.profiles[7] = assistant.Profile{Major: "软件", Subjects: []string{"数学"}, Preferences: map[string]any{"language": "zh"}, Revision: 2}
+	base.profiles[8] = assistant.Profile{Major: "物理", Subjects: []string{"力学"}, Revision: 1}
+	base.conversations["conv-7"] = assistant.Conversation{
+		ID: "conv-7", Title: "数学复习", Workspace: "数学", State: assistant.ConversationStateIdle, Version: 2, UpdatedAt: "2026-01-02T03:04:05Z",
+	}
+	base.owners["conv-7"] = 7
+	subjectBackend := &assistantSubjectHTTPBackend{
+		assistantHTTPBackend: base,
+		response: assistant.SubjectManageResponse{
+			Profile: base.profiles[7], Workspace: "高等数学",
+			Conversations: []assistant.Conversation{base.conversations["conv-7"]}, Changed: "高等数学", MovedConversations: 1,
+		},
+	}
+	router := gin.New()
+	store.registerAssistantRoutes(router.Group("/datum"), subjectBackend, &assistantRunnerFixture{ready: true}, true)
+	legacyRouter := gin.New()
+	store.registerAssistantRoutes(legacyRouter.Group("/datum"), newAssistantHTTPBackend(), &assistantRunnerFixture{ready: true}, true)
+
+	type response struct {
+		Error   string          `json:"error"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	send := func(engine *gin.Engine, path, token string, body any) (int, response, string) {
+		t.Helper()
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(encoded)))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		var decoded response
+		if err := json.Unmarshal(recorder.Body.Bytes(), &decoded); err != nil {
+			t.Fatalf("decode subject route: %v body=%s", err, recorder.Body.String())
+		}
+		return recorder.Code, decoded, recorder.Body.String()
+	}
+
+	const path = "/datum/assistant/subjects/manage"
+	status, result, body := send(legacyRouter, path, tokens[7], map[string]any{"action": "list"})
+	if status != http.StatusServiceUnavailable || result.Error != "ASSISTANT_UNAVAILABLE" {
+		t.Fatalf("unwired subject backend status=%d error=%q body=%s", status, result.Error, body)
+	}
+	status, result, body = send(legacyRouter, path, "", map[string]any{"action": "list"})
+	if status != http.StatusUnauthorized {
+		t.Fatalf("subject route auth status=%d error=%q body=%s", status, result.Error, body)
+	}
+
+	status, result, body = send(router, path, tokens[7], map[string]any{"action": "list"})
+	if status != http.StatusOK || result.Error != "" {
+		t.Fatalf("list status=%d error=%q body=%s", status, result.Error, body)
+	}
+	var listed assistant.SubjectManageResponse
+	if err := json.Unmarshal(result.Data, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if listed.Profile.Major != "软件" || listed.Workspace != assistant.GlobalWorkspace || listed.Changed != "" ||
+		listed.MovedConversations != 0 || len(listed.Profile.Subjects) != 1 || len(listed.Conversations) != 1 ||
+		listed.Conversations[0].Workspace != "数学" || len(subjectBackend.calls) != 1 ||
+		subjectBackend.calls[0].owner != 7 || subjectBackend.calls[0].request.Action != assistant.SubjectActionList {
+		t.Fatalf("list response/call wrong: %#v calls=%#v", listed, subjectBackend.calls)
+	}
+	for _, forbidden := range []string{"dsh_session", "dshSession", "apiKey", "token", "url", "path"} {
+		if strings.Contains(string(result.Data), forbidden) {
+			t.Fatalf("subject response leaked %q: %s", forbidden, result.Data)
+		}
+	}
+
+	status, result, body = send(router, path, tokens[8], map[string]any{"action": "list"})
+	if status != http.StatusOK || len(subjectBackend.calls) != 2 || subjectBackend.calls[1].owner != 8 {
+		t.Fatalf("owner8 list status=%d calls=%#v body=%s", status, subjectBackend.calls, body)
+	}
+	var otherListed assistant.SubjectManageResponse
+	if err := json.Unmarshal(result.Data, &otherListed); err != nil || otherListed.Profile.Major != "物理" ||
+		len(otherListed.Conversations) != 0 {
+		t.Fatalf("owner8 list leaked data: %#v err=%v", otherListed, err)
+	}
+
+	moveBody := map[string]any{
+		"action": "move", "conversationId": "conv-7", "target": "DEFAULT WORKSPACE",
+	}
+	beforeCalls := len(subjectBackend.calls)
+	for _, forbiddenField := range []string{"userId", "url", "token", "method", "dshPath", "dshSessionId"} {
+		payload := map[string]any{"action": "list"}
+		payload[forbiddenField] = "forbidden"
+		status, result, body = send(router, path, tokens[7], payload)
+		if status != http.StatusBadRequest || result.Error != assistant.CodeInvalidInput {
+			t.Fatalf("unknown field %s status=%d error=%q body=%s", forbiddenField, status, result.Error, body)
+		}
+	}
+	if len(subjectBackend.calls) != beforeCalls {
+		t.Fatalf("invalid schema reached backend: calls=%#v", subjectBackend.calls)
+	}
+	status, result, body = send(router, path, tokens[7], map[string]any{"action": "create", "name": "数学", "newName": "其他"})
+	if status != http.StatusBadRequest || result.Error != assistant.CodeInvalidInput || len(subjectBackend.calls) != beforeCalls {
+		t.Fatalf("disallowed create field status=%d error=%q calls=%d body=%s", status, result.Error, len(subjectBackend.calls), body)
+	}
+	status, result, body = send(router, path, tokens[7], map[string]any{"action": "move", "target": "数学"})
+	if status != http.StatusBadRequest || result.Error != assistant.CodeInvalidInput || len(subjectBackend.calls) != beforeCalls {
+		t.Fatalf("missing conversationId status=%d error=%q calls=%d body=%s", status, result.Error, len(subjectBackend.calls), body)
+	}
+	status, result, body = send(router, path, tokens[7], moveBody)
+	if status != http.StatusOK || result.Error != "" {
+		t.Fatalf("valid move status=%d error=%q body=%s", status, result.Error, body)
+	}
+	lastCall := subjectBackend.calls[len(subjectBackend.calls)-1]
+	if lastCall.owner != 7 || lastCall.request.Target != assistant.GlobalWorkspace || lastCall.request.ConversationID != "conv-7" {
+		t.Fatalf("move was not normalized/owner-scoped: %#v body=%s", lastCall, body)
+	}
+	var moved assistant.SubjectManageResponse
+	if err := json.Unmarshal(result.Data, &moved); err != nil || moved.Changed != "高等数学" || moved.MovedConversations != 1 ||
+		len(moved.Conversations) != 1 || moved.Workspace != "高等数学" {
+		t.Fatalf("move response shape wrong: %#v err=%v", moved, err)
 	}
 }

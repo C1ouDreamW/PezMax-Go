@@ -41,6 +41,10 @@ type fakeAssistantConn struct {
 	argsHistory [][]any
 	faults      []fakeFault
 	now         string
+
+	// profileRevisionBumpOnLock simulates another device committing between
+	// the FOR UPDATE read and the guarded profile update.
+	profileRevisionBumpOnLock bool
 }
 
 func newFakeConn() *fakeAssistantConn {
@@ -122,7 +126,18 @@ func (f *fakeAssistantConn) Query(query string, args ...any) ([]map[string]any, 
 			return nil, errors.New("fake: invalid profile owner arg")
 		}
 		if row, found := f.profiles[owner]; found {
-			return []map[string]any{rowCopy(row)}, nil
+			copied := rowCopy(row)
+			if f.profileRevisionBumpOnLock && strings.Contains(query, "FOR UPDATE") {
+				row["revision"] = scanInt64(row, "revision") + 1
+				if f.txBackend != nil && f.txBackend.activeTx != nil {
+					if _, bumpErr := f.txBackend.activeTx.Exec(
+						`UPDATE ptmj_assistant_profile SET revision = revision + 1 WHERE user_id = ?`, owner); bumpErr != nil {
+						return nil, bumpErr
+					}
+				}
+				f.profileRevisionBumpOnLock = false
+			}
+			return []map[string]any{copied}, nil
 		}
 		return nil, nil
 	case strings.Contains(query, "FROM ptmj_assistant_conversation WHERE id = ? AND user_id = ?"):
@@ -255,6 +270,21 @@ func (f *fakeAssistantConn) Exec(query string, args ...any) (result sql.Result, 
 			"goal": args[4], "preferences": args[5], "revision": int64(1), "updated_at": f.now,
 		}
 		return fakeResult{affected: 1}, nil
+	case strings.Contains(query, "UPDATE ptmj_assistant_profile") && strings.Contains(query, "SET subjects = ?"):
+		subjects, ok := argString(args, 0)
+		owner, okOwner := argInt64(args, 1)
+		expectedRevision, okRevision := argInt64(args, 2)
+		if !ok || !okOwner || !okRevision {
+			return nil, errors.New("fake: invalid profile subjects update args")
+		}
+		row, found := f.profiles[owner]
+		if !found || scanInt64(row, "revision") != expectedRevision {
+			return fakeResult{affected: 0}, nil
+		}
+		row["subjects"] = subjects
+		row["revision"] = expectedRevision + 1
+		row["updated_at"] = f.now
+		return fakeResult{affected: 1}, nil
 	case strings.Contains(query, "UPDATE ptmj_assistant_profile SET"):
 		owner, ok := argInt64(args, 5)
 		if !ok {
@@ -284,6 +314,46 @@ func (f *fakeAssistantConn) Exec(query string, args ...any) (result sql.Result, 
 		f.conversations[convID] = row
 		f.conversationOrder = append(f.conversationOrder, convID)
 		return fakeResult{affected: 1}, nil
+	case strings.Contains(query, "UPDATE ptmj_assistant_conversation") &&
+		strings.Contains(query, "SET workspace = ?") &&
+		strings.Contains(query, "WHERE id = ?"):
+		workspace, ok := argString(args, 0)
+		convID, okID := argString(args, 1)
+		owner, okOwner := argInt64(args, 2)
+		expectedWorkspace, okWorkspace := argString(args, 3)
+		if !ok || !okID || !okOwner || !okWorkspace {
+			return nil, errors.New("fake: invalid conversation move args")
+		}
+		row, found := f.conversations[convID]
+		if !found || scanInt64(row, "user_id") != owner || scanString(row, "state") != ConversationStateIdle ||
+			scanString(row, "workspace") != expectedWorkspace {
+			return fakeResult{affected: 0}, nil
+		}
+		row["workspace"] = workspace
+		row["version"] = scanInt64(row, "version") + 1
+		row["updated_at"] = f.now
+		return fakeResult{affected: 1}, nil
+	case strings.Contains(query, "UPDATE ptmj_assistant_conversation") &&
+		strings.Contains(query, "SET workspace = ?"):
+		workspace, ok := argString(args, 0)
+		owner, okOwner := argInt64(args, 1)
+		from, okFrom := argString(args, 2)
+		if !ok || !okOwner || !okFrom {
+			return nil, errors.New("fake: invalid conversation workspace batch args")
+		}
+		affected := int64(0)
+		for _, convID := range f.conversationOrder {
+			row, found := f.conversations[convID]
+			if !found || scanInt64(row, "user_id") != owner || scanString(row, "state") == ConversationStateArchived ||
+				scanString(row, "workspace") != from {
+				continue
+			}
+			row["workspace"] = workspace
+			row["version"] = scanInt64(row, "version") + 1
+			row["updated_at"] = f.now
+			affected++
+		}
+		return fakeResult{affected: affected}, nil
 	case strings.Contains(query, "UPDATE ptmj_assistant_conversation") &&
 		strings.Contains(query, "SET title = ?"):
 		title, ok := argString(args, 0)

@@ -1,6 +1,7 @@
 package kadmin
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -31,6 +32,13 @@ type assistantBackend interface {
 	Stop(int64, string, string, int64) (assistant.PublicEvent, error)
 }
 
+// assistantSubjectBackend is optional for older fixtures and deployments. The
+// route type-asserts it instead of widening assistantBackend, so an unwired
+// backend still answers a bounded unavailable error.
+type assistantSubjectBackend interface {
+	ManageSubjects(int64, assistant.SubjectManageRequest) (assistant.SubjectManageResponse, error)
+}
+
 type assistantRunner interface {
 	Start(ownerID int64, conversationID string, accepted assistant.TurnAccepted, text, platformToken string) error
 	Stop(ownerID int64, conversationID string, generation int64) error
@@ -49,6 +57,7 @@ func (s *Store) registerAssistantRoutes(datum *gin.RouterGroup, backend assistan
 	group.GET("/capabilities", api.capabilities)
 	group.GET("/profile", api.getProfile)
 	group.PUT("/profile", api.saveProfile)
+	group.POST("/subjects/manage", api.manageSubjects)
 	group.GET("/model", api.getModel)
 	group.PUT("/model", api.saveModel)
 	group.GET("/conversations", api.listConversations)
@@ -142,6 +151,42 @@ func (h *assistantHTTP) saveProfile(c *gin.Context) {
 		return
 	}
 	success(c, updated)
+}
+
+func (h *assistantHTTP) manageSubjects(c *gin.Context) {
+	owner, ok := assistantOwner(c)
+	if !ok || !assistantConversationsOnly(h.backend, c) {
+		return
+	}
+	backend, supported := h.backend.(assistantSubjectBackend)
+	if !supported {
+		assistantFailure(c, http.StatusServiceUnavailable, "ASSISTANT_UNAVAILABLE", "科目管理服务未启用")
+		return
+	}
+	var input assistant.SubjectManageRequest
+	decoder := json.NewDecoder(c.Request.Body)
+	// The subject action contract has no room for userId, URL, token, method
+	// or DSH paths; reject unknown keys before any backend call.
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
+		assistantFailure(c, http.StatusBadRequest, assistant.CodeInvalidInput, "科目管理请求格式不正确")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		assistantFailure(c, http.StatusBadRequest, assistant.CodeInvalidInput, "科目管理请求格式不正确")
+		return
+	}
+	normalized, err := assistant.ValidateSubjectManageRequest(input)
+	if err != nil {
+		assistantError(c, err)
+		return
+	}
+	result, err := backend.ManageSubjects(owner, normalized)
+	if err != nil {
+		assistantError(c, err)
+		return
+	}
+	success(c, result)
 }
 
 func (h *assistantHTTP) getModel(c *gin.Context) {

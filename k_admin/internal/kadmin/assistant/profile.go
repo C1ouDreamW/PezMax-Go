@@ -78,12 +78,9 @@ func ValidateProfile(profile Profile) (Profile, error) {
 	}
 	seenSubjects := make(map[string]struct{}, len(profile.Subjects))
 	for _, raw := range profile.Subjects {
-		subject := strings.TrimSpace(raw)
-		if subject == "" || hasControlCharacters(subject) {
-			return Profile{}, fmt.Errorf("%w: invalid subject", ErrInvalidProfile)
-		}
-		if runeCount(subject) > MaxSubjectRunes {
-			return Profile{}, fmt.Errorf("%w: subject exceeds %d characters", ErrInvalidProfile, MaxSubjectRunes)
+		subject, subjectErr := validateSubjectName(raw)
+		if subjectErr != nil {
+			return Profile{}, fmt.Errorf("%w: %v", ErrInvalidProfile, subjectErr)
 		}
 		if _, duplicate := seenSubjects[subject]; duplicate {
 			return Profile{}, fmt.Errorf("%w: duplicate subject", ErrInvalidProfile)
@@ -199,9 +196,19 @@ func (s *Store) GetProfile(ownerID int64) (Profile, error) {
 		return Profile{}, fmt.Errorf("get assistant profile: %w", err)
 	}
 	if len(rows) == 0 {
-		return Profile{Subjects: []string{}, Preferences: map[string]any{}, Revision: 0}, nil
+		return emptyProfile(), nil
 	}
-	row := rows[0]
+	return decodeProfileRow(rows[0])
+}
+
+func emptyProfile() Profile {
+	return Profile{Subjects: []string{}, Preferences: map[string]any{}, Revision: 0}
+}
+
+func decodeProfileRow(row map[string]any) (Profile, error) {
+	// Legacy rows may contain data that predates a stricter subject validator;
+	// reads keep returning exactly what is stored so callers can inspect it,
+	// while every write goes through the bounded mutation paths below.
 	profile := Profile{
 		Major:       scanString(row, "major"),
 		Grade:       scanString(row, "grade"),
