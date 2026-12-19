@@ -122,6 +122,25 @@ func TestAssistantServiceGatewayTypedErrorsAndIDBoundaries(t *testing.T) {
 	}
 }
 
+func TestAssistantServiceFactoryKeepsBearerResolver(t *testing.T) {
+	t.Setenv("KADMIN_ASSISTANT_SERVICE_URL", "https://assistant.internal.invalid")
+	backend, runner, closeBackend := newAssistantServiceGateway(true)
+	defer closeBackend()
+	if backend == nil || runner == nil {
+		t.Fatal("enabled gateway requires an Agent backend and health adapter")
+	}
+	provider, ok := backend.(interface {
+		ForRequest(context.Context, string) assistantBackend
+	})
+	if !ok {
+		t.Fatalf("factory returned an unbindable request adapter: %T", backend)
+	}
+	bound, ok := provider.ForRequest(context.Background(), "  synthetic-request-token  ").(*assistantServiceRequest)
+	if !ok || bound.token != "synthetic-request-token" || bound.parent == nil {
+		t.Fatal("factory did not preserve per-request bearer binding")
+	}
+}
+
 func writeTestJSON(t *testing.T, w http.ResponseWriter, status int, body any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")

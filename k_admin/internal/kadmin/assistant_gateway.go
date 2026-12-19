@@ -46,6 +46,8 @@ func newAssistantServiceGateway(enabled bool) (assistantBackend, assistantRunner
 		log.Printf("assistant service is not configured (%T)", err)
 		return nil, nil, nil
 	}
+	// The request adapter delegates ForRequest back to its shared parent,
+	// so the route always replaces this empty default with its real bearer.
 	return backend.ForRequest(context.Background(), ""), &assistantServiceRunner{backend: backend}, backend.Close
 }
 
@@ -100,6 +102,12 @@ func newAssistantServiceBackend(raw string) (*assistantServiceBackend, error) {
 
 func (s *assistantServiceBackend) ForRequest(ctx context.Context, token string) assistantBackend {
 	return &assistantServiceRequest{parent: s, ctx: ctx, token: strings.TrimSpace(token)}
+}
+
+// ForRequest delegates through the adapter to the shared HTTP parent. This
+// keeps the backend interface intact and lets the route bind the current bearer.
+func (r *assistantServiceRequest) ForRequest(ctx context.Context, token string) assistantBackend {
+	return r.parent.ForRequest(ctx, token)
 }
 
 func (s *assistantServiceBackend) Close() {
