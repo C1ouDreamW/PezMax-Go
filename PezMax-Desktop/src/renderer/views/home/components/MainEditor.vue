@@ -99,8 +99,9 @@
         <template v-if="currentFileObj && (currentFileObj.url || currentFileObj.type === 'local')">
           <!-- 手写笔记：PDF.js 分页渲染 + 透明笔迹层；退出后回到下方原 iframe 预览 -->
           <PdfInkViewer
-            v-if="currentInkActive"
+            v-if="currentInkMounted"
             :key="`ink-${currentFileObj.id}`"
+            :active="currentInkActive"
             :source="currentFileObj.url || ''"
             :local-path="currentFileObj.localPath || ''"
             :type="currentFileObj.type === 'local' ? 'local' : ''"
@@ -110,7 +111,8 @@
           />
           <!-- PDF 或 Word(已转PDF) 预览 -->
           <iframe
-            v-else-if="['pdf', 'doc', 'docx'].includes(currentFileObj.fileExt)"
+            v-if="['pdf', 'doc', 'docx'].includes(currentFileObj.fileExt)"
+            v-show="!currentInkActive"
             :key="`${currentFileObj.id}-${pdfJumpRevision}`"
             :src="pdfPreviewUrl"
             width="100%"
@@ -696,6 +698,9 @@ const currentEbookId = computed(() => getEbookId(currentFileObj.value))
 // 手写笔记：平台 PDF / 已转 PDF 的 Word 以文件 ID + 实际 PDF 指纹归档，本地 PDF 以内容指纹归档
 // （见 utils/ink/pdf-source.mjs）；电子书、图片等暂不支持。按标签记住是否处于笔记模式。
 const inkTabIds = ref(new Set())
+// 首次进入笔记后保留当前页已加载的笔迹视图与默认 iframe，只切换可见性；
+// 切换文件或关闭标签时随之卸载，避免为未用过的 PDF 提前承担加载成本。
+const inkMountedFileId = ref(null)
 const currentInkSupported = computed(() => {
   const file = currentFileObj.value
   if (!file || !['pdf', 'doc', 'docx'].includes(file.fileExt)) return false
@@ -704,14 +709,24 @@ const currentInkSupported = computed(() => {
   return Boolean(file.url) && /^[1-9]\d*$/.test(currentFileId.value)
 })
 const currentInkActive = computed(() => currentInkSupported.value && inkTabIds.value.has(currentFileObj.value.id))
+const currentInkMounted = computed(() =>
+  currentInkActive.value ||
+  (currentInkSupported.value && inkMountedFileId.value === currentFileObj.value?.id)
+)
 const toggleInk = (enabled) => {
   const id = currentFileObj.value?.id
   if (id === undefined) return
   const next = new Set(inkTabIds.value)
-  if (enabled) next.add(id)
+  if (enabled) {
+    next.add(id)
+    inkMountedFileId.value = id
+  }
   else next.delete(id)
   inkTabIds.value = next
 }
+watch(() => currentFileObj.value?.id, (id) => {
+  if (inkMountedFileId.value !== id) inkMountedFileId.value = null
+}, { flush: 'sync' })
 
 const currentFileIsFavorite = computed(() => {
   if (currentIsBookmark.value) {
