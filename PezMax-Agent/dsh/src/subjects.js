@@ -127,14 +127,6 @@ function clearInputProfile(profile) {
   };
 }
 
-function clearConversationRows(page) {
-  if (!isPlainObject(page) || !Array.isArray(page.rows)) {
-    throw subjectError('读取到的会话列表格式不正确，请稍后重试。', 'subject_bad_response');
-  }
-  return page.rows.filter((row) => isPlainObject(row) && typeof row.id === 'string'
-      && typeof row.title === 'string' && typeof row.workspace === 'string');
-}
-
 function describeState(profile, conversations) {
   const groups = {};
   for (const conversation of conversations) {
@@ -161,6 +153,39 @@ async function resolveContext(options) {
   return { catalog, fetchImpl, token, signal: options.signal };
 }
 
+const CONTROLLED_ERRORS = {
+  ASSISTANT_SUBJECT_REQUIRED: ['subject_invalid', '科目名不能为空。'],
+  ASSISTANT_SUBJECT_INVALID: ['subject_invalid', '科目操作参数不正确。'],
+  ASSISTANT_SUBJECT_RESERVED: ['subject_reserved', '“默认工作区”是保留工作区，不能作为科目名。'],
+  ASSISTANT_SUBJECT_DUPLICATE: ['subject_duplicate', '这个科目已经存在。'],
+  ASSISTANT_SUBJECT_LIMIT: ['subject_limit', `最多可以创建 ${MAX_SUBJECTS} 个科目。`],
+  ASSISTANT_INVALID_INPUT: ['subject_invalid', '科目操作参数不正确。'],
+  ASSISTANT_NOT_FOUND: ['subject_not_found', '科目或会话不存在，可能已经被其他操作修改。'],
+  ASSISTANT_BUSY: ['subject_conflict', '该会话正在生成，暂时不能移动。'],
+  ASSISTANT_STALE: ['subject_conflict', '科目或会话已被其他操作更新，请先重新查看当前科目再重试。'],
+};
+
+async function boundedText(response) {
+  try {
+    const raw = await response.text();
+    return typeof raw === 'string' && raw.length <= MAX_RESPONSE_BYTES ? raw : '';
+  } catch {
+    return '';
+  }
+}
+
+function controlledErrorCode(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return '';
+    const code = parsed.error;
+    if (typeof code !== 'string' || !/^[A-Z][A-Z0-9_]{0,63}$/.test(code)) return '';
+    return Object.hasOwn(CONTROLLED_ERRORS, code) ? code : '';
+  } catch {
+    return '';
+  }
+}
+
 async function request(context, method, path, body) {
   const url = `${context.catalog.baseUrl.replace(/\/+$/, '')}${path}`;
   const headers = { Authorization: `Bearer ${context.token}`, Accept: 'application/json' };
@@ -180,19 +205,24 @@ async function request(context, method, path, body) {
     try { await response.body?.cancel?.(); } catch { /* upstream body ignored */ }
     throw subjectError('平台登录已失效，请重新登录后重试。', 'subject_auth_expired');
   }
-  if (response.status === 409) {
-    try { await response.body?.cancel?.(); } catch { /* upstream body ignored */ }
-    throw subjectError('科目或会话已被其他操作更新，请先重新查看当前科目再重试。', 'subject_conflict');
-  }
   if (!response.ok) {
-    try { await response.body?.cancel?.(); } catch { /* upstream body ignored */ }
+    // Read only enough to recover an allow-listed controlled code; upstream
+    // messages are never copied into tool output or user-visible errors.
+    const raw = await boundedText(response);
+    const controlled = controlledErrorCode(raw);
+    if (controlled) {
+      const [code, message] = CONTROLLED_ERRORS[controlled];
+      throw subjectError(message, code);
+    }
+    if (response.status === 409) {
+      throw subjectError('科目或会话已被其他操作更新，请先重新查看当前科目再重试。', 'subject_conflict');
+    }
     if (response.status === 400) throw subjectError('科目操作参数不正确。', 'subject_invalid');
     if (response.status === 404) throw subjectError('科目或会话不存在，可能已经被其他操作修改。', 'subject_not_found');
     throw subjectError('科目服务暂不可用，请稍后重试。', 'subject_unavailable');
   }
-  let raw;
-  try { raw = await response.text(); } catch { throw subjectError('科目服务暂不可用，请稍后重试。', 'subject_unavailable'); }
-  if (raw.length > MAX_RESPONSE_BYTES) throw subjectError('科目服务返回的数据过大。', 'subject_bad_response');
+  const raw = await boundedText(response);
+  if (raw.length === 0) throw subjectError('科目服务返回的数据格式不正确。', 'subject_bad_response');
   let parsed;
   try { parsed = JSON.parse(raw); } catch { throw subjectError('科目服务返回的数据格式不正确。', 'subject_bad_response'); }
   if (!isPlainObject(parsed) || (parsed.code !== 0 && parsed.code !== 200)) {
@@ -201,46 +231,34 @@ async function request(context, method, path, body) {
   return parsed.data;
 }
 
-async function readProfile(context) {
-  const data = await request(context, 'GET', '/datum/assistant/profile');
-  return clearInputProfile(data);
-}
-
-async function readConversations(context) {
-  const data = await request(context, 'GET', '/datum/assistant/conversations');
-  return clearConversationRows(data);
-}
-
-async function saveProfile(context, profile) {
-  const saved = await request(context, 'PUT', '/datum/assistant/profile', profile);
-  return clearInputProfile(saved);
-}
-
-function sameProfile(profile) {
+function parseManageResponse(data) {
+  if (!isPlainObject(data)) {
+    throw subjectError('科目服务返回的数据格式不正确。', 'subject_bad_response');
+  }
+  const profile = clearInputProfile(data.profile);
+  if (!Array.isArray(data.conversations)) {
+    throw subjectError('科目服务返回的数据格式不正确。', 'subject_bad_response');
+  }
+  const conversations = data.conversations.filter((row) => isPlainObject(row)
+    && typeof row.id === 'string' && typeof row.title === 'string' && typeof row.workspace === 'string');
+  if (data.movedConversations !== undefined
+      && (!Number.isInteger(data.movedConversations) || data.movedConversations < 0)) {
+    throw subjectError('科目服务返回的数据格式不正确。', 'subject_bad_response');
+  }
+  if (data.changed !== undefined && typeof data.changed !== 'string') {
+    throw subjectError('科目服务返回的数据格式不正确。', 'subject_bad_response');
+  }
   return {
-    major: profile.major,
-    grade: profile.grade,
-    subjects: profile.subjects,
-    goal: profile.goal,
-    preferences: profile.preferences,
+    profile,
+    conversations,
+    changed: typeof data.changed === 'string' ? data.changed : '',
+    movedConversations: Number.isInteger(data.movedConversations) ? data.movedConversations : 0,
   };
 }
 
-async function moveConversations(context, conversations, from, to) {
-  let moved = 0;
-  for (const conversation of conversations) {
-    if ((conversation.workspace || 'global') !== from) continue;
-    try {
-      await request(context, 'PATCH', `/datum/assistant/conversations/${encodeURIComponent(conversation.id)}`, {
-        title: conversation.title,
-        workspace: to,
-      });
-      moved += 1;
-    } catch (error) {
-      throw subjectError(`会话移动未完成：已移动 ${moved} 个会话，其余会话可能仍在“${from}”。请重新列出科目后检查并重试。`, 'subject_partial');
-    }
-  }
-  return moved;
+async function manageAction(context, payload) {
+  const data = await request(context, 'POST', '/datum/assistant/subjects/manage', payload);
+  return parseManageResponse(data);
 }
 
 /**
@@ -251,50 +269,43 @@ export async function manageSubjects(rawArgs, options = {}) {
   const context = await resolveContext(options);
   const args = validateArgs(rawArgs);
   if (args.action === 'list') {
-    const [profile, conversations] = await Promise.all([readProfile(context), readConversations(context)]);
-    return { action: 'list', ok: true, ...describeState(profile, conversations) };
+    const state = await manageAction(context, { action: 'list' });
+    return { action: 'list', ok: true, ...describeState(state.profile, state.conversations) };
   }
 
   const name = validateSubjectName(args.name);
-  const profile = await readProfile(context);
   if (args.action === 'create') {
-    if (profile.subjects.includes(name)) throw subjectError('这个科目已经存在。', 'subject_duplicate');
-    if (profile.subjects.length >= MAX_SUBJECTS) throw subjectError(`最多可以创建 ${MAX_SUBJECTS} 个科目。`, 'subject_limit');
-    const next = { ...sameProfile(profile), subjects: [...profile.subjects, name] };
-    const saved = await saveProfile(context, next);
-    return { action: 'create', ok: true, changed: name, movedConversations: 0, ...describeState(saved, []) };
+    const state = await manageAction(context, { action: 'create', name });
+    return {
+      action: 'create',
+      ok: true,
+      changed: state.changed || name,
+      movedConversations: state.movedConversations,
+      ...describeState(state.profile, state.conversations),
+    };
   }
 
-  if (!profile.subjects.includes(name)) {
-    throw subjectError(`科目“${name}”不存在，请先用 list 查看当前科目。`, 'subject_not_found');
-  }
   if (args.action === 'rename') {
     const nextName = validateSubjectName(args.newName, '新科目名');
-    if (nextName === name) {
-      return { action: 'rename', ok: true, changed: name, movedConversations: 0, ...describeState(profile, []) };
-    }
-    if (profile.subjects.includes(nextName)) throw subjectError('这个科目已经存在。', 'subject_duplicate');
-    const conversations = await readConversations(context);
-    const moved = await moveConversations(context, conversations, name, nextName);
-    const next = { ...sameProfile(profile), subjects: profile.subjects.map((subject) => subject === name ? nextName : subject) };
-    let saved;
-    try { saved = await saveProfile(context, next); }
-    catch {
-      throw subjectError(`已移动 ${moved} 个会话，但科目名保存未完成；请重新列出科目后检查并重试。`, 'subject_partial');
-    }
-    return { action: 'rename', ok: true, changed: nextName, movedConversations: moved, ...describeState(saved, conversations.map((item) => ({ ...item, workspace: item.workspace === name ? nextName : item.workspace }))) };
+    const state = await manageAction(context, { action: 'rename', name, newName: nextName });
+    return {
+      action: 'rename',
+      ok: true,
+      changed: state.changed || nextName,
+      movedConversations: state.movedConversations,
+      ...describeState(state.profile, state.conversations),
+    };
   }
 
   if (args.action === 'delete') {
-    const conversations = await readConversations(context);
-    const moved = await moveConversations(context, conversations, name, 'global');
-    const next = { ...sameProfile(profile), subjects: profile.subjects.filter((subject) => subject !== name) };
-    let saved;
-    try { saved = await saveProfile(context, next); }
-    catch {
-      throw subjectError(`已移动 ${moved} 个会话到默认工作区，但科目删除未完成；请重新列出科目后检查并重试。`, 'subject_partial');
-    }
-    return { action: 'delete', ok: true, changed: name, movedConversations: moved, ...describeState(saved, conversations.map((item) => ({ ...item, workspace: item.workspace === name ? 'global' : item.workspace }))) };
+    const state = await manageAction(context, { action: 'delete', name });
+    return {
+      action: 'delete',
+      ok: true,
+      changed: state.changed || name,
+      movedConversations: state.movedConversations,
+      ...describeState(state.profile, state.conversations),
+    };
   }
   throw subjectError('未知的科目操作。');
 }

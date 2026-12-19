@@ -407,10 +407,119 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         if (state.selected?.id === conversationID)
             state.selected = { ...state.selected, ...updated }
     }
-    // Subjects currently reuse Profile.subjects for the folder list and
-    // Conversation.workspace for the binding. These operations compose the
-    // existing profile/conversation endpoints, so they are not a server-side
-    // transaction yet and are intentionally not exposed to the worker agent.
+    const STALE = Symbol('stale manage result')
+    function manageFailure(error) {
+        const raw =
+            error?.response?.error ||
+            error?.response?.data?.error ||
+            error?.code
+        const code =
+            typeof raw === 'string' && raw.startsWith('ASSISTANT_')
+                ? raw
+                : 'ASSISTANT_UNKNOWN'
+        // Keep only the controlled identifier; never copy upstream response body
+        // or gateway text into a user-visible error.
+        return subjectError(code)
+    }
+    function readManageResult(result) {
+        if (!result || typeof result !== 'object' || Array.isArray(result))
+            throw subjectError('ASSISTANT_UNKNOWN')
+        if (
+            !result.profile ||
+            typeof result.profile !== 'object' ||
+            Array.isArray(result.profile) ||
+            !Array.isArray(result.profile.subjects)
+        )
+            throw subjectError('ASSISTANT_UNKNOWN')
+        if (!Array.isArray(result.conversations))
+            throw subjectError('ASSISTANT_UNKNOWN')
+        if (result.conversations.some((item) => !item || typeof item !== 'object' || typeof item.id !== 'string'))
+            throw subjectError('ASSISTANT_UNKNOWN')
+        if (
+            result.movedConversations !== undefined &&
+            (!Number.isInteger(result.movedConversations) || result.movedConversations < 0)
+        )
+            throw subjectError('ASSISTANT_UNKNOWN')
+        return {
+            profile: storedProfile(result.profile),
+            conversations: result.conversations.map((item) => ({ ...item })),
+            workspace: typeof result.workspace === 'string' ? result.workspace.trim() : '',
+            changed: typeof result.changed === 'string' ? result.changed : '',
+            movedConversations: Number.isInteger(result.movedConversations) ? result.movedConversations : 0
+        }
+    }
+    // Subject changes are one server action. Validate the whole response before
+    // touching state so a malformed payload can never mix a new profile with
+    // old conversations (or vice versa).
+    function applyManageResult(result, context) {
+        const next = readManageResult(result)
+        const previousSelected = state.selected
+        const previousWorkspace = state.workspace
+        const matchedSelected = previousSelected
+            ? next.conversations.find((item) => item.id === previousSelected.id)
+            : undefined
+        if (context.action === 'create') {
+            stopPolling()
+            epoch++
+            activeRequestId = ''
+            Object.assign(state, {
+                profile: next.profile,
+                conversations: next.conversations,
+                selected: null,
+                events: [],
+                nextAfter: 0,
+                workspace: next.workspace || context.name,
+                busy: false,
+                stopping: false,
+                error: '',
+                errorCode: ''
+            })
+            return
+        }
+        const patch = {
+            profile: next.profile,
+            conversations: next.conversations
+        }
+        if (previousSelected && matchedSelected) {
+            const latest = {
+                ...matchedSelected,
+                version: Math.max(Number(matchedSelected.version) || 0, Number(previousSelected.version) || 0)
+            }
+            patch.selected = latest
+            patch.workspace = latest.workspace || DEFAULT_WORKSPACE
+        } else if (!previousSelected) {
+            if (context.action === 'rename' && previousWorkspace === context.name)
+                patch.workspace = next.workspace || context.newName
+            else if (context.action === 'delete' && previousWorkspace === context.name)
+                patch.workspace = next.workspace || DEFAULT_WORKSPACE
+        } else if (context.action === 'rename' && previousWorkspace === context.name) {
+            patch.workspace = next.workspace || context.newName
+        } else if (context.action === 'delete' && previousWorkspace === context.name) {
+            patch.workspace = next.workspace || DEFAULT_WORKSPACE
+        }
+        Object.assign(state, patch)
+    }
+    async function runManageAction(payload, life) {
+        if (typeof request.manageSubjects !== 'function')
+            throw subjectError('ASSISTANT_UNAVAILABLE')
+        let result
+        try {
+            result = await request.manageSubjects(payload)
+        } catch (error) {
+            if (disposed || life !== accountEpoch) return STALE
+            throw manageFailure(error)
+        }
+        if (disposed || life !== accountEpoch) return STALE
+        return result
+    }
+    async function listSubjects() {
+        if (disposed) throw subjectError('ASSISTANT_UNAVAILABLE')
+        const life = accountEpoch
+        const result = await runManageAction({ action: 'list' }, life)
+        if (result === STALE) return state.profile
+        applyManageResult(result, { action: 'list' })
+        return state.profile
+    }
     async function createSubject(rawName) {
         if (disposed) throw subjectError('ASSISTANT_UNAVAILABLE')
         const name = normalizeSubjectName(rawName)
@@ -418,10 +527,9 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         if (subjects.includes(name)) throw subjectError('ASSISTANT_SUBJECT_DUPLICATE')
         if (subjects.length >= MAX_SUBJECTS) throw subjectError('ASSISTANT_SUBJECT_LIMIT')
         const life = accountEpoch
-        const saved = await request.saveProfile(profileInput(state.profile, [...subjects, name]))
-        if (disposed || life !== accountEpoch) return state.profile
-        state.profile = storedProfile(saved)
-        chooseWorkspace(name)
+        const result = await runManageAction({ action: 'create', name }, life)
+        if (result === STALE) return state.profile
+        applyManageResult(result, { action: 'create', name })
         return state.profile
     }
     async function renameSubject(workspace, rawName) {
@@ -435,23 +543,12 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
             throw subjectError('ASSISTANT_SUBJECT_DUPLICATE')
         const known = subjects.includes(from) || state.conversations.some((item) => (item.workspace || DEFAULT_WORKSPACE) === from)
         if (!known) throw subjectError('ASSISTANT_SUBJECT_INVALID')
-        let nextSubjects
-        if (subjects.includes(from)) nextSubjects = subjects.map((subject) => (subject === from ? to : subject))
-        else {
-            if (subjects.length >= MAX_SUBJECTS) throw subjectError('ASSISTANT_SUBJECT_LIMIT')
-            nextSubjects = [...subjects, to]
-        }
+        if (!subjects.includes(from) && subjects.length >= MAX_SUBJECTS)
+            throw subjectError('ASSISTANT_SUBJECT_LIMIT')
         const life = accountEpoch
-        const moving = state.conversations.filter((item) => (item.workspace || DEFAULT_WORKSPACE) === from)
-        for (const item of moving) {
-            const updated = await request.update(item.id, { title: item.title, workspace: to })
-            if (disposed || life !== accountEpoch) return state.profile
-            applyConversationUpdate(item.id, updated || { ...item, workspace: to })
-        }
-        const saved = await request.saveProfile(profileInput(state.profile, nextSubjects))
-        if (disposed || life !== accountEpoch) return state.profile
-        state.profile = storedProfile(saved)
-        if (state.workspace === from) state.workspace = to
+        const result = await runManageAction({ action: 'rename', name: from, newName: to }, life)
+        if (result === STALE) return state.profile
+        applyManageResult(result, { action: 'rename', name: from, newName: to })
         return state.profile
     }
     async function deleteSubject(workspace) {
@@ -459,21 +556,12 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         const from = String(workspace ?? '').trim()
         if (!from || from === DEFAULT_WORKSPACE) throw subjectError('ASSISTANT_SUBJECT_RESERVED')
         const subjects = Array.isArray(state.profile.subjects) ? state.profile.subjects : []
-        const nextSubjects = subjects.filter((subject) => subject !== from)
         const moving = state.conversations.filter((item) => (item.workspace || DEFAULT_WORKSPACE) === from)
-        if (nextSubjects.length === subjects.length && moving.length === 0) return state.profile
+        if (!subjects.includes(from) && moving.length === 0) return state.profile
         const life = accountEpoch
-        for (const item of moving) {
-            const updated = await request.update(item.id, { title: item.title, workspace: DEFAULT_WORKSPACE })
-            if (disposed || life !== accountEpoch) return state.profile
-            applyConversationUpdate(item.id, updated || { ...item, workspace: DEFAULT_WORKSPACE })
-        }
-        if (nextSubjects.length !== subjects.length) {
-            const saved = await request.saveProfile(profileInput(state.profile, nextSubjects))
-            if (disposed || life !== accountEpoch) return state.profile
-            state.profile = storedProfile(saved)
-        }
-        if (state.workspace === from) state.workspace = DEFAULT_WORKSPACE
+        const result = await runManageAction({ action: 'delete', name: from }, life)
+        if (result === STALE) return state.profile
+        applyManageResult(result, { action: 'delete', name: from })
         return state.profile
     }
     async function reorderSubject(fromRaw, targetRaw, position = 'before') {
@@ -486,14 +574,21 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         if (!subjects.includes(from) || !subjects.includes(target))
             throw subjectError('ASSISTANT_SUBJECT_INVALID')
         if (from === target) return state.profile
-        const order = subjects.filter((subject) => subject !== from)
-        let index = order.indexOf(target)
-        if (position === 'after') index += 1
-        order.splice(index, 0, from)
+        const normalizedPosition = position === 'after' ? 'after' : 'before'
         const life = accountEpoch
-        const saved = await request.saveProfile(profileInput(state.profile, order))
-        if (disposed || life !== accountEpoch) return state.profile
-        state.profile = storedProfile(saved)
+        const result = await runManageAction({
+            action: 'reorder',
+            name: from,
+            target,
+            position: normalizedPosition
+        }, life)
+        if (result === STALE) return state.profile
+        applyManageResult(result, {
+            action: 'reorder',
+            name: from,
+            target,
+            position: normalizedPosition
+        })
         return state.profile
     }
     async function moveConversation(conversationID, rawWorkspace) {
@@ -507,14 +602,16 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         if (!known) throw subjectError('ASSISTANT_SUBJECT_INVALID')
         const current = conversation.workspace || DEFAULT_WORKSPACE
         if (current === target) return conversation
-        if (conversation.state === 'running') throw subjectError('ASSISTANT_BUSY')
+        if (
+            conversation.state === 'running' ||
+            (state.selected?.id === conversationID && state.selected.state === 'running')
+        )
+            throw subjectError('ASSISTANT_BUSY')
         const life = accountEpoch
-        const updated = await request.update(conversationID, { title: conversation.title, workspace: target })
-        if (disposed || life !== accountEpoch) return conversation
-        const changed = updated && typeof updated === 'object' ? updated : { ...conversation, workspace: target }
-        applyConversationUpdate(conversationID, changed)
-        if (state.selected?.id === conversationID) state.workspace = target
-        return { ...conversation, ...changed }
+        const result = await runManageAction({ action: 'move', conversationId: conversationID, target }, life)
+        if (result === STALE) return conversation
+        applyManageResult(result, { action: 'move', conversationId: conversationID, target })
+        return state.conversations.find((item) => item.id === conversationID) || conversation
     }
     function dispose() {
         ++epoch
@@ -555,6 +652,7 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         update,
         archive,
         chooseWorkspace,
+        listSubjects,
         createSubject,
         renameSubject,
         deleteSubject,

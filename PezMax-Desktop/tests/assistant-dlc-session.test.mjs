@@ -245,18 +245,24 @@ test('new chats stay in the default workspace until a subject folder is chosen',
     session.dispose()
 })
 
-test('subject folders create, rename and delete while preserving profile fields and moving chats', async () => {
+test('subject folders create, rename and delete through one manage action while preserving profile fields', async () => {
     let revision = 1
     let savedProfile = {
         major: '计算机科学', grade: '本科', subjects: ['高等数学'], goal: '期末复习',
         preferences: { language: 'zh' }, revision
     }
-    const savedPayloads = []
+    const manageCalls = []
     const rows = [{ ...conversation, id: 'conv_math', title: '高数复习', workspace: '高等数学' }]
+    const cloneProfile = () => ({
+        ...savedProfile,
+        subjects: [...savedProfile.subjects],
+        preferences: { ...savedProfile.preferences }
+    })
+    const cloneRows = () => rows.map((item) => ({ ...item }))
     const request = {
         ...api(),
-        getProfile: async () => ({ ...savedProfile, subjects: [...savedProfile.subjects] }),
-        list: async () => ({ rows: rows.map((item) => ({ ...item })) }),
+        getProfile: async () => cloneProfile(),
+        list: async () => ({ rows: cloneRows() }),
         get: async (id) => ({ ...rows.find((item) => item.id === id) }),
         events: async (_id, after = 0) => ({ events: [], nextAfter: after }),
         create: async (input) => {
@@ -264,16 +270,67 @@ test('subject folders create, rename and delete while preserving profile fields 
             rows.push(row)
             return { ...row }
         },
-        update: async (id, input) => {
-            const row = rows.find((item) => item.id === id)
-            Object.assign(row, { title: input.title, workspace: input.workspace, version: row.version + 1 })
-            return { ...row }
-        },
-        saveProfile: async (input) => {
-            savedPayloads.push(input)
-            revision += 1
-            savedProfile = { ...input, revision }
-            return { ...savedProfile, subjects: [...input.subjects], preferences: { ...input.preferences } }
+        update: async () => { throw new Error('subject operations must not PATCH conversations') },
+        saveProfile: async () => { throw new Error('subject operations must not PUT profile') },
+        manageSubjects: async (input) => {
+            manageCalls.push(input)
+            if (input.action === 'create') {
+                savedProfile = {
+                    ...savedProfile,
+                    subjects: [...savedProfile.subjects, input.name],
+                    revision: ++revision
+                }
+                return {
+                    profile: cloneProfile(),
+                    workspace: input.name,
+                    conversations: cloneRows(),
+                    changed: input.name,
+                    movedConversations: 0
+                }
+            }
+            if (input.action === 'rename') {
+                let moved = 0
+                for (const row of rows) {
+                    if ((row.workspace || 'global') === input.name) {
+                        row.workspace = input.newName
+                        moved += 1
+                    }
+                }
+                savedProfile = {
+                    ...savedProfile,
+                    subjects: savedProfile.subjects.map((subject) => subject === input.name ? input.newName : subject),
+                    revision: ++revision
+                }
+                return {
+                    profile: cloneProfile(),
+                    workspace: input.newName,
+                    conversations: cloneRows(),
+                    changed: input.newName,
+                    movedConversations: moved
+                }
+            }
+            if (input.action === 'delete') {
+                let moved = 0
+                for (const row of rows) {
+                    if ((row.workspace || 'global') === input.name) {
+                        row.workspace = 'global'
+                        moved += 1
+                    }
+                }
+                savedProfile = {
+                    ...savedProfile,
+                    subjects: savedProfile.subjects.filter((subject) => subject !== input.name),
+                    revision: ++revision
+                }
+                return {
+                    profile: cloneProfile(),
+                    workspace: 'global',
+                    conversations: cloneRows(),
+                    changed: input.name,
+                    movedConversations: moved
+                }
+            }
+            throw Object.assign(new Error('unexpected action'), { code: 'ASSISTANT_UNKNOWN' })
         }
     }
     const session = createDlcSession({ request })
@@ -317,7 +374,13 @@ test('subject folders create, rename and delete while preserving profile fields 
         ]),
         [['global', ['conv_code']], ['高数', ['conv_math']]]
     )
-    assert.equal(savedPayloads.every((payload) => payload.major === '计算机科学' && payload.grade === '本科'), true)
+    assert.deepEqual(manageCalls, [
+        { action: 'create', name: '程序设计' },
+        { action: 'rename', name: '程序设计', newName: '编程' },
+        { action: 'delete', name: '编程' },
+        { action: 'rename', name: '高等数学', newName: '高数' }
+    ])
+    assert.equal(manageCalls.every((payload) => !('userId' in payload) && !('url' in payload) && !('token' in payload)), true)
 
     await assert.rejects(session.createSubject('   '), (error) => error.code === 'ASSISTANT_SUBJECT_REQUIRED')
     await assert.rejects(session.createSubject('默认工作区'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
@@ -329,8 +392,10 @@ test('subject folders create, rename and delete while preserving profile fields 
     await assert.rejects(session.deleteSubject('global'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
     await assert.rejects(session.renameSubject('不存在的科目', '其他'), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
     assert.throws(() => normalizeSubjectName('课'.repeat(65)), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
+    assert.equal(manageCalls.length, 4, 'invalid input is rejected before any manage request')
     session.state.profile.subjects = Array.from({ length: 12 }, (_, index) => `科目${index + 1}`)
     await assert.rejects(session.createSubject('新科目'), (error) => error.code === 'ASSISTANT_SUBJECT_LIMIT')
+    assert.equal(manageCalls.length, 4, 'subject limit is rejected before any manage request')
     session.dispose()
 })
 
@@ -341,30 +406,63 @@ test('subjects can be reordered and idle conversations can move between subject 
     }
     const rows = [
         { ...conversation, id: 'conv_math', title: '高数复习', workspace: '高等数学' },
-        { ...conversation, id: 'conv_algebra', title: '线代复习', workspace: '线性代数' }
+        { ...conversation, id: 'conv_algebra', title: '线代复习', workspace: '线性代数' },
+        { ...conversation, id: 'conv_busy', title: '运行中的会话', workspace: '高等数学', state: 'running' }
     ]
+    const manageCalls = []
+    const cloneProfile = () => ({
+        ...savedProfile,
+        subjects: [...savedProfile.subjects],
+        preferences: { ...savedProfile.preferences }
+    })
+    const cloneRows = () => rows.map((item) => ({ ...item }))
     const request = {
         ...api(),
-        getProfile: async () => ({ ...savedProfile, subjects: [...savedProfile.subjects] }),
-        list: async () => ({ rows: rows.map((item) => ({ ...item })) }),
+        getProfile: async () => cloneProfile(),
+        list: async () => ({ rows: cloneRows() }),
         get: async (id) => ({ ...rows.find((item) => item.id === id) }),
         events: async (_id, after = 0) => ({ events: [], nextAfter: after }),
-        saveProfile: async (input) => {
-            savedProfile = { ...input, revision: savedProfile.revision + 1 }
-            return { ...savedProfile, subjects: [...input.subjects], preferences: { ...input.preferences } }
-        },
-        update: async (id, input) => {
-            const row = rows.find((item) => item.id === id)
-            Object.assign(row, { title: input.title, workspace: input.workspace, version: row.version + 1, updatedAt: 'moved' })
-            return { ...row }
+        update: async () => { throw new Error('subject operations must not PATCH conversations') },
+        saveProfile: async () => { throw new Error('subject operations must not PUT profile') },
+        manageSubjects: async (input) => {
+            manageCalls.push(input)
+            if (input.action === 'reorder') {
+                const order = savedProfile.subjects.filter((subject) => subject !== input.name)
+                let index = order.indexOf(input.target)
+                if (input.position === 'after') index += 1
+                order.splice(index, 0, input.name)
+                savedProfile = { ...savedProfile, subjects: order, revision: ++savedProfile.revision }
+                return {
+                    profile: cloneProfile(),
+                    workspace: 'global',
+                    conversations: cloneRows(),
+                    changed: input.name,
+                    movedConversations: 0
+                }
+            }
+            if (input.action === 'move') {
+                const row = rows.find((item) => item.id === input.conversationId)
+                row.workspace = input.target
+                row.version += 1
+                return {
+                    profile: cloneProfile(),
+                    workspace: input.target,
+                    conversations: cloneRows(),
+                    changed: input.conversationId,
+                    movedConversations: 1
+                }
+            }
+            throw Object.assign(new Error('unexpected action'), { code: 'ASSISTANT_UNKNOWN' })
         }
     }
     const session = createDlcSession({ request })
     await session.initialize()
     await session.select(rows[0])
+    assert.equal(session.state.workspace, '高等数学')
     await session.reorderSubject('程序设计', '高等数学', 'before')
     assert.deepEqual(session.state.profile.subjects, ['程序设计', '高等数学', '线性代数'])
     assert.deepEqual(savedProfile.subjects, ['程序设计', '高等数学', '线性代数'])
+    assert.equal(session.state.workspace, '高等数学', 'reordering must not overwrite the current workspace with the response field')
     assert.equal(savedProfile.major, '计算机科学')
     assert.equal(savedProfile.grade, '本科')
     assert.equal(savedProfile.goal, '期末复习')
@@ -378,8 +476,154 @@ test('subjects can be reordered and idle conversations can move between subject 
     assert.equal(session.state.selected.workspace, '线性代数')
     assert.equal(session.state.workspace, '线性代数')
     assert.equal(rows.find((item) => item.id === 'conv_algebra').workspace, '线性代数')
+    const callsBeforeRejected = manageCalls.length
     await assert.rejects(session.moveConversation('conv_algebra', '不存在'), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
+    await assert.rejects(session.moveConversation('conv_busy', '线性代数'), (error) => error.code === 'ASSISTANT_BUSY')
     await assert.rejects(session.reorderSubject('global', '程序设计'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
+    assert.equal(manageCalls.length, callsBeforeRejected, 'unknown workspace, busy move and reserved reorder fail before HTTP')
+    assert.deepEqual(manageCalls, [
+        { action: 'reorder', name: '程序设计', target: '高等数学', position: 'before' },
+        { action: 'reorder', name: '线性代数', target: '程序设计', position: 'after' },
+        { action: 'move', conversationId: 'conv_math', target: '线性代数' }
+    ])
+    session.dispose()
+})
+
+test('listSubjects and successful manage actions replace profile and conversations atomically', async () => {
+    const calls = []
+    const oldRows = [{ ...conversation, id: 'conv_old', workspace: '旧科目', version: 1 }]
+    const newRows = [{ ...conversation, id: 'conv_old', workspace: '新科目', version: 2 }]
+    const request = {
+        ...api(),
+        getProfile: async () => ({ ...profile, subjects: ['旧科目'], revision: 1 }),
+        list: async () => ({ rows: oldRows.map((row) => ({ ...row })) }),
+        get: async (id) => ({ ...oldRows[0], id }),
+        events: async () => ({ events: [], nextAfter: 0 }),
+        manageSubjects: async (input) => {
+            calls.push(input)
+            return {
+                profile: { ...profile, subjects: ['新科目', '第二科目'], revision: 2 },
+                workspace: 'global',
+                conversations: newRows.map((row) => ({ ...row })),
+                changed: '旧科目',
+                movedConversations: 1
+            }
+        }
+    }
+    const session = createDlcSession({ request })
+    await session.initialize()
+    assert.equal(session.state.selected.id, 'conv_old')
+    assert.equal(session.state.workspace, '旧科目')
+    await session.listSubjects()
+    assert.deepEqual(calls, [{ action: 'list' }])
+    assert.deepEqual(session.state.profile.subjects, ['新科目', '第二科目'])
+    assert.equal(session.state.profile.revision, 2)
+    assert.deepEqual(session.state.conversations.map((item) => [item.id, item.workspace, item.version]), [
+        ['conv_old', '新科目', 2]
+    ])
+    assert.equal(session.state.selected.workspace, '新科目')
+    assert.equal(session.state.workspace, '新科目')
+    session.dispose()
+})
+
+test('failed or malformed manage responses preserve controlled errors and leave old profile/conversations untouched', async () => {
+    const rows = [{ ...conversation, id: 'conv_math', workspace: '高等数学', version: 3 }]
+    let mode = 'malformed'
+    const request = {
+        ...api(),
+        getProfile: async () => ({ ...profile, subjects: ['高等数学'], revision: 4 }),
+        list: async () => ({ rows: rows.map((row) => ({ ...row })) }),
+        get: async (id) => ({ ...rows[0], id }),
+        events: async () => ({ events: [], nextAfter: 0 }),
+        manageSubjects: async () => {
+            if (mode === 'malformed') {
+                return {
+                    profile: { ...profile, subjects: ['不应写入'], revision: 5 },
+                    conversations: undefined,
+                    workspace: '不应写入',
+                    changed: '不应写入',
+                    movedConversations: 1
+                }
+            }
+            throw Object.assign(new Error('upstream response body secret should not be displayed'), {
+                response: {
+                    status: 409,
+                    data: {
+                        error: 'ASSISTANT_SUBJECT_INVALID',
+                        message: 'upstream response body secret should not be displayed'
+                    }
+                }
+            })
+        }
+    }
+    const session = createDlcSession({ request })
+    await session.initialize()
+    const beforeProfile = JSON.stringify(session.state.profile)
+    const beforeRows = JSON.stringify(session.state.conversations)
+    const beforeWorkspace = session.state.workspace
+    const beforeSelected = JSON.stringify(session.state.selected)
+
+    await assert.rejects(session.renameSubject('高等数学', '新名'), (error) => error.code === 'ASSISTANT_UNKNOWN')
+    assert.equal(JSON.stringify(session.state.profile), beforeProfile)
+    assert.equal(JSON.stringify(session.state.conversations), beforeRows)
+    assert.equal(session.state.workspace, beforeWorkspace)
+    assert.equal(JSON.stringify(session.state.selected), beforeSelected)
+
+    mode = 'controlled-error'
+    await assert.rejects(session.renameSubject('高等数学', '新名'), (error) => {
+        assert.equal(error.code, 'ASSISTANT_SUBJECT_INVALID')
+        return !error.message.includes('secret') && !error.message.includes('upstream') && !error.message.includes('{')
+    })
+    assert.equal(JSON.stringify(session.state.profile), beforeProfile)
+    assert.equal(JSON.stringify(session.state.conversations), beforeRows)
+    assert.equal(session.state.errorCode, '')
+    assert.equal(JSON.stringify(session.state).includes('secret'), false)
+
+    delete request.manageSubjects
+    await assert.rejects(session.listSubjects(), (error) => error.code === 'ASSISTANT_UNAVAILABLE')
+    session.dispose()
+})
+
+test('owner epoch ignores a subject manage response that resolves after dispose and account switch', async () => {
+    const pending = delayed()
+    const owner = { id: 7 }
+    let manageCalls = 0
+    const request = {
+        ...api(),
+        getProfile: async () => owner.id === 7
+            ? { major: '甲院系', grade: '本科', subjects: ['旧课程'], preferences: {}, revision: 1 }
+            : { major: '乙院系', grade: '硕士', subjects: ['新课程'], preferences: {}, revision: 1 },
+        list: async () => ({ rows: owner.id === 7
+            ? [{ ...conversation, id: 'conv_old_owner', workspace: '旧课程' }]
+            : [{ ...conversation, id: 'conv_new_owner', workspace: '新课程' }] }),
+        get: async (id) => ({ ...conversation, id }),
+        events: async () => ({ events: [], nextAfter: 0 }),
+        manageSubjects: async () => {
+            manageCalls += 1
+            return pending.promise
+        }
+    }
+    const session = createDlcSession({ request })
+    await session.initialize()
+    const oldAction = session.renameSubject('旧课程', '旧课程新名')
+    owner.id = 8
+    session.dispose()
+    await session.initialize()
+    assert.deepEqual(session.state.profile.subjects, ['新课程'])
+    pending.resolve({
+        profile: { major: '甲院系', grade: '本科', subjects: ['旧课程新名'], preferences: {}, revision: 2 },
+        workspace: '旧课程新名',
+        conversations: [{ ...conversation, id: 'conv_old_owner', workspace: '旧课程新名' }],
+        changed: '旧课程新名',
+        movedConversations: 1
+    })
+    await oldAction
+    assert.equal(manageCalls, 1)
+    assert.deepEqual(session.state.profile.subjects, ['新课程'])
+    assert.equal(session.state.profile.major, '乙院系')
+    assert.deepEqual(session.state.conversations.map((item) => item.id), ['conv_new_owner'])
+    assert.equal(JSON.stringify(session.state).includes('甲院系'), false)
+    assert.equal(JSON.stringify(session.state).includes('旧课程新名'), false)
     session.dispose()
 })
 

@@ -55,22 +55,66 @@ test('first mount opens model configuration, then guides a real course profile a
 
 test('subject folders are created, renamed and removed through the real component handlers', async () => {
     const calls = []
+    const rows = []
     let savedProfile = {
         major: '软件工程', grade: '本科', subjects: ['高等数学'], goal: '', preferences: {}, revision: 1
     }
+    const cloneProfile = () => structuredClone(savedProfile)
+    const cloneRows = () => rows.map(row => ({ ...row }))
     const api = {
         capabilities: async () => ({ enabled: true, features: { documents: false } }),
-        getProfile: async () => structuredClone(savedProfile),
+        getProfile: async () => cloneProfile(),
         getModel: async () => ({ baseUrl: 'https://model.invalid/v1', model: 'fixture-model', hasApiKey: true, remember: false }),
-        list: async () => ({ rows: [] }),
+        list: async () => ({ rows: cloneRows() }),
         get: async () => { throw new Error('no conversations in this fixture') },
         events: async () => { throw new Error('no conversations in this fixture') },
         create: async () => { throw new Error('not used') },
-        update: async () => { throw new Error('not used') },
-        saveProfile: async input => {
-            calls.push(input.subjects)
-            savedProfile = { ...input, revision: savedProfile.revision + 1 }
-            return structuredClone(savedProfile)
+        update: async () => { throw new Error('subject operations must not PATCH conversations') },
+        saveProfile: async () => { throw new Error('subject operations must not PUT profile') },
+        manageSubjects: async input => {
+            calls.push(input)
+            if (input.action === 'create') {
+                savedProfile = {
+                    ...savedProfile,
+                    subjects: [...savedProfile.subjects, input.name],
+                    revision: savedProfile.revision + 1
+                }
+                return {
+                    profile: cloneProfile(), workspace: input.name, conversations: cloneRows(),
+                    changed: input.name, movedConversations: 0
+                }
+            }
+            if (input.action === 'rename') {
+                let moved = 0
+                for (const row of rows) {
+                    if ((row.workspace || 'global') === input.name) { row.workspace = input.newName; moved++ }
+                }
+                savedProfile = {
+                    ...savedProfile,
+                    subjects: savedProfile.subjects.map(subject => subject === input.name ? input.newName : subject),
+                    revision: savedProfile.revision + 1
+                }
+                return {
+                    profile: cloneProfile(), workspace: input.newName, conversations: cloneRows(),
+                    changed: input.newName, movedConversations: moved
+                }
+            }
+            if (input.action === 'delete') {
+                let moved = 0
+                for (const row of rows) {
+                    if ((row.workspace || 'global') === input.name) { row.workspace = 'global'; moved++ }
+                }
+                savedProfile = {
+                    ...savedProfile,
+                    subjects: savedProfile.subjects.filter(subject => subject !== input.name),
+                    revision: savedProfile.revision + 1
+                }
+                return {
+                    profile: cloneProfile(), workspace: 'global', conversations: cloneRows(),
+                    changed: input.name, movedConversations: moved
+                }
+            }
+            throw Object.assign(new Error('unexpected action'), { code: 'ASSISTANT_UNKNOWN' })
         }
     }
     const application = await mountAssistant('StudyAssistant', { active: true, enabled: true }, {
@@ -110,7 +154,11 @@ test('subject folders are created, renamed and removed through the real componen
         assert.deepEqual(bindings.state.profile.subjects, ['高等数学'])
         assert.equal(bindings.state.workspace, 'global')
         assert.deepEqual(bindings.groups.value.map(group => group.workspace), ['global', '高等数学'])
-        assert.deepEqual(calls, [['高等数学', '程序设计'], ['高等数学', '编程'], ['高等数学']])
+        assert.deepEqual(calls, [
+            { action: 'create', name: '程序设计' },
+            { action: 'rename', name: '程序设计', newName: '编程' },
+            { action: 'delete', name: '编程' }
+        ])
     } finally {
         application.dispose()
     }
@@ -197,21 +245,40 @@ test('drag handlers reorder subject folders and move an idle chat to another sub
     }
     const rows = [{ id: 'conv_drag', title: '拖动会话', workspace: '高等数学', state: 'idle', version: 1, generation: 0, lastSeq: 0 }]
     const moved = []
+    const actions = []
+    const cloneProfile = () => structuredClone(savedProfile)
+    const cloneRows = () => rows.map(row => ({ ...row }))
     const api = {
         capabilities: async () => ({ enabled: true, features: { documents: false } }),
-        getProfile: async () => structuredClone(savedProfile),
+        getProfile: async () => cloneProfile(),
         getModel: async () => ({ baseUrl: 'https://model.invalid/v1', model: 'fixture-model', hasApiKey: true, remember: false }),
-        list: async () => ({ rows: rows.map(row => ({ ...row })) }),
+        list: async () => ({ rows: cloneRows() }),
         get: async () => ({ ...rows[0] }),
         events: async () => ({ events: [], nextAfter: 0 }),
-        saveProfile: async input => {
-            savedProfile = { ...input, revision: savedProfile.revision + 1 }
-            return structuredClone(savedProfile)
-        },
-        update: async (id, input) => {
-            moved.push({ id, workspace: input.workspace })
-            Object.assign(rows[0], { workspace: input.workspace, title: input.title })
-            return { ...rows[0] }
+        saveProfile: async () => { throw new Error('subject operations must not PUT profile') },
+        update: async () => { throw new Error('subject operations must not PATCH conversations') },
+        manageSubjects: async input => {
+            actions.push(input)
+            if (input.action === 'reorder') {
+                const order = savedProfile.subjects.filter(subject => subject !== input.name)
+                let index = order.indexOf(input.target)
+                if (input.position === 'after') index += 1
+                order.splice(index, 0, input.name)
+                savedProfile = { ...savedProfile, subjects: order, revision: savedProfile.revision + 1 }
+                return {
+                    profile: cloneProfile(), workspace: 'global', conversations: cloneRows(),
+                    changed: input.name, movedConversations: 0
+                }
+            }
+            if (input.action === 'move') {
+                moved.push({ id: input.conversationId, workspace: input.target })
+                Object.assign(rows[0], { workspace: input.target, version: rows[0].version + 1 })
+                return {
+                    profile: cloneProfile(), workspace: input.target, conversations: cloneRows(),
+                    changed: input.conversationId, movedConversations: 1
+                }
+            }
+            throw Object.assign(new Error('unexpected action'), { code: 'ASSISTANT_UNKNOWN' })
         }
     }
     const application = await mountAssistant('StudyAssistant', { active: true, enabled: true }, {
@@ -245,6 +312,10 @@ test('drag handlers reorder subject folders and move an idle chat to another sub
         assert.equal(bindings.state.conversations.find(row => row.id === 'conv_drag').workspace, '线性代数')
         assert.equal(bindings.state.selected.workspace, '线性代数')
         assert.equal(bindings.state.workspace, '线性代数')
+        assert.deepEqual(actions, [
+            { action: 'reorder', name: '线性代数', target: '高等数学', position: 'before' },
+            { action: 'move', conversationId: 'conv_drag', target: '线性代数' }
+        ])
     } finally {
         application.dispose()
     }

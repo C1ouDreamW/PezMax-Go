@@ -17,6 +17,7 @@ export const assistantDlcApi = {
   create: data => call('post', `${base}/conversations`, data),
   get: id => call('get', `${base}/conversations/${encodeURIComponent(id)}`),
   update: (id, data) => call('patch', `${base}/conversations/${encodeURIComponent(id)}`, data),
+  manageSubjects: data => call('post', `${base}/subjects/manage`, data),
   archive: id => call('post', `${base}/conversations/${encodeURIComponent(id)}/archive`, {}),
   events: (id, after) => call('get', `${base}/conversations/${encodeURIComponent(id)}/events?after=${Math.max(0, after)}&limit=100`),
   turn: (id, data) => call('post', `${base}/conversations/${encodeURIComponent(id)}/turns`, data),

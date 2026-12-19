@@ -334,6 +334,12 @@ async function startCatalogFixture() {
     major: '计算机科学与技术', grade: '本科二年级', subjects: ['高等数学', '程序设计'],
     goal: '期末复习', preferences: { language: 'zh' }, revision: 3,
   };
+  const conversations = [
+    { id: 'conv_math', title: '高数复习', workspace: '高等数学', state: 'idle' },
+    { id: 'conv_code', title: '程序设计复习', workspace: '程序设计', state: 'idle' },
+  ];
+  const cloneProfile = () => ({ ...profileState, subjects: [...profileState.subjects], preferences: { ...profileState.preferences } });
+  const cloneConversations = () => conversations.map(row => ({ ...row }));
   const server = createServer(async (request, response) => {
     let bodyText = '';
     try { for await (const chunk of request) bodyText += chunk; } catch { response.writeHead(400); response.end(); return; }
@@ -346,15 +352,98 @@ async function startCatalogFixture() {
       body,
     });
     const url = new URL(request.url, 'http://127.0.0.1');
-    if (url.pathname === '/api/datum/assistant/profile' && request.method === 'GET') {
+    if (url.pathname === '/api/datum/assistant/subjects/manage' && request.method === 'POST') {
+      const fail = (status, error) => {
+        response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+        response.end(JSON.stringify({ code: status, data: null, error, message: 'fixture-controlled-error' }));
+      };
+      if (!body || typeof body !== 'object' || Array.isArray(body)) { fail(400, 'ASSISTANT_INVALID_INPUT'); return; }
+      const action = body.action;
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      let workspace = '';
+      let changed = '';
+      let movedConversations = 0;
+      if (action === 'list') {
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        response.end(JSON.stringify({
+          code: 0,
+          data: { profile: cloneProfile(), workspace: '', conversations: cloneConversations(), changed: '', movedConversations: 0 },
+        }));
+        return;
+      }
+      if (action === 'create') {
+        if (!name) { fail(400, 'ASSISTANT_SUBJECT_REQUIRED'); return; }
+        if (name === 'global' || name === '默认工作区' || name === 'default workspace') { fail(400, 'ASSISTANT_SUBJECT_RESERVED'); return; }
+        if ([...name].length > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) { fail(400, 'ASSISTANT_SUBJECT_INVALID'); return; }
+        if (profileState.subjects.includes(name)) { fail(400, 'ASSISTANT_SUBJECT_DUPLICATE'); return; }
+        if (profileState.subjects.length >= 12) { fail(400, 'ASSISTANT_SUBJECT_LIMIT'); return; }
+        profileState = { ...profileState, subjects: [...profileState.subjects, name], revision: profileState.revision + 1 };
+        workspace = name;
+        changed = name;
+      } else if (action === 'rename') {
+        const nextName = typeof body.newName === 'string' ? body.newName.trim() : '';
+        if (!nextName) { fail(400, 'ASSISTANT_SUBJECT_REQUIRED'); return; }
+        if (nextName === 'global' || nextName === '默认工作区' || nextName === 'default workspace') { fail(400, 'ASSISTANT_SUBJECT_RESERVED'); return; }
+        if (!profileState.subjects.includes(name)) { fail(404, 'ASSISTANT_NOT_FOUND'); return; }
+        if (profileState.subjects.some(subject => subject !== name && subject === nextName)) { fail(400, 'ASSISTANT_SUBJECT_DUPLICATE'); return; }
+        for (const row of conversations) {
+          if ((row.workspace || 'global') === name) { row.workspace = nextName; movedConversations += 1; }
+        }
+        profileState = {
+          ...profileState,
+          subjects: profileState.subjects.map(subject => subject === name ? nextName : subject),
+          revision: profileState.revision + 1,
+        };
+        workspace = nextName;
+        changed = nextName;
+      } else if (action === 'delete') {
+        if (!profileState.subjects.includes(name)) { fail(404, 'ASSISTANT_NOT_FOUND'); return; }
+        for (const row of conversations) {
+          if ((row.workspace || 'global') === name) { row.workspace = 'global'; movedConversations += 1; }
+        }
+        profileState = {
+          ...profileState,
+          subjects: profileState.subjects.filter(subject => subject !== name),
+          revision: profileState.revision + 1,
+        };
+        workspace = 'global';
+        changed = name;
+      } else if (action === 'reorder') {
+        const target = typeof body.target === 'string' ? body.target.trim() : '';
+        if (!profileState.subjects.includes(name) || !profileState.subjects.includes(target)) { fail(400, 'ASSISTANT_SUBJECT_INVALID'); return; }
+        const order = profileState.subjects.filter(subject => subject !== name);
+        let index = order.indexOf(target);
+        if (body.position === 'after') index += 1;
+        order.splice(index, 0, name);
+        profileState = { ...profileState, subjects: order, revision: profileState.revision + 1 };
+        changed = name;
+      } else if (action === 'move') {
+        const target = typeof body.target === 'string' ? body.target.trim() || 'global' : 'global';
+        const row = conversations.find(item => item.id === body.conversationId);
+        if (!row) { fail(404, 'ASSISTANT_NOT_FOUND'); return; }
+        if (row.state === 'running') { fail(409, 'ASSISTANT_BUSY'); return; }
+        if (target !== 'global' && !profileState.subjects.includes(target) && !conversations.some(item => item.workspace === target)) {
+          fail(400, 'ASSISTANT_SUBJECT_INVALID'); return;
+        }
+        row.workspace = target;
+        workspace = target;
+        changed = row.id;
+        movedConversations = 1;
+      } else {
+        fail(400, 'ASSISTANT_INVALID_INPUT');
+        return;
+      }
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      response.end(JSON.stringify({ code: 0, data: { ...profileState, subjects: [...profileState.subjects] } }));
-      return;
-    }
-    if (url.pathname === '/api/datum/assistant/profile' && request.method === 'PUT') {
-      profileState = { ...body, revision: profileState.revision + 1 };
-      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      response.end(JSON.stringify({ code: 0, data: { ...profileState, subjects: [...profileState.subjects] } }));
+      response.end(JSON.stringify({
+        code: 0,
+        data: {
+          profile: cloneProfile(),
+          workspace,
+          conversations: cloneConversations(),
+          changed,
+          movedConversations,
+        },
+      }));
       return;
     }
     if (url.pathname === '/api/datum/file/list') {
@@ -386,7 +475,8 @@ async function startCatalogFixture() {
   return {
     port,
     requests,
-    get profile() { return { ...profileState, subjects: [...profileState.subjects] }; },
+    get profile() { return cloneProfile(); },
+    get conversations() { return cloneConversations(); },
     async close() {
       server.closeAllConnections?.();
       await new Promise(resolve => server.close(resolve));
@@ -1048,20 +1138,22 @@ async function main() {
 
     const subjectRequests = catalogFixture.requests.filter(item => item.url.startsWith('/api/datum/assistant/'));
     assert.deepEqual(subjectRequests.map(item => `${item.method} ${item.url}`), [
-      'GET /api/datum/assistant/profile',
-      'PUT /api/datum/assistant/profile',
+      'POST /api/datum/assistant/subjects/manage',
     ]);
     for (const request of subjectRequests) {
       assert.equal(request.headers.authorization, `Bearer ${FAKE_CATALOG_TOKEN}`);
       assert.equal(request.headers.referer, undefined);
     }
-    const profileUpdate = subjectRequests[1];
-    assert.deepEqual(profileUpdate.body.subjects, ['高等数学', '程序设计', '大学英语']);
-    assert.equal(profileUpdate.body.major, '计算机科学与技术');
-    assert.equal(profileUpdate.body.grade, '本科二年级');
-    assert.deepEqual(profileUpdate.body.preferences, { language: 'zh' });
-    assert.equal(Object.hasOwn(profileUpdate.body, 'userId'), false);
+    const subjectManage = subjectRequests[0];
+    assert.deepEqual(subjectManage.body, { action: 'create', name: '大学英语' });
+    assert.equal(Object.hasOwn(subjectManage.body, 'userId'), false);
+    assert.equal(Object.hasOwn(subjectManage.body, 'url'), false);
+    assert.equal(Object.hasOwn(subjectManage.body, 'token'), false);
     assert.deepEqual(catalogFixture.profile.subjects, ['高等数学', '程序设计', '大学英语']);
+    assert.equal(catalogFixture.profile.major, '计算机科学与技术');
+    assert.equal(catalogFixture.profile.grade, '本科二年级');
+    assert.deepEqual(catalogFixture.profile.preferences, { language: 'zh' });
+    assert.deepEqual(catalogFixture.conversations.map(item => item.workspace), ['高等数学', '程序设计']);
 
     for (const request of catalogRequests) {
       assert.equal(request.method, 'GET');
@@ -1139,7 +1231,7 @@ async function main() {
       fixture: {
         modelRequests: modelFixture.requests.length,
         catalogRequests: catalogRequests.map(item => new URL(item.url, 'http://127.0.0.1').pathname),
-        subjectProfileRequests: subjectRequests.map(item => item.method),
+        subjectManageRequests: subjectRequests.map(item => `${item.method} ${new URL(item.url, 'http://127.0.0.1').pathname}`),
       },
       firstTurn: {
         sessionId,
