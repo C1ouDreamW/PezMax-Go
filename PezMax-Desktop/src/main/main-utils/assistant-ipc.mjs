@@ -126,5 +126,8 @@ export function registerAssistantIpc({ ipcMain, getWindow, app, safeStorage, dia
       isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath()
     }) })
   })
-  return installAssistantHandlers({ ipcMain, getWindow, service, rendererUrl, catalogBaseUrl })
+  return {
+    ...installAssistantHandlers({ ipcMain, getWindow, service, rendererUrl, catalogBaseUrl }),
+    service
+  }
 }

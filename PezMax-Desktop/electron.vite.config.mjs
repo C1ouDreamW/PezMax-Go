@@ -22,7 +22,15 @@ export default defineConfig(({ mode, command }) => {
                     /^https?:\/\//i.test(env.VITE_APP_BASE_API || '')
                         ? env.VITE_APP_BASE_API
                         : baseUrl
-                )
+                ),
+                __PEZMAX_DLC_SERVICE_URL__: JSON.stringify(env.VITE_DLC_SERVICE_URL || ''),
+                __PEZMAX_DLC_TRUST_KEYS__: JSON.stringify((() => {
+                    try {
+                        const keys = JSON.parse(env.VITE_DLC_TRUST_KEYS || '{}')
+                        return keys && typeof keys === 'object' && !Array.isArray(keys) ? keys : {}
+                    } catch { return {} }
+                })()),
+                __PEZMAX_DLC_ALLOW_INSECURE_HTTP__: JSON.stringify(env.VITE_DLC_ALLOW_INSECURE_HTTP === 'true')
             },
             resolve: {
                 alias: {
@@ -34,6 +42,14 @@ export default defineConfig(({ mode, command }) => {
             resolve: {
                 alias: {
                     '@preload': resolve('src/preload')
+                }
+            },
+            build: {
+                rollupOptions: {
+                    input: {
+                        index: resolve('src/preload/index.js'),
+                        dlc: resolve('src/preload/dlc.js')
+                    }
                 }
             }
         },

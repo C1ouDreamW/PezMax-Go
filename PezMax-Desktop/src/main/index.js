@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, globalShortcut, dialog, net, safeStorage, session } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, globalShortcut, dialog, net, safeStorage, session, protocol } from 'electron'
 import { join, dirname } from 'path'
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -12,6 +12,14 @@ import { insertDownloadRecord, listDownloadRecords, deleteDownloadRecord, flushD
 import { downloadPartPaths, downloadURL, nextAvailableDownloadPath, safeDownloadName, strongETag } from './main-utils/download-path.mjs'
 import { createNativePdfDownloadHandler } from './main-utils/native-download.mjs'
 import { registerAssistantIpc } from './main-utils/assistant-ipc.mjs'
+import { registerDlcIpc } from './main-utils/dlc-ipc.mjs'
+
+// Must be registered before app ready. DLC windows may only receive installed
+// signed content over this scheme; no direct file:// or arbitrary IPC.
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'pezmax-dlc',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+}])
 
 // ================= 持久化设置与开机自启逻辑 =================
 const settingsPath = join(app.getPath('userData'), 'ptmj-settings.json')
@@ -217,6 +225,7 @@ function applyWindowMode(mode) {
 
 let mainWindow = null
 let assistantBridge
+let dlcBridge
 
 function createWindow() {
   const isClientLaunch = process.env.VITE_AUTH_ENTRY_MODE === 'client'
@@ -246,6 +255,7 @@ function createWindow() {
   })
 
   assistantBridge?.attachWindow(mainWindow)
+  mainWindow.on('closed', () => { dlcBridge?.closeAll() })
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
   })
@@ -315,6 +325,7 @@ ipcMain.handle('call-api', async (event, apiName, ...args) => {
 // 清理资源
 app.on('will-quit', () => {
   assistantBridge?.dispose()
+  dlcBridge?.dispose()
   // 注销所有全局快捷键
   globalShortcut.unregisterAll()
   // 关闭 SQLite 数据库
@@ -331,6 +342,15 @@ app.whenReady().then(() => {
     rendererUrl: is.dev && process.env['ELECTRON_RENDERER_URL']
       ? process.env['ELECTRON_RENDERER_URL']
       : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  })
+  dlcBridge = registerDlcIpc({
+    ipcMain, app, protocol, dialog, shell, BrowserWindow,
+    getMainWindow: () => mainWindow,
+    getAssistantService: () => assistantBridge?.service,
+    catalogBaseUrl: __PEZMAX_CATALOG_BASE_URL__,
+    serviceUrl: __PEZMAX_DLC_SERVICE_URL__,
+    trustKeys: __PEZMAX_DLC_TRUST_KEYS__,
+    allowInsecureHttp: __PEZMAX_DLC_ALLOW_INSECURE_HTTP__
   })
   const nativePdfDownloadHandler = createNativePdfDownloadHandler({
     loadSettings,

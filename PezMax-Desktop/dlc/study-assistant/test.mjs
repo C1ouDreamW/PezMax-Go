@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import test from 'node:test'
+import {
+  buildHistory, buildQuestion, extractMemoryContext, isAllowedSyncRequest, isSafeHttpUrl,
+  loadOrCreateDeviceId, makeRequestId, memoryEditorText, normalizeSources,
+  normalizeAssistantResult, validateMemoryJson
+} from './src/lib/core.mjs'
+import { callAssistant, callSync, unwrapHostResult } from './src/lib/host.mjs'
+
+const root = dirname(fileURLToPath(import.meta.url))
+
+test('DLC host adapter only reaches the allow-listed study sync requests', async () => {
+  const seen = []
+  const host = {
+    async sync(...args) { seen.push(args); return { ok: true, data: { fine: true } } },
+    async assistant(...args) { if (args[0] === 'config') return { ok: true, data: { model: 'local' } } }
+  }
+  assert.equal(isAllowedSyncRequest('GET', '/v1/study/memory/context'), true)
+  assert.equal(isAllowedSyncRequest('POST', '/v1/study/sessions/ses_x/turns'), true)
+  assert.equal(isAllowedSyncRequest('GET', 'https://evil.example/v1/study/memory'), false)
+  assert.equal(isAllowedSyncRequest('GET', '/v1/study/memory/context?token=x'), false)
+  assert.equal(isAllowedSyncRequest('DELETE', '/v1/study/memory'), false)
+  assert.equal(isAllowedSyncRequest('POST', '/v1/dlc/catalog'), false)
+  await assert.rejects(callSync(host, 'GET', '/v1/dlc/catalog'), /不支持/)
+  await assert.rejects(callAssistant(host, 'upload', {}), /不支持/)
+  assert.throws(() => unwrapHostResult({ ok: false, error: '已过期', code: 'TURN_STALE', status: 409 }),
+    error => error.code === 'TURN_STALE' && error.status === 409)
+})
+
+test('memory is appended only for an enabled context, limited to the local question budget', () => {
+  assert.equal(extractMemoryContext({ enabled: false, memory: { major: 'secret' }, markdown: 'secret' }), '')
+  const md = 'x'.repeat(1800)
+  const q = buildQuestion('请总结', md)
+  assert.ok(q.includes('请总结') && q.includes('本机学习记忆上下文'))
+  assert.ok(Array.from(q).length <= 2000)
+  assert.equal(q.includes('secret'), false)
+})
+
+test('history uses only persisted complete user/assistant pairs and excludes the live turn', () => {
+  const messages = [
+    { id: 'u1', turnId: 't1', role: 'user', text: '第一问' },
+    { id: 'a1', turnId: 't1', role: 'assistant', text: '第一答' },
+    { id: 'u2', turnId: 't2', role: 'user', text: '正在执行的新问题' },
+    { id: 'a-orphan', turnId: 't-orphan', role: 'assistant', text: '不应出现' }
+  ]
+  assert.deepEqual(buildHistory(messages, { id: 't2', userMessageId: 'u2' }),
+    [{ role: 'user', content: '第一问' }, { role: 'assistant', content: '第一答' }])
+  assert.deepEqual(buildHistory(messages, { id: 't-orphan' }).map(x => x.content), ['第一问', '第一答'])
+})
+
+test('device and request identifiers are stable and valid for both local worker and sync service', () => {
+  const values = new Map()
+  const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) }
+  const first = loadOrCreateDeviceId(storage)
+  assert.equal(first, loadOrCreateDeviceId(storage))
+  assert.match(first, /^dlc-device-[A-Za-z0-9-]+$/)
+  assert.match(makeRequestId(), /^req_[a-z0-9]{32}$/)
+})
+
+test('only real http(s) sources without token-like query keys survive result normalization', () => {
+  assert.equal(isSafeHttpUrl('https://example.test/course'), true)
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false)
+  assert.equal(isSafeHttpUrl('https://example.test/?token=secret'), false)
+  const valid = normalizeSources([
+    { id: 's1', kind: 'web', title: '真实网页', href: 'https://example.test/paper' },
+    { id: 's2', kind: 'catalog_file', title: '高数卷', resourceId: '1052' },
+    { id: 's3', kind: 'knowledge', title: '本机笔记', documentId: 'a'.repeat(32) },
+    { id: 's4', kind: 'web', title: 'bad', href: 'data:text/html,x' }
+  ])
+  assert.deepEqual(valid.map(s => s.id), ['s1', 's2', 's3'])
+  assert.equal(normalizeAssistantResult({ content: '正文', sources: valid, resources: [{ kind: 'file', id: 'file-1052', node: { type: 'file' } }] }).resources.length, 1)
+})
+
+test('JSON memory editor rejects unknown fields and invalid timestamps without silently dropping', () => {
+  const empty = validateMemoryJson(memoryEditorText({ major: '', grade: null, courses: [], preferences: [] }))
+  assert.equal(empty.ok, true)
+  assert.equal(validateMemoryJson(JSON.stringify({ ...empty.value, apiKey: 'x' })).ok, false)
+  assert.equal(validateMemoryJson(JSON.stringify({ ...empty.value, grade: { value: '大二', asOfTerm: '2026秋' },
+    courses: [{ id: 'c1', name: '高等数学', term: '2026秋', status: 'active', examAt: 'not-a-time', attempts: [] }],
+    preferences: [] })).ok, false)
+  assert.equal(memoryEditorText({ major: 'x', grade: { value: '大一', asOfTerm: '2025春' }, courses: [], preferences: [] }).includes('apiKey'), false)
+})
+
+test('built package is one self-contained signed-DLC HTML file with no direct network access', () => {
+  const out = join(root, 'dist', 'study-assistant.html')
+  if (!existsSync(out)) return
+  const html = readFileSync(out, 'utf8')
+  assert.match(html, /^<!doctype html>/i)
+  assert.equal(/<script\b[^>]*\bsrc=|<link\b[^>]*\brel=["']stylesheet["']/i.test(html), false)
+  assert.equal(/\bfetch\s*\(/.test(html), false)
+})

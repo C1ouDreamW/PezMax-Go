@@ -24,6 +24,9 @@
       </div>
     </div>
     <div class="activity-items-bottom">
+      <div class="activity-item" title="DLC 中心" aria-label="DLC 中心" @click="$emit('open-dlc')">
+        <AppstoreOutlined />
+      </div>
       <div class="activity-item" title="捐赠" @click="$emit('open-donate')">
         <svg-icon icon-class="money" />
       </div>
@@ -36,7 +39,7 @@
 
 <script setup>
 import { Button as AButton } from 'ant-design-vue'
-import { RobotOutlined } from '@ant-design/icons-vue'
+import { AppstoreOutlined, RobotOutlined } from '@ant-design/icons-vue'
 
 defineProps({
   activeView: {
@@ -44,7 +47,7 @@ defineProps({
     required: true
   }
 })
-defineEmits(['change-view', 'open-donate', 'open-settings'])
+defineEmits(['change-view', 'open-donate', 'open-settings', 'open-dlc'])
 </script>
 
 <style scoped lang="scss">

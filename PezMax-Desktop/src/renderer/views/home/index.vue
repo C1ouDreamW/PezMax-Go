@@ -6,6 +6,7 @@
         @change-view="handleViewChange"
         @open-donate="donateVisible = true"
         @open-settings="settingsVisible = true"
+        @open-dlc="dlcVisible = true"
       />
 
       <div v-if="assistantVisited" v-show="activeView === 'assistant'" class="assistant-workspace-host">
@@ -91,6 +92,7 @@
 
     <!-- 全局设置模块弹窗 -->
     <SettingsModal v-model="settingsVisible" />
+    <DlcCenter v-model="dlcVisible" />
     <DonateModal v-model="donateVisible" />
 
     <ReportFileDialog
@@ -155,6 +157,7 @@ import SidePanel from './components/SidePanel.vue'
 import MainEditor from './components/MainEditor.vue'
 import FileInfoDrawer from './components/FileInfoDrawer.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import DlcCenter from './components/DlcCenter.vue'
 import { sortFileTree } from '@/utils/fileTreeSort.mjs'
 import { searchFileTree } from '@/utils/file-tree-search.mjs'
 import DonateModal from './components/DonateModal.vue'
@@ -210,7 +213,12 @@ const rootRef = ref(null)
 const openTabs = ref([])
 const activeTab = ref('')
 const settingsVisible = ref(false)
+const dlcVisible = ref(false)
 const donateVisible = ref(false)
+let disposeDlcResourceListener = () => {}
+watch(() => userStore.token, (token) => {
+  if (!token) void window.electronAPI?.dlc?.closeAll?.()
+})
 
 // 文件树数据
 //lxq    allFileTreeData：原始全量数据，fileTreeData：当前展示的数据
@@ -918,6 +926,9 @@ const openLocalPreview = async (files) => {
 
 onMounted(async () => {
   window.addEventListener('favorite-updated', handleFavoriteUpdated)
+  disposeDlcResourceListener = window.electronAPI?.dlc?.onOpenResource?.((resource) => {
+    void openAssistantResource(resource)
+  }) || (() => {})
   isAppLoading.value = true
   appLoadingText.value = 'Synchronizing Space...'
 
@@ -1375,6 +1386,7 @@ const removeWorkspaceListeners = () => {
 
 onDeactivated(removeWorkspaceListeners)
 onUnmounted(removeWorkspaceListeners)
+onUnmounted(() => { disposeDlcResourceListener() })
 
 // 关闭 Tab
 const closeTab = (id, confirmed = false) => {
