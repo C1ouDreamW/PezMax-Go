@@ -26,7 +26,7 @@ function safeError(error) {
   let message = typeof error?.message === 'string' ? error.message : '操作失败，请稍后重试'
   // Only short fixed Chinese messages from this module or the sync service
   // may cross IPC. Never echo filesystem paths, bearer text or upstream bodies.
-  if (!/^(请|DLC|同步|当前|仅|不支持|助手|模型|API Key|请求|已停止|无法|接口|平台|文档|搜索|资源|本地)/.test(message) ||
+  if (!/^(请|DLC|同步|当前|仅|不支持|助手|模型|API Key|请求|已停止|无法|接口|平台|文档|搜索|资源|本地|修|回|附|记忆|身份|服务|用户)/.test(message) ||
       message.length > 400 || /[\r\n\x00]/.test(message)) {
     message = '操作失败，请稍后重试'
   }
