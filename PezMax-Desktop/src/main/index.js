@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, globalShortcut, dialog, net, safeStorage } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, globalShortcut, dialog, net, safeStorage, session } from 'electron'
 import { join, dirname } from 'path'
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
@@ -10,6 +10,7 @@ import { apiRegistry,findApi } from './main-utils/apiRegistry'
 import { checkForUpdates, configureFromSettings, downloadUpdate, getPresetUpdateSources, getUpdateInfo, initUpdater, quitAndInstallUpdate } from './main-utils/updater'
 import { insertDownloadRecord, listDownloadRecords, deleteDownloadRecord, flushDb, closeDatabase, listNoticeReadIds, markNoticesRead } from './main-utils/database'
 import { downloadPartPaths, downloadURL, nextAvailableDownloadPath, safeDownloadName, strongETag } from './main-utils/download-path.mjs'
+import { createNativePdfDownloadHandler } from './main-utils/native-download.mjs'
 import { registerAssistantIpc } from './main-utils/assistant-ipc.mjs'
 
 // ================= 持久化设置与开机自启逻辑 =================
@@ -330,6 +331,18 @@ app.whenReady().then(() => {
     rendererUrl: is.dev && process.env['ELECTRON_RENDERER_URL']
       ? process.env['ELECTRON_RENDERER_URL']
       : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  })
+  const nativePdfDownloadHandler = createNativePdfDownloadHandler({
+    loadSettings,
+    getDownloadsPath: () => app.getPath('downloads'),
+    fs,
+    activeDownloads,
+    safeDownloadName,
+    nextAvailableDownloadPath
+  })
+  session.defaultSession.on('will-download', (event, item, webContents) => {
+    if (webContents !== mainWindow?.webContents) return
+    nativePdfDownloadHandler(event, item)
   })
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.electron.app')
