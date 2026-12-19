@@ -137,7 +137,7 @@ func TestDatumLiveDisableAfterLogin(t *testing.T) {
 	if err := conn.QueryRow(`SELECT id FROM public.goadmin_users WHERE status = 'enable' ORDER BY id LIMIT 1`).Scan(&adminID); err != nil {
 		t.Fatal(err)
 	}
-	claims := accessTokenClaims{UserID: adminID, Type: "access", Issuer: auth.issuer, JTI: "codex-status-" + unique, IssuedAt: time.Now().Unix(), ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
+	claims := accessTokenClaims{UserID: adminID, Type: "access", Issuer: auth.issuer, JTI: "codex-status-" + unique, SessionID: "codex-status-session-" + unique, IssuedAt: time.Now().Unix(), ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
 	adminToken, err := auth.signAccessToken(claims)
 	if err != nil {
 		t.Fatal(err)

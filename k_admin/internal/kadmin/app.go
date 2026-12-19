@@ -33,6 +33,7 @@ type Store struct {
 	datumStateMu    sync.Mutex
 	auth            *authService
 	security        *securityService
+	clientIP        *clientIPResolver
 	datum           *datumIdentity
 	audit           *businessAuditRecorder
 	jobs            *jobs.Manager
@@ -94,12 +95,14 @@ func (r *Runtime) LoadRankSampler() *loadrank.Sampler {
 
 func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	s := &Store{
-		conn: conn,
-		auth: newAuthServiceFromEnv(),
+		conn:     conn,
+		auth:     newAuthServiceFromEnv(),
+		clientIP: newClientIPResolverFromEnv(),
 	}
 	s.security = newSecurityService(s.auth)
 	s.datum = newDatumIdentity(s.auth.keyPrefix+":datum", s.auth.redis, datumSessionTTL())
-	// Legacy DDL stays in datum; its composition also prepares assistant storage.
+	// Business tables heal at startup so the datum handlers (and any
+	// migrated database) also prepare the five assistant-owned tables.
 	if err := datum.EnsureSchema(s.conn); err != nil {
 		return nil, fmt.Errorf("初始化 datum 业务表失败: %w", err)
 	}

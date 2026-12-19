@@ -28,6 +28,7 @@ import (
 	"github.com/GoAdminGroup/go-admin/internal/kadmin"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/convert"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/fileurl"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/GoAdminGroup/go-admin/modules/config"
 	"github.com/GoAdminGroup/go-admin/modules/language"
 	"github.com/gin-gonic/gin"
@@ -125,9 +126,9 @@ func run() error {
 	})
 
 	// uploads 目录的对象键均为写入后不变的 UUID/哈希命名，可安全长缓存：
-	// 命中浏览器缓存的二次访问不再消耗上行带宽。
-	uploads := r.Group("/uploads", immutableUploadsCache)
-	uploads.Static("/", "./uploads")
+	// 命中浏览器缓存的二次访问不再消耗上行带宽。静态路由只服务具体文件，
+	// 目录请求（/uploads/）返回 404，避免暴露本地目录列表。
+	kadmin.RegisterUploadsStatic(r, "./uploads", immutableUploadsCache)
 
 	listener, err := listenHTTP(addr)
 	if err != nil {
@@ -311,6 +312,9 @@ func validateCredentials() error {
 			}
 		}
 	}
+	if err := secrets.ValidateEnv(); err != nil {
+		return fmt.Errorf("密保加密密钥配置无效: %w", err)
+	}
 	return nil
 }
 
@@ -338,6 +342,12 @@ func probeDatumInfra() {
 	} else {
 		log.Printf("LibreOffice 转档器就绪（%s，并发 %d，单次超时 %s）",
 			converterConfig.Bin, converterConfig.MaxConcurrent, converterConfig.Timeout)
+	}
+
+	if _, err := secrets.FromEnv(); err != nil {
+		log.Printf("密保问题加密未启用（未注入 %s，当前降级为明文兼容模式；生产建议配置密钥并设 %s=true）", secrets.PrimaryKeyEnv, secrets.RequiredEnv)
+	} else {
+		log.Printf("密保问题 AES-256-GCM 加密已就绪（环境变量 %s）", secrets.PrimaryKeyEnv)
 	}
 
 	rewriter, err := fileurl.FromEnv(getenv)

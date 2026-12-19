@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/fileurl"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/storage"
 	"github.com/gin-gonic/gin"
@@ -58,7 +59,7 @@ func (s *Store) datumProfile(c *gin.Context) {
 		"userId":   user.UserID,
 		"userName": user.UserName,
 		"nickName": user.UserName,
-		"avatar":   user.Avatar,
+		"avatar":   avatar.ResolveForRead(user.Avatar),
 		"count":    user.Count,
 		"status":   user.Status,
 	})
@@ -93,7 +94,18 @@ func (s *Store) datumUpdateUserName(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "用户名格式错误：需为 1-64 个字符")
 		return
 	}
+	if usernameContainsChinese(userName) {
+		fail(c, http.StatusBadRequest, "用户名不能包含中文字符")
+		return
+	}
 	repo := &datumUserRepo{conn: s.conn}
+	if existing, err := repo.findByUserNameFold(userName, userID); err == nil && existing != nil {
+		fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
+		return
+	} else if err != nil && !errors.Is(err, errDatumUserNotFound) {
+		fail(c, http.StatusInternalServerError, "用户名修改失败")
+		return
+	}
 	if err := repo.updateUserName(userID, userName); err != nil {
 		if strings.Contains(err.Error(), "duplicate key") {
 			fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
@@ -114,17 +126,21 @@ func (s *Store) datumUpdateAvatar(c *gin.Context) {
 	userID, _ := datumUserIDFrom(c)
 	var req datumAvatarRequest
 	_ = c.ShouldBind(&req)
-	avatar := strings.TrimSpace(req.Avatar)
-	if avatar == "" || len(avatar) > 500 {
+	if avatar.IsBlank(req.Avatar) {
 		fail(c, http.StatusBadRequest, "头像地址格式错误")
 		return
 	}
-	if err := (&datumUserRepo{conn: s.conn}).updateAvatar(userID, avatar); err != nil {
+	normalized := avatar.NormalizeForWrite(req.Avatar)
+	if normalized == "" || len(normalized) > 255 {
+		fail(c, http.StatusBadRequest, "头像地址格式错误")
+		return
+	}
+	if err := (&datumUserRepo{conn: s.conn}).updateAvatar(userID, normalized); err != nil {
 		fail(c, http.StatusInternalServerError, "头像更新失败")
 		return
 	}
 	s.invalidateDatumRank()
-	success(c, gin.H{"avatar": avatar})
+	success(c, gin.H{"avatar": normalized})
 }
 
 // datumUploadAvatar accepts a multipart "file" (jpg/png/gif, ≤2MB), stores it
@@ -264,8 +280,35 @@ func (s *Store) datumResetPasswordBySecurity(c *gin.Context) {
 		return
 	}
 	repo := &datumUserRepo{conn: s.conn}
+	user, err := repo.findByUserID(userID)
+	if err != nil {
+		if errors.Is(err, errDatumUserNotFound) {
+			fail(c, http.StatusForbidden, "账号不存在")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "账号查询失败")
+		return
+	}
+	policy := s.loadSecurityPolicy()
+	clientIP := strings.TrimSpace(resolveClientIP(c, s.clientIP))
+	if !s.allowDatumRateLimit(c, "reset-password-ip", "ip:"+clientIP, policy.ResetPasswordIPRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
+	if !s.allowDatumRateLimit(c, "reset-password-account", "account:"+normalizeAccount(user.UserName), policy.ResetPasswordAccountRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
+	if s.rejectDatumSecurityAnswerLock(c, user.UserName, clientIP, policy) {
+		return
+	}
 	if !s.datumAnswersMatch(repo, userID, req.datumSecurityAnswerSet) {
+		if s.recordDatumSecurityAnswerFailure(c, user.UserName, clientIP, policy) {
+			return
+		}
 		fail(c, http.StatusBadRequest, "密保答案不正确")
+		return
+	}
+	if err := s.security.clearSecurityAnswerFailures(user.UserName, clientIP); err != nil {
+		fail(c, http.StatusServiceUnavailable, "安全服务暂不可用，请稍后重试")
 		return
 	}
 	passwordHash, err := hashDatumSecret(req.NewPassword)
@@ -350,6 +393,10 @@ func (s *Store) datumUpdateSecurity(c *gin.Context) {
 	}
 	repo := &datumUserRepo{conn: s.conn}
 	if err := repo.updateSecurity(userID, strings.Join(questions, "|"), strings.Join(hashes, "|")); err != nil {
+		if errors.Is(err, errDatumQuestionTooLong) {
+			fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
+			return
+		}
 		fail(c, http.StatusInternalServerError, "密保更新失败")
 		return
 	}

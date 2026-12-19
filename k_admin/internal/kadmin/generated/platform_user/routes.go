@@ -51,8 +51,13 @@ func Register(api *gin.RouterGroup, deps Dependencies) error {
 	group.GET("/:id", deps.RequirePermission(ListPermission), h.get)
 	group.POST("", deps.RequirePermission(CreatePermission), h.create)
 	group.PUT("/:id", deps.RequirePermission(UpdatePermission), h.update)
+	group.PUT("/:id/password", deps.RequirePermission(UpdatePermission), h.updatePassword)
 	group.DELETE("/:id", deps.RequirePermission(DeletePermission), h.delete)
 	return nil
+}
+
+type platformUserPasswordPayload struct {
+	Password string `json:"password"`
 }
 
 type handler struct {
@@ -76,7 +81,6 @@ func (h *handler) list(c *gin.Context) {
 		PageSize:   positiveInt(c.Query("pageSize"), 20),
 		Keyword:    truncate(c.Query("keyword"), 100),
 		UserName:   truncate(c.Query("userName"), 100),
-		Password:   truncate(c.Query("password"), 100),
 		Avatar:     truncate(c.Query("avatar"), 100),
 		Status:     truncate(c.Query("status"), 100),
 		CreatBy:    truncate(c.Query("creatBy"), 100),
@@ -145,7 +149,7 @@ func (h *handler) create(c *gin.Context) {
 		httpx.Fail(c, http.StatusBadRequest, message)
 		return
 	}
-	item, err := h.repo.create(payload)
+	item, err := h.repo.create(c.Request.Context(), payload)
 	if err != nil {
 		respondPlatformUserError(c, err)
 		return
@@ -175,6 +179,20 @@ func (h *handler) update(c *gin.Context) {
 		httpx.Fail(c, http.StatusBadRequest, "invalid platform_user payload")
 		return
 	}
+	if strings.TrimSpace(c.Query("fields")) == "status" {
+		status := strings.TrimSpace(payload.Status)
+		if status != "0" && status != "1" {
+			httpx.Fail(c, http.StatusBadRequest, "账号状态仅支持 0（封禁）或 1（正常）")
+			return
+		}
+		item, err := h.repo.updateStatus(id, status)
+		if err != nil {
+			respondPlatformUserError(c, err)
+			return
+		}
+		httpx.Success(c, item)
+		return
+	}
 	if message := validatePlatformUserPayload(payload); message != "" {
 		httpx.Fail(c, http.StatusBadRequest, message)
 		return
@@ -185,6 +203,35 @@ func (h *handler) update(c *gin.Context) {
 		return
 	}
 	httpx.Success(c, item)
+}
+
+// swaggerUpdatePlatformUserPassword documents PUT /platform-users/{id}/password.
+// @Summary 修改平台用户密码（BCrypt DefaultCost）
+// @Tags 生成业务
+// @Security BearerAuth
+// @Param id path int true "记录 ID"
+// @Param payload body object true "新密码明文"
+// @Success 200 {object} object
+// @Failure 400 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Failure 404 {object} object
+// @Router /platform-users/{id}/password [put]
+func (h *handler) updatePassword(c *gin.Context) {
+	id, ok := pathID(c)
+	if !ok {
+		return
+	}
+	var payload platformUserPasswordPayload
+	if err := c.ShouldBindJSON(&payload); err != nil {
+		httpx.Fail(c, http.StatusBadRequest, "invalid platform_user password payload")
+		return
+	}
+	if err := h.repo.updatePassword(id, payload.Password); err != nil {
+		respondPlatformUserError(c, err)
+		return
+	}
+	httpx.Success(c, true)
 }
 
 // swaggerDeletePlatformUser documents DELETE /platform-users/{id}.
@@ -220,6 +267,10 @@ func respondPlatformUserError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, errPlatformUserNotFound):
 		httpx.Fail(c, http.StatusNotFound, err.Error())
+	case errors.Is(err, errPlatformUserDuplicate):
+		httpx.Fail(c, http.StatusConflict, "记录已存在")
+	case errors.Is(err, errPlatformUserInvalid):
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
 	case strings.Contains(err.Error(), "duplicate key"):
 		httpx.Fail(c, http.StatusConflict, "记录已存在")
 	default:
@@ -255,7 +306,8 @@ func ensurePermissions(conn db.Connection) error {
 // ensureMenu inserts the module menu under the shared /business directory
 // and grants it (together with the parent directory) to the Administrator
 // role, so a freshly generated page is visible without manual authorization.
-// 菜单可见即接口可用：授权菜单即同时放开对应接口权限（见 menu_permission.go）。
+// /platform-users 仅控制导航可见性：API 必须显式持有 system:platform_user:*
+// 权限，菜单不会隐式授予 list/update/delete（见 menu_permission.go）。
 func ensureMenu(conn db.Connection) error {
 	parentRows, err := conn.Query(`SELECT id FROM goadmin_menu WHERE uri = ?`, "/business")
 	if err != nil || len(parentRows) == 0 {
@@ -270,6 +322,7 @@ func ensureMenu(conn db.Connection) error {
 		return err
 	}
 	if len(rows) == 0 {
+		// 菜单仅控制可见性，不隐含 list/view 等 API 权限。
 		if _, err := conn.Exec(`INSERT INTO goadmin_menu
 			(parent_id, type, "order", title, icon, uri, plugin_name, component, created_at, updated_at)
 			VALUES (?, 1, 99, ?, 'lucide:package-open', ?, '', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,

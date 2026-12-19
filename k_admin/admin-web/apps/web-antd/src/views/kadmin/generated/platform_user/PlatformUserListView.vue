@@ -28,15 +28,6 @@
             @press-enter="search"
           />
         </a-form-item>
-        <a-form-item label="Password">
-          <a-input
-            v-model:value="filters.password"
-            allow-clear
-            class="control-md"
-            placeholder="Password"
-            @press-enter="search"
-          />
-        </a-form-item>
         <a-form-item label="Avatar">
           <a-input
             v-model:value="filters.avatar"
@@ -46,13 +37,14 @@
             @press-enter="search"
           />
         </a-form-item>
-        <a-form-item label="账号状态（0为封禁，1为正常，与RuoYi相反）">
-          <a-input
+        <a-form-item label="账号状态">
+          <a-select
             v-model:value="filters.status"
             allow-clear
             class="control-md"
-            placeholder="账号状态（0为封禁，1为正常，与RuoYi相反）"
-            @press-enter="search"
+            :options="statusFilterOptions"
+            placeholder="全部状态（字典驱动）"
+            @change="search"
           />
         </a-form-item>
         <a-form-item label="创建者（源库拼写如此，原样保留）">
@@ -147,17 +139,18 @@
               :ellipsis="{ tooltip: record.userName ?? '-' }"
             />
           </template>
-          <template v-else-if="column.key === 'password'">
-            <a-typography-text
-              :content="record.password ?? '-'"
-              :ellipsis="{ tooltip: record.password ?? '-' }"
-            />
-          </template>
           <template v-else-if="column.key === 'avatar'">
-            <a-typography-text
-              :content="record.avatar ?? '-'"
-              :ellipsis="{ tooltip: record.avatar ?? '-' }"
-            />
+            <div v-if="(record.avatar || '').trim()" class="avatar-cell">
+              <a-button
+                type="link"
+                size="small"
+                class="avatar-preview-btn"
+                @click="openAvatarPreview(record)"
+              >
+                <EyeOutlined />预览
+              </a-button>
+            </div>
+            <span v-else class="avatar-empty-placeholder">-</span>
           </template>
           <template v-else-if="column.key === 'count'">
             <a-typography-text
@@ -166,10 +159,14 @@
             />
           </template>
           <template v-else-if="column.key === 'status'">
-            <a-typography-text
-              :content="record.status ?? '-'"
-              :ellipsis="{ tooltip: record.status ?? '-' }"
-            />
+            <a-space :size="4">
+              <a-tag :color="statusMeta(record.status).color">
+                {{ statusMeta(record.status).label }}
+              </a-tag>
+              <a-tag v-if="statusMeta(record.status).disabled" color="default">
+                字典项已停用
+              </a-tag>
+            </a-space>
           </template>
           <template v-else-if="column.key === 'creatBy'">
             <a-typography-text
@@ -203,9 +200,28 @@
           </template>
           <template v-else-if="column.key === 'action'">
             <a-space :size="2">
+              <a-popconfirm
+                v-if="canUpdate"
+                :title="banToggle(record.status).confirmTitle"
+                @confirm="toggleBan(record)"
+              >
+                <a-button
+                  type="link"
+                  size="small"
+                  :danger="banToggle(record.status).danger"
+                  :loading="togglingUserId === record.userId"
+                >
+                  {{ banToggle(record.status).actionLabel }}
+                </a-button>
+              </a-popconfirm>
               <a-tooltip v-if="canUpdate" title="编辑">
                 <a-button type="text" shape="circle" @click="openEdit(record)">
                   <EditOutlined />
+                </a-button>
+              </a-tooltip>
+              <a-tooltip v-if="canUpdate" title="修改密码">
+                <a-button type="text" shape="circle" @click="openPassword(record)">
+                  <LockOutlined />
                 </a-button>
               </a-tooltip>
               <a-popconfirm
@@ -243,17 +259,24 @@
             @change="markDirty"
           />
         </a-form-item>
-        <a-form-item name="password" label="Password">
-          <a-input
+        <a-form-item
+          name="password"
+          :label="editingId === null ? 'Password（新增必填）' : 'Password（留空则不修改）'"
+        >
+          <a-input-password
             v-model:value="formState.password"
-            placeholder="请输入Password"
+            :placeholder="editingId === null ? '至少 5 位' : '留空则不修改'"
+            autocomplete="new-password"
             @change="markDirty"
           />
         </a-form-item>
-        <a-form-item name="avatar" label="Avatar">
+        <a-form-item
+          name="avatar"
+          :label="editingId === null ? 'Avatar（留空自动生成默认头像）' : 'Avatar'"
+        >
           <a-input
             v-model:value="formState.avatar"
-            placeholder="请输入Avatar"
+            :placeholder="editingId === null ? '留空自动生成默认头像并写入 MinIO' : '请输入Avatar'"
             @change="markDirty"
           />
         </a-form-item>
@@ -265,10 +288,16 @@
             @change="markDirty"
           />
         </a-form-item>
-        <a-form-item name="status" label="账号状态（0为封禁，1为正常，与RuoYi相反）">
-          <a-input
+        <a-form-item
+          name="status"
+          label="账号状态"
+          extra="选项由「平台用户状态」字典驱动；封号唯一真源为 ptmj_user.status"
+        >
+          <a-radio-group
             v-model:value="formState.status"
-            placeholder="请输入账号状态（0为封禁，1为正常，与RuoYi相反）"
+            :options="statusFormOptions"
+            option-type="button"
+            button-style="solid"
             @change="markDirty"
           />
         </a-form-item>
@@ -316,6 +345,62 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <a-modal
+      :open="passwordModalOpen"
+      title="修改密码"
+      :confirm-loading="passwordSubmitting"
+      :mask-closable="false"
+      :destroy-on-close="true"
+      width="420px"
+      @ok="submitPassword"
+      @cancel="closePasswordModal"
+    >
+      <a-form
+        ref="passwordFormRef"
+        :model="passwordFormState"
+        :rules="passwordRules"
+        layout="vertical"
+      >
+        <a-form-item name="password" label="新密码">
+          <a-input-password
+            v-model:value="passwordFormState.password"
+            placeholder="至少 5 位（BCrypt 单向存储）"
+            autocomplete="new-password"
+          />
+        </a-form-item>
+        <a-form-item name="confirmPassword" label="确认新密码">
+          <a-input-password
+            v-model:value="passwordFormState.confirmPassword"
+            placeholder="再次输入新密码"
+            autocomplete="new-password"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+    <a-modal
+      :open="previewOpen"
+      :title="`头像预览 · ${previewUserName || '未知用户'}`"
+      :footer="null"
+      :destroy-on-close="true"
+      width="420px"
+      @cancel="closeAvatarPreview"
+    >
+      <div class="avatar-preview-box">
+        <img
+          v-if="previewUrl && !previewFailed"
+          :src="previewUrl"
+          :alt="previewUserName || 'avatar'"
+          class="avatar-preview-img"
+          loading="lazy"
+          @error="onPreviewError"
+        />
+        <div v-else class="avatar-preview-fallback">
+          <div class="avatar-preview-initial">{{ previewInitial }}</div>
+          <p class="avatar-preview-tip">头像加载失败或未设置</p>
+        </div>
+      </div>
+    </a-modal>
   </div>
 </template>
 
@@ -324,6 +409,8 @@ import {
   ClearOutlined,
   DeleteOutlined,
   EditOutlined,
+  EyeOutlined,
+  LockOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -332,13 +419,29 @@ import { useAccess } from '@vben/access';
 import { message, Modal, type FormInstance } from 'ant-design-vue';
 import { computed, onMounted, reactive, ref } from 'vue';
 
+import type { DictionaryData } from '#/api/kadmin/dictionaries';
+import type {
+  PlatformUser,
+  PlatformUserPayload,
+} from '#/api/kadmin/generated/platform_user';
+
+import {
+  defaultPlatformUserStatusValue,
+  editablePlatformUserStatusOptions,
+  filterPlatformUserStatusOptions,
+  getDictionaryData,
+  mergePlatformUserStatusOptions,
+  PLATFORM_USER_STATUS_DICT_TYPE,
+  resolvePlatformUserBanToggle,
+  resolvePlatformUserStatusMeta,
+} from '#/api/kadmin/dictionaries';
 import {
   createPlatformUser,
   deletePlatformUser,
   getPlatformUserList,
   updatePlatformUser,
-  type PlatformUser,
-  type PlatformUserPayload,
+  updatePlatformUserPassword,
+  updatePlatformUserStatus,
 } from '#/api/kadmin/generated/platform_user';
 
 type TablePagination = { current?: number; pageSize?: number };
@@ -349,17 +452,49 @@ const canUpdate = computed(() => hasAccessByCodes(['system:platform_user:update'
 const canDelete = computed(() => hasAccessByCodes(['system:platform_user:delete', '*']));
 
 const loading = ref(false);
+const togglingUserId = ref<null | number>(null);
 const errorText = ref('');
 const items = ref<PlatformUser[]>([]);
 const total = ref(0);
 const page = ref(1);
 const pageSize = ref(20);
+const rawStatusDictItems = ref<DictionaryData[]>([]);
 
-const filters = reactive<Record<string, string>>({
+const statusOptions = computed(() =>
+  mergePlatformUserStatusOptions(rawStatusDictItems.value),
+);
+const statusFilterOptions = computed(() =>
+  filterPlatformUserStatusOptions(statusOptions.value),
+);
+
+function statusMeta(status: null | string | undefined) {
+  return resolvePlatformUserStatusMeta(status, statusOptions.value);
+}
+
+function banToggle(status: null | string | undefined) {
+  return resolvePlatformUserBanToggle(status, statusOptions.value);
+}
+
+// 拉取平台用户状态字典项；接口异常时回退至内置 1/0 兜底配置，不阻塞列表加载。
+async function loadStatusDictionary() {
+  try {
+    const res = await getDictionaryData({
+      dictType: PLATFORM_USER_STATUS_DICT_TYPE,
+    });
+    rawStatusDictItems.value = res.items || [];
+    // 若管理员在字典返回前已打开新建弹窗且尚未改动表单，自动同步字典默认项。
+    if (modalOpen.value && editingId.value === null && !dirty.value) {
+      formState.status = defaultPlatformUserStatusValue(statusOptions.value);
+    }
+  } catch {
+    rawStatusDictItems.value = [];
+  }
+}
+
+const filters = reactive<Record<string, string | undefined>>({
   userName: '',
-  password: '',
   avatar: '',
-  status: '',
+  status: undefined,
   creatBy: '',
   createTime: '',
   updateBy: '',
@@ -370,16 +505,15 @@ const filters = reactive<Record<string, string>>({
 const columns = [
   { title: 'User Id', dataIndex: 'userId', key: 'userId', width: 160, ellipsis: true },
   { title: 'User Name', dataIndex: 'userName', key: 'userName', width: 160, ellipsis: true },
-  { title: 'Password', dataIndex: 'password', key: 'password', width: 160, ellipsis: true },
   { title: 'Avatar', dataIndex: 'avatar', key: 'avatar', width: 160, ellipsis: true },
   { title: '上传文件数量（冗余计数，Go 侧事务维护）', dataIndex: 'count', key: 'count', width: 160, ellipsis: true },
-  { title: '账号状态（0为封禁，1为正常，与RuoYi相反）', dataIndex: 'status', key: 'status', width: 160, ellipsis: true },
+  { title: '账号状态', dataIndex: 'status', key: 'status', width: 150 },
   { title: '创建者（源库拼写如此，原样保留）', dataIndex: 'creatBy', key: 'creatBy', width: 160, ellipsis: true },
   { title: 'Create Time', dataIndex: 'createTime', key: 'createTime', width: 160, ellipsis: true },
   { title: 'Update By', dataIndex: 'updateBy', key: 'updateBy', width: 160, ellipsis: true },
   { title: 'Update Time', dataIndex: 'updateTime', key: 'updateTime', width: 160, ellipsis: true },
   { title: 'Remark', dataIndex: 'remark', key: 'remark', width: 160, ellipsis: true },
-  { title: '操作', key: 'action', width: 120, fixed: 'right' },
+  { title: '操作', key: 'action', width: 190, fixed: 'right' },
 ];
 
 const pagination = computed(() => ({
@@ -399,7 +533,6 @@ async function fetchList() {
       page: page.value,
       pageSize: pageSize.value,
       userName: filters.userName || undefined,
-      password: filters.password || undefined,
       avatar: filters.avatar || undefined,
       status: filters.status || undefined,
       creatBy: filters.creatBy || undefined,
@@ -424,9 +557,8 @@ function search() {
 
 function resetSearch() {
   filters.userName = '';
-  filters.password = '';
   filters.avatar = '';
-  filters.status = '';
+  filters.status = undefined;
   filters.creatBy = '';
   filters.createTime = '';
   filters.updateBy = '';
@@ -460,18 +592,49 @@ const formState = reactive<Record<string, any>>({
   remark: '',
 });
 
-const rules: Record<string, unknown> = {
+const rules = computed<Record<string, unknown>>(() => ({
   userName: [{ required: true, message: '请输入User Name', trigger: 'blur' }],
-};
+  password:
+    editingId.value === null
+      ? [
+          { required: true, message: '请输入Password', trigger: 'blur' },
+          { validator: validatePasswordLength, trigger: 'blur' },
+        ]
+      : [{ validator: validateOptionalPasswordLength, trigger: 'blur' }],
+}));
+
+function validatePasswordLength(_rule: unknown, value: string) {
+  if (!value || value.length < 5 || value.length > 64) {
+    return Promise.reject(new Error('密码长度需在 5 到 64 位之间'));
+  }
+  return Promise.resolve();
+}
+
+function validateOptionalPasswordLength(_rule: unknown, value: string) {
+  if (!value) {
+    return Promise.resolve();
+  }
+  return validatePasswordLength(_rule, value);
+}
+
+const editingOriginalStatus = ref<null | string>(null);
+
+const statusFormOptions = computed(() =>
+  editablePlatformUserStatusOptions(
+    statusOptions.value,
+    editingId.value === null ? null : editingOriginalStatus.value,
+  ),
+);
 
 function openCreate() {
   editingId.value = null;
+  editingOriginalStatus.value = null;
   dirty.value = false;
   formState.userName = '';
   formState.password = '';
   formState.avatar = '';
   formState.count = undefined;
-  formState.status = '';
+  formState.status = defaultPlatformUserStatusValue(statusOptions.value);
   formState.creatBy = '';
   formState.createTime = '';
   formState.updateBy = '';
@@ -482,12 +645,15 @@ function openCreate() {
 
 async function openEdit(record: PlatformUser) {
   editingId.value = record.userId;
+  editingOriginalStatus.value = String(record.status ?? '').trim();
   dirty.value = false;
   formState.userName = record.userName;
-  formState.password = record.password;
+  // 列表与详情接口不返回 password，编辑时永不回显或回传任何哈希。
+  formState.password = '';
   formState.avatar = record.avatar;
   formState.count = record.count;
-  formState.status = record.status;
+  // 编辑态保留原记录状态，不将空状态静默改写为新建默认值。
+  formState.status = editingOriginalStatus.value;
   formState.creatBy = record.creatBy;
   formState.createTime = record.createTime;
   formState.updateBy = record.updateBy;
@@ -530,7 +696,7 @@ async function submit() {
   try {
     const payload = {
       userName: formState.userName,
-      password: formState.password,
+      password: formState.password || '',
       avatar: formState.avatar,
       count: formState.count,
       status: formState.status,
@@ -541,8 +707,11 @@ async function submit() {
       remark: formState.remark,
     } as PlatformUserPayload;
     if (editingId.value === null) {
-      await createPlatformUser(payload);
+      const created = await createPlatformUser(payload);
       message.success('新增成功');
+      if (created?.avatarWarning) {
+        message.warning(created.avatarWarning);
+      }
     } else {
       await updatePlatformUser(editingId.value, payload);
       message.success('修改成功');
@@ -557,6 +726,21 @@ async function submit() {
   }
 }
 
+// 快捷封禁/解封：仅局部更新唯一真源列 ptmj_user.status，不回写整行列表快照。
+async function toggleBan(record: PlatformUser) {
+  const toggle = banToggle(record.status);
+  togglingUserId.value = record.userId;
+  try {
+    await updatePlatformUserStatus(record.userId, toggle.targetStatus);
+    message.success(`账号已切换为「${toggle.targetLabel}」`);
+    await fetchList();
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '状态切换失败');
+  } finally {
+    togglingUserId.value = null;
+  }
+}
+
 async function remove(record: PlatformUser) {
   try {
     await deletePlatformUser(record.userId);
@@ -567,7 +751,152 @@ async function remove(record: PlatformUser) {
   }
 }
 
+const passwordModalOpen = ref(false);
+const passwordSubmitting = ref(false);
+const passwordTargetId = ref<null | number>(null);
+const passwordFormRef = ref<FormInstance>();
+const passwordFormState = reactive({
+  password: '',
+  confirmPassword: '',
+});
+
+const passwordRules = {
+  password: [
+    { required: true, message: '请输入新密码', trigger: 'blur' },
+    { validator: validatePasswordLength, trigger: 'blur' },
+  ],
+  confirmPassword: [
+    { required: true, message: '请再次输入新密码', trigger: 'blur' },
+    {
+      validator: (_rule: unknown, value: string) =>
+        value === passwordFormState.password
+          ? Promise.resolve()
+          : Promise.reject(new Error('两次输入的密码不一致')),
+      trigger: 'blur',
+    },
+  ],
+};
+
+function openPassword(record: PlatformUser) {
+  passwordTargetId.value = record.userId;
+  passwordFormState.password = '';
+  passwordFormState.confirmPassword = '';
+  passwordModalOpen.value = true;
+}
+
+function closePasswordModal() {
+  passwordModalOpen.value = false;
+  passwordFormState.password = '';
+  passwordFormState.confirmPassword = '';
+}
+
+async function submitPassword() {
+  try {
+    await passwordFormRef.value?.validate();
+  } catch {
+    return;
+  }
+  if (passwordTargetId.value === null) {
+    return;
+  }
+  passwordSubmitting.value = true;
+  try {
+    await updatePlatformUserPassword(passwordTargetId.value, passwordFormState.password);
+    message.success('密码修改成功');
+    closePasswordModal();
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '修改密码失败');
+  } finally {
+    passwordSubmitting.value = false;
+  }
+}
+
+const previewOpen = ref(false);
+const previewUserName = ref('');
+const previewUrl = ref('');
+const previewFailed = ref(false);
+
+const previewInitial = computed(() => {
+  const name = previewUserName.value.trim();
+  return name ? name.slice(0, 1).toUpperCase() : 'U';
+});
+
+function openAvatarPreview(record: PlatformUser) {
+  previewUserName.value = record.userName || '';
+  previewUrl.value = (record.avatar || '').trim();
+  previewFailed.value = !previewUrl.value;
+  previewOpen.value = true;
+}
+
+function closeAvatarPreview() {
+  previewOpen.value = false;
+  previewUrl.value = '';
+  previewFailed.value = false;
+}
+
+function onPreviewError() {
+  previewFailed.value = true;
+}
+
 onMounted(() => {
+  void loadStatusDictionary();
   void fetchList();
 });
 </script>
+
+<style scoped>
+.avatar-cell {
+  display: inline-flex;
+  align-items: center;
+}
+
+.avatar-preview-btn {
+  padding-inline: 0;
+}
+
+.avatar-empty-placeholder {
+  color: #9ca3af;
+}
+
+.avatar-preview-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  padding: 12px 0;
+}
+
+.avatar-preview-img {
+  max-width: 240px;
+  max-height: 240px;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.avatar-preview-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.avatar-preview-initial {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: #e5e7eb;
+  color: #374151;
+  font-size: 36px;
+  font-weight: 600;
+}
+
+.avatar-preview-tip {
+  margin: 0;
+  color: #6b7280;
+  font-size: 13px;
+}
+</style>

@@ -132,3 +132,78 @@ func TestWriteThenParseRoundTrip(t *testing.T) {
 		t.Fatalf("round trip = (%q, %q), want (%q, %q)", bucket, parsedKey, builder.Bucket(), key)
 	}
 }
+
+func TestParseExtractsLegacyConcatenatedObjectURLs(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     string
+		bucket string
+		key    string
+	}{
+		{
+			name:   "local host slash minio url",
+			in:     "http://127.0.0.1:8080/http://127.0.0.1:9000/ptmj/avatars/u1.png",
+			bucket: "ptmj",
+			key:    "avatars/u1.png",
+		},
+		{
+			name:   "local host prod-api minio url",
+			in:     "http://localhost:8080/prod-api/http://minio:9000/ptmj/%E5%A4%B4%E5%83%8F/u2.png",
+			bucket: "ptmj",
+			key:    "头像/u2.png",
+		},
+		{
+			name:   "direct host concatenation without slash",
+			in:     "http://localhost:8080http://127.0.0.1:29000/ptmj/avatars/u3.png",
+			bucket: "ptmj",
+			key:    "avatars/u3.png",
+		},
+		{
+			name:   "dev-api prefix plus minio http url",
+			in:     "/dev-api/http://127.0.0.1:29000/ptmj/avatars/u4.png",
+			bucket: "ptmj",
+			key:    "avatars/u4.png",
+		},
+		{
+			name:   "stage-api prefix plus minio scheme",
+			in:     "/stage-api/minio://ptmj/avatars/u5.png",
+			bucket: "ptmj",
+			key:    "avatars/u5.png",
+		},
+		{
+			name:   "percent encoded inner minio url",
+			in:     "http://127.0.0.1:8080/http%3A%2F%2Fminio%3A9000%2Fptmj%2Favatars%2Fu6.png",
+			bucket: "ptmj",
+			key:    "avatars/u6.png",
+		},
+		{
+			name:   "query string redirect url is not mistaken for embedded object",
+			in:     "https://files.example.com/ptmj/avatars/real.png?redirect=http://evil.example.com/other/fake.png",
+			bucket: "ptmj",
+			key:    "avatars/real.png",
+		},
+		{
+			name:   "unicode characters whose lowercase changes utf8 byte length never shift offsets or panic",
+			in:     "https://files.example.com/ptmj/İȺ/http://evil.example.com/other/fake.png",
+			bucket: "ptmj",
+			key:    "İȺ/http:/evil.example.com/other/fake.png",
+		},
+		{
+			name:   "concatenated prefix with unicode object key parses cleanly",
+			in:     "http://127.0.0.1:8080/prod-api/http://minio:9000/ptmj/İȺ头像/u7.png",
+			bucket: "ptmj",
+			key:    "İȺ头像/u7.png",
+		},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			bucket, key, err := Parse(item.in)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", item.in, err)
+			}
+			if bucket != item.bucket || key != item.key {
+				t.Fatalf("Parse(%q) = (%q, %q), want (%q, %q)", item.in, bucket, key, item.bucket, item.key)
+			}
+		})
+	}
+}

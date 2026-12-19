@@ -37,6 +37,10 @@
       />
       <!-- 悬浮操作区：Notion 风格毛玻璃“药丸”岛 (按钮组) -->
       <div class="editor-floating-pill-group" v-if="currentFileObj && currentFileObj.type !== 'bookmark' && currentFileObj.type !== 'local' && currentFileObj.originalData">
+        <div v-if="currentInkSupported" class="pill-btn ink-action" :class="{ active: currentInkActive }" @click="toggleInk(!currentInkActive)" :title="currentInkActive ? '退出手写笔记' : '手写笔记（仅自己可见，随账号同步）'">
+          <el-icon class="pill-icon"><EditPen /></el-icon>
+          <span class="pill-text">{{ currentInkActive ? '退出笔记' : '手写笔记' }}</span>
+        </div>
         <div v-if="currentFileObj.type !== 'bookmark'" class="pill-btn primary-action" @click="$emit('download-file', currentFileObj.originalData)" :title="currentIsEbook ? '下载电子书' : '下载原件'">
           <el-icon class="pill-icon"><Download /></el-icon>
           <span class="pill-text">{{ currentIsEbook ? '下载电子书' : '下载原件' }}</span>
@@ -63,6 +67,14 @@
         </div>
       </div>
 
+      <!-- 本地 PDF 只有笔记入口（下载 / 收藏 / 举报等平台操作不适用） -->
+      <div class="editor-floating-pill-group" v-if="currentFileObj && currentFileObj.type === 'local' && currentInkSupported">
+        <div class="pill-btn ink-action" :class="{ active: currentInkActive }" @click="toggleInk(!currentInkActive)" :title="currentInkActive ? '退出手写笔记' : '手写笔记（仅自己可见，随账号同步）'">
+          <el-icon class="pill-icon"><EditPen /></el-icon>
+          <span class="pill-text">{{ currentInkActive ? '退出笔记' : '手写笔记' }}</span>
+        </div>
+      </div>
+
       <div class="editor-floating-pill-group" v-if="currentFileObj && currentFileObj.type === 'bookmark' && currentFileObj.originalData">
         <div
           class="pill-btn favorite-action"
@@ -85,9 +97,22 @@
       <div class="preview-area" :class="{ 'reading-open': readingOpen }">
         <!-- local 类型（拖入的本地文件）可能没有预置 url：EPUB 由阅读器按需读文件 -->
         <template v-if="currentFileObj && (currentFileObj.url || currentFileObj.type === 'local')">
+          <!-- 手写笔记：PDF.js 分页渲染 + 透明笔迹层；退出后回到下方原 iframe 预览 -->
+          <PdfInkViewer
+            v-if="currentInkMounted"
+            :key="`ink-${currentFileObj.id}`"
+            :active="currentInkActive"
+            :source="currentFileObj.url || ''"
+            :local-path="currentFileObj.localPath || ''"
+            :type="currentFileObj.type === 'local' ? 'local' : ''"
+            :file-id="currentFileId"
+            :title="currentFileObj.title"
+            @exit="toggleInk(false)"
+          />
           <!-- PDF 或 Word(已转PDF) 预览 -->
           <iframe
             v-if="['pdf', 'doc', 'docx'].includes(currentFileObj.fileExt)"
+            v-show="!currentInkActive"
             :key="`${currentFileObj.id}-${pdfJumpRevision}`"
             :src="pdfPreviewUrl"
             width="100%"
@@ -520,6 +545,7 @@ import { resolveEditorVisibilityValue } from '@/utils/ideAppearance'
 import { pdfPageUrl } from '../../../../shared/reading-assistant.mjs'
 
 const ReadingAssistant = defineAsyncComponent(() => import('@/components/assistant/ReadingAssistant.vue'))
+const PdfInkViewer = defineAsyncComponent(() => import('@/components/ink/PdfInkViewer.vue'))
 
 const showEmptyEditorTip = ref(true)
 const editorVisibility = ref(72)
@@ -668,6 +694,39 @@ const getEbookId = (file) => {
 const currentFileId = computed(() => getFileId(currentFileObj.value))
 const currentBookmarkId = computed(() => getBookmarkId(currentFileObj.value))
 const currentEbookId = computed(() => getEbookId(currentFileObj.value))
+
+// 手写笔记：平台 PDF / 已转 PDF 的 Word 以文件 ID + 实际 PDF 指纹归档，本地 PDF 以内容指纹归档
+// （见 utils/ink/pdf-source.mjs）；电子书、图片等暂不支持。按标签记住是否处于笔记模式。
+const inkTabIds = ref(new Set())
+// 首次进入笔记后保留当前页已加载的笔迹视图与默认 iframe，只切换可见性；
+// 切换文件或关闭标签时随之卸载，避免为未用过的 PDF 提前承担加载成本。
+const inkMountedFileId = ref(null)
+const currentInkSupported = computed(() => {
+  const file = currentFileObj.value
+  if (!file || !['pdf', 'doc', 'docx'].includes(file.fileExt)) return false
+  if (file.type === 'local') return file.fileExt === 'pdf' && Boolean(file.localPath)
+  if (file.type === 'bookmark' || file.type === 'ebook') return false
+  return Boolean(file.url) && /^[1-9]\d*$/.test(currentFileId.value)
+})
+const currentInkActive = computed(() => currentInkSupported.value && inkTabIds.value.has(currentFileObj.value.id))
+const currentInkMounted = computed(() =>
+  currentInkActive.value ||
+  (currentInkSupported.value && inkMountedFileId.value === currentFileObj.value?.id)
+)
+const toggleInk = (enabled) => {
+  const id = currentFileObj.value?.id
+  if (id === undefined) return
+  const next = new Set(inkTabIds.value)
+  if (enabled) {
+    next.add(id)
+    inkMountedFileId.value = id
+  }
+  else next.delete(id)
+  inkTabIds.value = next
+}
+watch(() => currentFileObj.value?.id, (id) => {
+  if (inkMountedFileId.value !== id) inkMountedFileId.value = null
+}, { flush: 'sync' })
 
 const currentFileIsFavorite = computed(() => {
   if (currentIsBookmark.value) {
@@ -973,7 +1032,7 @@ const loadEpub = async () => {
       const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
       book = ePub(arrayBuffer)
     } else {
-      // openAs: 'epub' 强制按压缩包加载——预览 URL（/datum/ebook/content?ebookId=…）
+      // openAs: 'epub' 强制按压缩包加载——预览 URL（/datum/ebook/content?ebookId=…&ticket=…）
       // 路径无扩展名，epub.js 会误判为目录模式去请求 META-INF/container.xml 而失败
       book = ePub(tab.url, { openAs: 'epub' })
     }

@@ -3,6 +3,7 @@ package kadmin
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -32,6 +33,7 @@ func registerDatumRoutes(r *gin.Engine, s *Store) {
 	s.registerDatumEbookRoutes(datum)
 	s.registerDatumKnowledgeRoutes(datum)
 	s.registerAssistantRoutes(datum, s.assistantCore, s.assistantRunner, assistantEnabled())
+	s.registerDatumInkRoutes(datum)
 }
 
 // datumCaptchaImage implements GET /datum/user/captchaImage: the payload
@@ -41,6 +43,9 @@ func registerDatumRoutes(r *gin.Engine, s *Store) {
 // login, so the switch is intentionally not consulted here.
 func (s *Store) datumCaptchaImage(c *gin.Context) {
 	policy := s.loadSecurityPolicy()
+	if !s.allowDatumRateLimit(c, "captcha-image", "ip:"+strings.TrimSpace(resolveClientIP(c, s.clientIP)), policy.CaptchaImageRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
 	challenge, err := s.security.issueCaptchaRendered(captchaJPEG, policy.CaptchaTTL)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "验证码获取失败，请稍后重试")

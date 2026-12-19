@@ -183,7 +183,7 @@ func (s *Store) menus(c *gin.Context) {
 	sortMenuItems(items)
 
 	allowed := make(map[int64]bool)
-	if user.IsSuperAdmin() || isAdminUser(user.UserName) {
+	if userModelIsSuperAdmin(user) {
 		for _, item := range items {
 			allowed[item.ID] = true
 		}

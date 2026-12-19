@@ -109,13 +109,14 @@ func TestEnsureSchemaCreatesAllTablesIdempotently(t *testing.T) {
 			created++
 		}
 	}
-	if created != 19 {
-		t.Fatalf("created %d tables, want 19", created)
+	if created != 20 {
+		t.Fatalf("created %d tables, want 20", created)
 	}
 	tables := []string{
 		"ptmj_user", "ptmj_security", "ptmj_file", "ptmj_file_download", "ptmj_file_favorite",
 		"ptmj_report", "ptmj_bookmark", "ptmj_bookmark_favorite", "ptmj_bookmark_report", "ptmj_notification",
 		"ptmj_ebook", "ptmj_ebook_download", "ptmj_ebook_favorite", "ptmj_ebook_report",
+		"ptmj_ink_page",
 		"ptmj_assistant_profile", "ptmj_assistant_conversation", "ptmj_assistant_request",
 		"ptmj_assistant_event", "ptmj_assistant_model",
 	}
@@ -325,7 +326,7 @@ func TestBookmarkReportFindByReporterAndBookmark(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("found = %v err = %v", found, err)
 	}
-	if !containsAll(query, "bookmark_id = ?", "user_id = ?") || len(args) != 2 {
+	if !containsAll(query, "bookmark_id = ?", "user_id = ?", "result = '0'", "ORDER BY report_id DESC LIMIT 1") || len(args) != 2 {
 		t.Fatalf("query = %s args = %v", query, args)
 	}
 	if report.ReportID != 11 || report.Reason != "失效链接" || report.Result != "0" {
@@ -379,18 +380,12 @@ func TestBookmarkReportListByResultFilter(t *testing.T) {
 	if !strings.Contains(filteredQuery, "WHERE result = ?") {
 		t.Fatalf("filtered query = %s", filteredQuery)
 	}
-	conn2 := newScriptedConn()
-	conn2.onSQL(func(q string, _ []interface{}) ([]map[string]interface{}, error) {
-		if strings.Contains(q, "WHERE result") {
-			t.Fatalf("unfiltered query must not carry result filter: %s", q)
-		}
-		return []map[string]interface{}{{"count": int64(0)}}, nil
-	}, "count(*)")
-	conn2.onSQL(func(_ string, _ []interface{}) ([]map[string]interface{}, error) {
-		return nil, nil
-	}, "FROM ptmj_bookmark_report WHERE 1=1")
-	if _, err := NewBookmarkReportRepo(conn2).ListByResult("all", 1, 20); err != nil {
-		t.Fatalf("ListByResult(all): %v", err)
+	// 非法 result 必须报错而不是退化成无过滤全量查询。
+	if _, err := NewBookmarkReportRepo(newScriptedConn()).ListByResult("all", 1, 20); !errors.Is(err, ErrInvalidReportResult) {
+		t.Fatalf("ListByResult(all) err = %v, want ErrInvalidReportResult", err)
+	}
+	if _, err := NewReportRepo(newScriptedConn()).ListByResult("9", 1, 20); !errors.Is(err, ErrInvalidReportResult) {
+		t.Fatalf("ListByResult(9) err = %v, want ErrInvalidReportResult", err)
 	}
 }
 

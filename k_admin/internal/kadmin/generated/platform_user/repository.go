@@ -3,16 +3,30 @@
 package platform_user
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/modules/db"
+	"golang.org/x/crypto/bcrypt"
 )
 
-var errPlatformUserNotFound = errors.New("platform_user not found")
+var (
+	errPlatformUserNotFound  = errors.New("platform_user not found")
+	errPlatformUserInvalid   = errors.New("invalid platform_user request")
+	errPlatformUserDuplicate = errors.New("platform_user username already exists")
+)
+
+// PasswordMask 是编辑表单表示“不修改密码”的固定掩码。
+const PasswordMask = "******"
+
+// selectColumnsWithoutPassword 显式排除 password 列，列表/详情查询绝不下发或读取密码哈希。
+const selectColumnsWithoutPassword = "user_id, user_name, avatar, count, status, creat_by, create_time, update_by, update_time, remark"
 
 type repository struct {
 	conn db.Connection
@@ -33,7 +47,7 @@ func (r *repository) list(filter PlatformUserFilter) (PlatformUserPage, error) {
 		total = toInt64(countRows[0]["count"])
 	}
 	queryArgs := append(append([]interface{}{}, args...), filter.PageSize, (filter.Page-1)*filter.PageSize)
-	rows, err := r.conn.Query(`SELECT user_id, user_name, password, avatar, count, status, creat_by, create_time, update_by, update_time, remark FROM public.ptmj_user `+where+` ORDER BY user_id DESC LIMIT ? OFFSET ?`, queryArgs...)
+	rows, err := r.conn.Query(`SELECT `+selectColumnsWithoutPassword+` FROM public.ptmj_user `+where+` ORDER BY user_id DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
 		return PlatformUserPage{}, err
 	}
@@ -48,16 +62,12 @@ func platform_userWhere(filter PlatformUserFilter) (string, []interface{}) {
 	conditions := make([]string, 0, 4)
 	args := make([]interface{}, 0, 4)
 	if filter.Keyword != "" {
-		conditions = append(conditions, "(CAST(user_name AS TEXT) ILIKE ? OR CAST(password AS TEXT) ILIKE ? OR CAST(avatar AS TEXT) ILIKE ? OR CAST(status AS TEXT) ILIKE ? OR CAST(creat_by AS TEXT) ILIKE ? OR CAST(create_time AS TEXT) ILIKE ? OR CAST(update_by AS TEXT) ILIKE ? OR CAST(update_time AS TEXT) ILIKE ? OR CAST(remark AS TEXT) ILIKE ?)")
-		args = append(args, "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%")
+		conditions = append(conditions, "(CAST(user_name AS TEXT) ILIKE ? OR CAST(avatar AS TEXT) ILIKE ? OR CAST(status AS TEXT) ILIKE ? OR CAST(creat_by AS TEXT) ILIKE ? OR CAST(create_time AS TEXT) ILIKE ? OR CAST(update_by AS TEXT) ILIKE ? OR CAST(update_time AS TEXT) ILIKE ? OR CAST(remark AS TEXT) ILIKE ?)")
+		args = append(args, "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%", "%"+filter.Keyword+"%")
 	}
 	if filter.UserName != "" {
 		conditions = append(conditions, `CAST(user_name AS TEXT) ILIKE ?`)
 		args = append(args, "%"+filter.UserName+"%")
-	}
-	if filter.Password != "" {
-		conditions = append(conditions, `CAST(password AS TEXT) ILIKE ?`)
-		args = append(args, "%"+filter.Password+"%")
 	}
 	if filter.Avatar != "" {
 		conditions = append(conditions, `CAST(avatar AS TEXT) ILIKE ?`)
@@ -94,7 +104,7 @@ func platform_userWhere(filter PlatformUserFilter) (string, []interface{}) {
 }
 
 func (r *repository) findByID(id int64) (PlatformUser, bool, error) {
-	rows, err := r.conn.Query(`SELECT user_id, user_name, password, avatar, count, status, creat_by, create_time, update_by, update_time, remark FROM public.ptmj_user WHERE user_id = ?`, id)
+	rows, err := r.conn.Query(`SELECT `+selectColumnsWithoutPassword+` FROM public.ptmj_user WHERE user_id = ?`, id)
 	if err != nil {
 		return PlatformUser{}, false, err
 	}
@@ -115,18 +125,174 @@ func (r *repository) mustFind(id int64) (PlatformUser, error) {
 	return item, nil
 }
 
-func (r *repository) create(payload PlatformUserPayload) (PlatformUser, error) {
-	rows, err := r.conn.Query(`INSERT INTO public.ptmj_user (user_name, password, avatar, count, status, creat_by, create_time, update_by, update_time, remark) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING user_id`, payload.UserName, payload.Password, payload.Avatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark)
+func (r *repository) create(ctx context.Context, payload PlatformUserPayload) (PlatformUser, error) {
+	userName := strings.TrimSpace(payload.UserName)
+	if userName == "" {
+		return PlatformUser{}, fmt.Errorf("%w: 用户名不能为空", errPlatformUserInvalid)
+	}
+	// 新账号（含历史中文账号之外的新名称）禁止包含 Unicode Han。
+	if usernameContainsChinese(userName) {
+		return PlatformUser{}, fmt.Errorf("%w: 用户名不能包含中文字符", errPlatformUserInvalid)
+	}
+	passwordHash, err := hashPasswordForCreate(payload.Password)
 	if err != nil {
+		return PlatformUser{}, err
+	}
+	normalizedAvatar := ""
+	if !avatar.IsBlank(payload.Avatar) {
+		normalizedAvatar = avatar.NormalizeForWrite(payload.Avatar)
+		if len(normalizedAvatar) > 255 {
+			return PlatformUser{}, fmt.Errorf("%w: 头像地址不能超过 255 个字符", errPlatformUserInvalid)
+		}
+	}
+	exists, err := r.userNameExists(userName, 0)
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	if exists {
+		return PlatformUser{}, errPlatformUserDuplicate
+	}
+	avatarURL := normalizedAvatar
+	avatarWarning := ""
+	cleanupAvatar := func() {}
+	if avatarURL == "" {
+		avatarURL, avatarWarning, cleanupAvatar = avatar.ProvisionDefaultWithCleanup(ctx, userName)
+	}
+	rows, err := r.conn.Query(`INSERT INTO public.ptmj_user (user_name, password, avatar, count, status, creat_by, create_time, update_by, update_time, remark) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING user_id`, userName, passwordHash, avatarURL, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark)
+	if err != nil {
+		cleanupAvatar()
 		return PlatformUser{}, fmt.Errorf("create platform_user: %w", err)
 	}
-	return r.mustFind(toInt64(rows[0]["user_id"]))
+	if len(rows) == 0 {
+		cleanupAvatar()
+		return PlatformUser{}, errors.New("create platform_user: insert returned no user_id")
+	}
+	created, err := r.mustFind(toInt64(rows[0]["user_id"]))
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	created.AvatarWarning = avatarWarning
+	return created, nil
+}
+
+// findStoredPasswordHash 仅供敏感写路径内部判断是否需要覆盖密码，不得进入响应结构。
+func (r *repository) findStoredPasswordHash(id int64) (string, bool, error) {
+	rows, err := r.conn.Query(`SELECT password AS current_password_hash FROM public.ptmj_user WHERE user_id = ?`, id)
+	if err != nil {
+		return "", false, err
+	}
+	if len(rows) == 0 {
+		return "", false, nil
+	}
+	return toString(rows[0]["current_password_hash"]), true, nil
+}
+
+func (r *repository) userNameExists(userName string, exceptID int64) (bool, error) {
+	rows, err := r.conn.Query(`SELECT user_id, user_name FROM public.ptmj_user WHERE LOWER(user_name) = LOWER(?)`, strings.TrimSpace(userName))
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		if toInt64(row["user_id"]) != exceptID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *repository) update(id int64, payload PlatformUserPayload) (PlatformUser, error) {
-	result, err := r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, password = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, payload.UserName, payload.Password, payload.Avatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
+	existing, found, err := r.findByID(id)
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	if !found {
+		return PlatformUser{}, errPlatformUserNotFound
+	}
+	userName := strings.TrimSpace(payload.UserName)
+	if userName == "" {
+		return PlatformUser{}, fmt.Errorf("%w: 用户名不能为空", errPlatformUserInvalid)
+	}
+	// 历史中文用户名保留：仅当用户名确实发生变化时执行中文禁令。
+	if usernameContainsChinese(userName) && userName != existing.UserName {
+		return PlatformUser{}, fmt.Errorf("%w: 用户名不能包含中文字符", errPlatformUserInvalid)
+	}
+	exists, err := r.userNameExists(userName, id)
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	if exists {
+		return PlatformUser{}, errPlatformUserDuplicate
+	}
+	storedPasswordHash, found, err := r.findStoredPasswordHash(id)
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	if !found {
+		return PlatformUser{}, errPlatformUserNotFound
+	}
+	passwordHash, updatePassword, err := hashPasswordForUpdate(payload.Password, storedPasswordHash)
+	if err != nil {
+		return PlatformUser{}, err
+	}
+	normalizedAvatar := avatar.NormalizeForWrite(payload.Avatar)
+	if len(normalizedAvatar) > 255 {
+		return PlatformUser{}, fmt.Errorf("%w: 头像地址不能超过 255 个字符", errPlatformUserInvalid)
+	}
+
+	var result interface {
+		RowsAffected() (int64, error)
+	}
+	if updatePassword {
+		result, err = r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, password = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, userName, passwordHash, normalizedAvatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
+	} else {
+		result, err = r.conn.Exec(`UPDATE public.ptmj_user SET user_name = ?, avatar = ?, count = ?, status = ?, creat_by = ?, create_time = ?, update_by = ?, update_time = ?, remark = ? WHERE user_id = ?`, userName, normalizedAvatar, payload.Count, payload.Status, payload.CreatBy, optionalTime(payload.CreateTime), payload.UpdateBy, optionalTime(payload.UpdateTime), payload.Remark, id)
+	}
 	if err != nil {
 		return PlatformUser{}, fmt.Errorf("update platform_user %d: %w", id, err)
+	}
+	affected, _ := result.RowsAffected()
+	if affected == 0 {
+		return PlatformUser{}, errPlatformUserNotFound
+	}
+	return r.mustFind(id)
+}
+
+// updatePassword 是独立的平台用户改密入口：新密码必须以 bcrypt.DefaultCost 生成，
+// 不接受空值/掩码/当前库内哈希冒充新密码。
+func (r *repository) updatePassword(id int64, plainPassword string) error {
+	storedPasswordHash, found, err := r.findStoredPasswordHash(id)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errPlatformUserNotFound
+	}
+	if strings.TrimSpace(plainPassword) == "" || plainPassword == PasswordMask {
+		return fmt.Errorf("%w: 密码不能为空", errPlatformUserInvalid)
+	}
+	if storedPasswordHash != "" && plainPassword == storedPasswordHash {
+		return fmt.Errorf("%w: 新密码不能与当前密码哈希相同", errPlatformUserInvalid)
+	}
+	passwordHash, err := hashPasswordForCreate(plainPassword)
+	if err != nil {
+		return err
+	}
+	result, err := r.conn.Exec(`UPDATE public.ptmj_user SET password = ?, update_time = ? WHERE user_id = ?`, passwordHash, nowText(), id)
+	if err != nil {
+		return fmt.Errorf("update platform_user password %d: %w", id, err)
+	}
+	affected, _ := result.RowsAffected()
+	if affected == 0 {
+		return errPlatformUserNotFound
+	}
+	return nil
+}
+
+// updateStatus 仅针对唯一封号真源列 ptmj_user.status 执行局部原子更新，避免快捷封禁回写整行列表快照。
+func (r *repository) updateStatus(id int64, status string) (PlatformUser, error) {
+	result, err := r.conn.Exec(`UPDATE public.ptmj_user SET status = ?, update_time = ? WHERE user_id = ?`, status, nowText(), id)
+	if err != nil {
+		return PlatformUser{}, fmt.Errorf("update platform_user status %d: %w", id, err)
 	}
 	affected, _ := result.RowsAffected()
 	if affected == 0 {
@@ -151,8 +317,7 @@ func mapPlatformUser(row map[string]interface{}) PlatformUser {
 	return PlatformUser{
 		UserId:     toInt64(row["user_id"]),
 		UserName:   toString(row["user_name"]),
-		Password:   toString(row["password"]),
-		Avatar:     toString(row["avatar"]),
+		Avatar:     avatar.ResolveForRead(toString(row["avatar"])),
 		Count:      toInt64(row["count"]),
 		Status:     toString(row["status"]),
 		CreatBy:    toString(row["creat_by"]),
@@ -257,4 +422,54 @@ func optionalTime(value string) interface{} {
 		return nil
 	}
 	return value
+}
+
+func nowText() string {
+	return time.Now().Format("2006-01-02 15:04:05")
+}
+
+// usernameContainsChinese 与 kadmin 包同名策略保持一致：拒绝新用户名中的
+// Unicode Han 字符。generated package 不能反向 import kadmin（会形成循环），
+// 因此这里保留同源实现。
+func usernameContainsChinese(username string) bool {
+	for _, r := range username {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// hashPasswordForCreate 强制所有新建/改密明文使用 bcrypt.DefaultCost，
+// 即使调用方提交的是 "$2a$..." 之类字符串也按明文重新哈希，绝不直接存外部哈希。
+func hashPasswordForCreate(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == PasswordMask {
+		return "", fmt.Errorf("%w: 密码不能为空", errPlatformUserInvalid)
+	}
+	if len(raw) < 5 || len(raw) > 64 {
+		return "", fmt.Errorf("%w: 密码长度需在 5 到 64 位之间", errPlatformUserInvalid)
+	}
+	hashed, err := bcrypt.GenerateFromPassword([]byte(raw), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hashed), nil
+}
+
+// hashPasswordForUpdate 编辑时留空/掩码/原样回传库内哈希都表示不修改；
+// 其他显式输入一律 bcrypt.DefaultCost 重算，避免旧哈希被二次哈希或写明文。
+func hashPasswordForUpdate(raw string, existingPasswordHash string) (string, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == PasswordMask {
+		return "", false, nil
+	}
+	if existingPasswordHash != "" && raw == existingPasswordHash {
+		return "", false, nil
+	}
+	hashed, err := hashPasswordForCreate(raw)
+	if err != nil {
+		return "", false, err
+	}
+	return hashed, true, nil
 }

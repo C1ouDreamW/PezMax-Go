@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	platformuser "github.com/GoAdminGroup/go-admin/internal/kadmin/generated/platform_user"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/codegen"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/files"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/jobs"
@@ -325,5 +326,92 @@ func TestPermissionCatalogLinksPageButtonAndAPI(t *testing.T) {
 		default:
 			t.Errorf("permission %q has invalid scope %q", seed.Slug, seed.Scope)
 		}
+	}
+}
+
+func TestPlatformUserMenuDoesNotImplyReadPermission(t *testing.T) {
+	store := &Store{conn: &fakeMenuPermissionConnection{
+		uris: []string{"/platform-users"},
+		permissionRows: []map[string]interface{}{
+			{"slug": platformuser.ListPermission, "http_method": "GET"},
+			{"slug": platformuser.UpdatePermission, "http_method": "PUT"},
+		},
+	}}
+	menuOnlyUser := models.UserModel{Roles: []models.RoleModel{{Id: 2}}}
+
+	slugs, err := store.menuPermissionSlugsForUser(menuOnlyUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(slugs) != 0 {
+		t.Fatalf("platform-user menu must not imply API permissions, got %v", slugs)
+	}
+	codes, err := store.userAccessCodes(menuOnlyUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range codes {
+		if code == platformuser.ListPermission || code == platformuser.UpdatePermission {
+			t.Fatalf("menu-only user must not receive platform-user API permission %q", code)
+		}
+	}
+
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.GET("/api/platform-users", store.permissionRequired(func(*gin.Context) (models.UserModel, bool) {
+		return menuOnlyUser, true
+	}, platformuser.ListPermission), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/platform-users", nil))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("menu-only user status=%d, want 403; body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	// 显式授予 ListPermission 后才可访问。
+	explicitUser := models.UserModel{
+		Roles:       []models.RoleModel{{Id: 2}},
+		Permissions: []models.PermissionModel{{Slug: platformuser.ListPermission}},
+	}
+	engine = gin.New()
+	engine.GET("/api/platform-users", store.permissionRequired(func(*gin.Context) (models.UserModel, bool) {
+		return explicitUser, true
+	}, platformuser.ListPermission), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+	recorder = httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/platform-users", nil))
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("explicit permission status=%d, want 204; body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestPermissionRequiredDerivesAdminFromRoleNotUsername(t *testing.T) {
+	store := &Store{conn: &fakeMenuPermissionConnection{}}
+	check := func(user models.UserModel) int {
+		gin.SetMode(gin.TestMode)
+		engine := gin.New()
+		engine.GET("/api/platform-users", store.permissionRequired(func(*gin.Context) (models.UserModel, bool) {
+			return user, true
+		}, platformuser.ListPermission), func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		})
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/platform-users", nil))
+		return recorder.Code
+	}
+
+	for _, username := range []string{"admin", "Admin", "AdMiN"} {
+		if code := check(models.UserModel{Id: 9, UserName: username}); code != http.StatusForbidden {
+			t.Fatalf("username %q without roles got status=%d, want 403", username, code)
+		}
+	}
+	if code := check(models.UserModel{Id: 1, UserName: "whatever", Roles: []models.RoleModel{{Id: 1}}}); code != http.StatusNoContent {
+		t.Fatalf("role id 1 got status=%d, want 204", code)
+	}
+	if code := check(models.UserModel{Id: 2, UserName: "whatever", Roles: []models.RoleModel{{Id: 9, Name: "Administrator"}}}); code != http.StatusNoContent {
+		t.Fatalf("Administrator role got status=%d, want 204", code)
 	}
 }

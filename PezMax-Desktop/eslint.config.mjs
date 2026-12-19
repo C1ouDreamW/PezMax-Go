@@ -9,7 +9,7 @@ const autoImportGlobals = JSON.parse(
 ).globals
 
 export default [
-  { ignores: ['**/node_modules', '**/dist', '**/out'] },
+  { ignores: ['**/node_modules', '**/dist', '**/out', '**/vendor'] },
   eslintConfig,
   ...eslintPluginVue.configs['flat/recommended'],
   {

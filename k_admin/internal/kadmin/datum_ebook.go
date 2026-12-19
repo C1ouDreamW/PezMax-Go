@@ -1,6 +1,8 @@
 package kadmin
 
 import (
+	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -33,7 +35,10 @@ import (
 const (
 	datumEbookPreviewFormats = "pdf/epub 在线预览；mobi/azw3 请下载后阅读"
 	datumEbookDefaultSubject = "综合"
+	datumEbookTicketTTL      = 15 * time.Minute
 )
+
+var errDatumEbookPreviewTicket = errors.New("ebook preview ticket invalid")
 
 func (s *Store) registerDatumEbookRoutes(datumGroup *gin.RouterGroup) {
 	// gin v1.3 的 GET 路由树不允许静态子节点与 :param 并存，统一走通配分发器；
@@ -56,6 +61,12 @@ func (s *Store) datumEbookGet(c *gin.Context) {
 		s.datumEbookList(c)
 	case rest == "content":
 		s.datumEbookContent(c)
+	case rest == "preview-ticket":
+		s.requireDatumAuth()(c)
+		if c.IsAborted() {
+			return
+		}
+		s.datumEbookPreviewTicket(c)
 	case rest == "subjects":
 		s.datumEbookSubjects(c)
 	case rest == "favorite":
@@ -417,6 +428,10 @@ func (s *Store) datumEbookUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "学科分类不能为空且不超过 64 个字符")
 		return
 	}
+	if !validDatumObjectSegment(subject) {
+		fail(c, http.StatusBadRequest, "学科分类不合法")
+		return
+	}
 	ebookType := toDatumInt64(strings.TrimSpace(c.PostForm("ebookType")))
 	if _, known := datumEbookTypeNames[ebookType]; !known {
 		fail(c, http.StatusBadRequest, "电子书类型不正确")
@@ -428,9 +443,12 @@ func (s *Store) datumEbookUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "不支持的电子书格式：仅支持 pdf/epub/mobi/azw3")
 		return
 	}
-	contentType := file.Header.Get("Content-Type")
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = mimeByExt(ext)
+	// 不信任 multipart part 声明的 Content-Type（曾导致 text/html 写入对象
+	// 元数据）；内容类型只由校验通过的电子书扩展名派生。
+	contentType, ok := safeDatumUploadContentType(ext)
+	if !ok {
+		fail(c, http.StatusBadRequest, "不支持的电子书格式：仅支持 pdf/epub/mobi/azw3")
+		return
 	}
 
 	unique, err := randomHex(6)
@@ -501,6 +519,17 @@ func (s *Store) datumEbookContent(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "电子书 ID 不能为空")
 		return
 	}
+	// Long-lived session tokens are never accepted in URLs. The desktop
+	// iframe/reader instead exchanges its authenticated session for this
+	// short-lived, resource/user-bound signed preview ticket.
+	if ticket := strings.TrimSpace(c.Query("ticket")); ticket != "" {
+		ticketUserID, ticketEbookID, err := s.verifyDatumEbookPreviewTicket(ticket)
+		if err != nil || ticketEbookID != ebookID {
+			fail(c, http.StatusUnauthorized, "预览凭据无效或已过期")
+			return
+		}
+		userID = ticketUserID
+	}
 	ebook, found, err := datum.NewEbookRepo(s.conn).FindByID(ebookID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "电子书查询失败")
@@ -530,6 +559,7 @@ func (s *Store) datumEbookContent(c *gin.Context) {
 	}
 	c.Header("Content-Disposition", disposition)
 	c.Header("Content-Type", contentType)
+	setDatumPreviewHeaders(c)
 	// 强 ETag 支撑客户端缓存与 If-Range 续拉：对象键写入后不变，
 	// id+size 足以标识字节表示（与 /datum/download/file 同款约定）。
 	if info.Size > 0 {
@@ -543,4 +573,83 @@ func (s *Store) datumEbookContent(c *gin.Context) {
 		c.Header("Content-Length", strconv.FormatInt(info.Size, 10))
 	}
 	c.DataFromReader(http.StatusOK, info.Size, contentType, body, map[string]string{})
+}
+
+// datumEbookPreviewTicket exchanges the authenticated datum session for a
+// short-lived URL credential usable by iframe/pdf-viewer/epub.js requests,
+// which cannot attach an Authorization header. The ticket is signed, bound to
+// one user and one ebook, and never exposes the five-day session token.
+func (s *Store) datumEbookPreviewTicket(c *gin.Context) {
+	userID, ok := datumUserIDFrom(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, "会话已过期，请重新登录")
+		return
+	}
+	ebookID := toDatumInt64(strings.TrimSpace(c.Query("ebookId")))
+	if ebookID <= 0 {
+		fail(c, http.StatusBadRequest, "电子书 ID 不能为空")
+		return
+	}
+	ebook, found, err := datum.NewEbookRepo(s.conn).FindByID(ebookID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "电子书查询失败")
+		return
+	}
+	if !found || (ebook.EbookStatus != 1 && ebook.UserID != userID) {
+		fail(c, http.StatusNotFound, "电子书不存在或未上架")
+		return
+	}
+	ticket, expiresAt, err := s.issueDatumEbookPreviewTicket(userID, ebookID)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "预览凭据暂不可用")
+		return
+	}
+	success(c, gin.H{
+		"url":       fmt.Sprintf("/datum/ebook/content?ebookId=%d&ticket=%s", ebookID, ticket),
+		"expiresAt": expiresAt.UnixMilli(),
+	})
+}
+
+func (s *Store) issueDatumEbookPreviewTicket(userID, ebookID int64) (string, time.Time, error) {
+	if s.security == nil || len(s.security.secret) == 0 {
+		return "", time.Time{}, errDatumEbookPreviewTicket
+	}
+	expiresAt := time.Now().Add(datumEbookTicketTTL)
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d:%d:%d", userID, ebookID, expiresAt.Unix())))
+	signature := base64.RawURLEncoding.EncodeToString(signHS256([]byte(payload), s.security.secret))
+	return payload + "." + signature, expiresAt, nil
+}
+
+func (s *Store) verifyDatumEbookPreviewTicket(ticket string) (int64, int64, error) {
+	if s.security == nil || len(s.security.secret) == 0 {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	parts := strings.SplitN(strings.TrimSpace(ticket), ".", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	expected := signHS256([]byte(parts[0]), s.security.secret)
+	if subtle.ConstantTimeCompare(signature, expected) != 1 {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	fields := strings.Split(string(payload), ":")
+	if len(fields) != 3 {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	userID, userErr := strconv.ParseInt(fields[0], 10, 64)
+	ebookID, ebookErr := strconv.ParseInt(fields[1], 10, 64)
+	expiresAt, expErr := strconv.ParseInt(fields[2], 10, 64)
+	if userErr != nil || ebookErr != nil || expErr != nil ||
+		userID <= 0 || ebookID <= 0 || expiresAt <= time.Now().Unix() {
+		return 0, 0, errDatumEbookPreviewTicket
+	}
+	return userID, ebookID, nil
 }

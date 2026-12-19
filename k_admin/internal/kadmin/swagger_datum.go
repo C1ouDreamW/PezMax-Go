@@ -981,3 +981,92 @@ func swaggerDatumBookmarkReportDelete() {}
 // @Failure 404 {object} SwaggerErrorResponse
 // @Router /datum/bookmarkReport/audit/{reportId} [post]
 func swaggerDatumBookmarkReportAudit() {}
+
+// ---------------------------------------------------------------------------
+// 桌面端手写笔记（账号私有；全部接口需桌面端会话，只读写会话用户自己的数据）
+// ---------------------------------------------------------------------------
+
+// swaggerDatumInkList documents GET /datum/ink/list.
+// @Summary 我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）
+// @Tags 桌面端手写笔记
+// @Security BearerAuth
+// @Param pageNum query int false "页码"
+// @Param pageSize query int false "每页条数（≤100）"
+// @Success 200 {object} SwaggerTableDataResponse "rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime"
+// @Failure 401 {object} SwaggerErrorResponse
+// @Router /datum/ink/list [get]
+func swaggerDatumInkList() {}
+
+// swaggerDatumInkIndex documents GET /datum/ink/index.
+// @Summary 读取一份文档的笔记页索引（不含正文）
+// @Description 返回每页 pageNo/revision/size/strokeCount/updateTime；客户端按需再读 /datum/ink/page。
+// @Tags 桌面端手写笔记
+// @Security BearerAuth
+// @Param docKind query string true "file 或 local"
+// @Param docKey query string true "文档标识，格式同 GET /document"
+// @Success 200 {object} SwaggerResponse "{docKind,docKey,pageCount,totalBytes,pages[{pageNo,revision,size,strokeCount,updateTime}]}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Failure 500 {object} SwaggerErrorResponse
+// @Router /datum/ink/index [get]
+func swaggerDatumInkIndex() {}
+
+// swaggerDatumInkPage documents GET /datum/ink/page.
+// @Summary 按页读取版本化笔记正文（支持 ETag 条件读取）
+// @Description 成功响应带 ETag 与 Cache-Control: private, no-store；If-None-Match 命中回 304（无正文）。revision 参数必须等于当前版本，否则回 410。
+// @Tags 桌面端手写笔记
+// @Security BearerAuth
+// @Param docKind query string true "file 或 local"
+// @Param docKey query string true "文档标识"
+// @Param pageNo query int false "页码；page 为兼容别名"
+// @Param revision query int false "请求的当前版本，不符回 410"
+// @Success 200 {object} SwaggerResponse "{pageNo,revision,size,content,strokeCount,updateTime}"
+// @Failure 304 {object} SwaggerErrorResponse "If-None-Match 命中，无正文"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Failure 404 {object} SwaggerErrorResponse "批注页不存在"
+// @Failure 410 {object} SwaggerErrorResponse "请求的版本已被覆盖，请读取最新版本"
+// @Failure 500 {object} SwaggerErrorResponse
+// @Router /datum/ink/page [get]
+func swaggerDatumInkPage() {}
+
+// swaggerDatumInkDocument documents GET /datum/ink/document.
+// @Summary 读取一份文档的全部笔记页
+// @Tags 桌面端手写笔记
+// @Security BearerAuth
+// @Param docKind query string true "file（平台试卷文件）或 local（本地文件）"
+// @Param docKey query string true "file 为文件 ID:实际 PDF 的 SHA-256；local 为内容 SHA-256（64 位十六进制）"
+// @Success 200 {object} SwaggerResponse "{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Failure 422 {object} SwaggerErrorResponse "整份文档超过 16MB 的读取保护"
+// @Failure 503 {object} SwaggerErrorResponse "并发读取保护，稍后重试"
+// @Router /datum/ink/document [get]
+func swaggerDatumInkDocument() {}
+
+// swaggerDatumInkDeleteDocument documents DELETE /datum/ink/document.
+// @Summary 删除一份文档的全部笔记（幂等）
+// @Tags 桌面端手写笔记
+// @Security BearerAuth
+// @Param docKind query string true "file 或 local"
+// @Param docKey query string true "文档标识，格式同 GET"
+// @Success 200 {object} SwaggerResponse "{deletedPages}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Router /datum/ink/document [delete]
+func swaggerDatumInkDeleteDocument() {}
+
+// swaggerDatumInkSavePage documents PUT /datum/ink/page.
+// @Summary 条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）
+// @Description content 为带版本号的 JSON 对象（v:1；笔画等内部格式不再由服务端强制校验）；单页 ≤2MiB，单文档累计 ≤16MiB；
+// @Description 文档累计限额在事务内按用户/文档加锁后检查；版本不符返回 409，data 携带服务端当前页，客户端合并后重试。
+// @Tags 桌面端手写笔记
+// @Param payload body datumInkSaveRequest true "docKind/docKey/docTitle/pageNo/baseRevision/content"
+// @Security BearerAuth
+// @Success 200 {object} SwaggerResponse "{pageNo,revision,strokeCount,updateTime}"
+// @Failure 400 {object} SwaggerErrorResponse
+// @Failure 401 {object} SwaggerErrorResponse
+// @Failure 409 {object} SwaggerErrorResponse "版本冲突，data 为服务端当前页"
+// @Failure 422 {object} SwaggerErrorResponse "单页或单文档累计超过大小限制"
+// @Router /datum/ink/page [put]
+func swaggerDatumInkSavePage() {}

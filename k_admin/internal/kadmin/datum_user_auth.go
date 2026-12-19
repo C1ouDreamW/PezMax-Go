@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -114,14 +116,19 @@ func (d *datumIdentity) RevokeSession(token string) error {
 
 // Password recovery is a two-step flow sharing one single-use captcha: the
 // first step (securityQuestions) consumes the captcha and mints a short-lived
-// ticket bound to uuid+username; the second step (resetPasswordBySecurity)
-// consumes the ticket instead of the captcha.
-func (d *datumIdentity) resetTicketKey(uuid, username string) string {
-	return d.keyPrefix + ":datum:reset:" + tokenHash(uuid+":"+normalizeAccount(username))
+// ticket bound to uuid + numeric user_id; the second step
+// (resetPasswordBySecurity) consumes the ticket instead of the captcha. Keying
+// and value both use user_id so a ticket issued for one account cannot be
+// replayed against a case-variant (or any other) account.
+func (d *datumIdentity) resetTicketKey(uuid string, userID int64) string {
+	return d.keyPrefix + ":datum:reset:" + tokenHash(uuid+":"+strconv.FormatInt(userID, 10))
 }
 
-func (d *datumIdentity) IssueResetTicket(uuid, username string) error {
-	result, err := d.redis.do("SET", d.resetTicketKey(uuid, username), normalizeAccount(username), "EX", durationSeconds(datumResetTicketTTL))
+func (d *datumIdentity) IssueResetTicket(uuid string, userID int64) error {
+	if userID <= 0 {
+		return errDatumUserNotFound
+	}
+	result, err := d.redis.do("SET", d.resetTicketKey(uuid, userID), strconv.FormatInt(userID, 10), "EX", durationSeconds(datumResetTicketTTL))
 	if err != nil {
 		return err
 	}
@@ -131,8 +138,11 @@ func (d *datumIdentity) IssueResetTicket(uuid, username string) error {
 	return nil
 }
 
-func (d *datumIdentity) ConsumeResetTicket(uuid, username string) (bool, error) {
-	result, err := d.redis.do("GETDEL", d.resetTicketKey(uuid, username))
+func (d *datumIdentity) ConsumeResetTicket(uuid string, userID int64) (bool, error) {
+	if userID <= 0 {
+		return false, nil
+	}
+	result, err := d.redis.do("GETDEL", d.resetTicketKey(uuid, userID))
 	if errors.Is(err, errRedisNil) {
 		return false, nil
 	}
@@ -140,7 +150,7 @@ func (d *datumIdentity) ConsumeResetTicket(uuid, username string) (bool, error) 
 		return false, err
 	}
 	value, ok := result.(string)
-	return ok && value == normalizeAccount(username), nil
+	return ok && value == strconv.FormatInt(userID, 10), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +219,21 @@ func (r *datumUserRepo) findByUserName(userName string) (*datumUser, error) {
 	return r.scanUser(rows[0]), nil
 }
 
+// findByUserNameFold is used only for creation/rename uniqueness checks. Login
+// and recovery keep the exact lookup above so historical case-variant accounts
+// remain addressable by their exact stored spelling. excludeUserID skips the
+// account being renamed so self-updates do not collide with themselves.
+func (r *datumUserRepo) findByUserNameFold(userName string, excludeUserID int64) (*datumUser, error) {
+	rows, err := r.conn.Query(`SELECT `+datumUserColumns+` FROM ptmj_user WHERE LOWER(user_name) = LOWER(?) AND user_id <> ? LIMIT 1`, strings.TrimSpace(userName), excludeUserID)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errDatumUserNotFound
+	}
+	return r.scanUser(rows[0]), nil
+}
+
 func (r *datumUserRepo) findByUserID(userID int64) (*datumUser, error) {
 	rows, err := r.conn.Query(`SELECT `+datumUserColumns+` FROM ptmj_user WHERE user_id = ?`, userID)
 	if err != nil {
@@ -220,7 +245,29 @@ func (r *datumUserRepo) findByUserID(userID int64) (*datumUser, error) {
 	return r.scanUser(rows[0]), nil
 }
 
+var errDatumQuestionTooLong = errors.New("密保问题过长，请精简后重试")
+
+// encryptDatumSecurityQuestion 统一校验三组密保问题明文字符数与加密后落库长度，
+// 确保超出 ptmj_security.question varchar(2048) 上限时返回 400 校验错误而非数据库 500。
+func encryptDatumSecurityQuestion(question string) (string, error) {
+	if len([]rune(question)) > secrets.MaxPlainQuestionRunes {
+		return "", errDatumQuestionTooLong
+	}
+	stored, err := secrets.EncryptFromEnv(question)
+	if err != nil {
+		return "", err
+	}
+	if len(stored) > secrets.MaxEncryptedQuestionLen {
+		return "", errDatumQuestionTooLong
+	}
+	return stored, nil
+}
+
 func (r *datumUserRepo) createWithSecurity(userName, passwordHash, avatar, question, answer string) (int64, error) {
+	storedQuestion, err := encryptDatumSecurityQuestion(question)
+	if err != nil {
+		return 0, err
+	}
 	rows, err := r.conn.Query(`WITH created_user AS (
 		INSERT INTO ptmj_user (user_name, password, avatar, status, count, create_time, update_time)
 		VALUES (?, ?, ?, '1', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING user_id
@@ -229,7 +276,7 @@ func (r *datumUserRepo) createWithSecurity(userName, passwordHash, avatar, quest
 		SELECT user_id, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM created_user RETURNING user_id
 	)
 	SELECT user_id FROM created_security`,
-		strings.TrimSpace(userName), passwordHash, avatar, question, answer)
+		strings.TrimSpace(userName), passwordHash, avatar, storedQuestion, answer)
 	if err != nil {
 		return 0, err
 	}
@@ -267,17 +314,21 @@ func (r *datumUserRepo) updateAvatar(userID int64, avatar string) error {
 }
 
 // updateSecurity upserts the pipe-separated Q/A row (answers arrive
-// pre-hashed).
+// pre-hashed; questions are validated and encrypted via encryptDatumSecurityQuestion).
 func (r *datumUserRepo) updateSecurity(userID int64, question, answer string) error {
-	_, err := r.conn.Exec(`INSERT INTO ptmj_security (user_id, question, answer, create_time, update_time)
+	storedQuestion, err := encryptDatumSecurityQuestion(question)
+	if err != nil {
+		return err
+	}
+	_, err = r.conn.Exec(`INSERT INTO ptmj_security (user_id, question, answer, create_time, update_time)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT (user_id) DO UPDATE SET question = EXCLUDED.question, answer = EXCLUDED.answer, update_time = CURRENT_TIMESTAMP`,
-		userID, question, answer)
+		userID, storedQuestion, answer)
 	return err
 }
 
-// securityRow reads the pipe-separated Q/A row: question = q1|q2|q3,
-// answer = bcrypt(a1)|bcrypt(a2)|bcrypt(a3).
+// securityRow reads the pipe-separated Q/A row, transparently decrypting
+// AES-GCM question ciphertexts while remaining compatible with legacy plaintext rows.
 func (r *datumUserRepo) securityRow(userID int64) (question, answer string, found bool, err error) {
 	rows, err := r.conn.Query(`SELECT question, answer FROM ptmj_security WHERE user_id = ?`, userID)
 	if err != nil {
@@ -286,7 +337,12 @@ func (r *datumUserRepo) securityRow(userID int64) (question, answer string, foun
 	if len(rows) == 0 {
 		return "", "", false, nil
 	}
-	return toDatumString(rows[0]["question"]), toDatumString(rows[0]["answer"]), true, nil
+	rawQuestion := toDatumString(rows[0]["question"])
+	plainQuestion, decErr := secrets.DecryptFromEnv(rawQuestion)
+	if decErr != nil {
+		return "", "", false, decErr
+	}
+	return plainQuestion, toDatumString(rows[0]["answer"]), true, nil
 }
 
 func toDatumInt64(value interface{}) int64 {
@@ -516,7 +572,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 	if !s.verifyDatumCaptcha(c, req.UUID, req.Code) {
 		return
 	}
-	locked, err := s.security.loginLocked(req.Username, c.ClientIP(), policy)
+	locked, err := s.security.loginLocked(req.Username, resolveClientIP(c, s.clientIP), policy)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "登录安全存储不可用")
 		return
@@ -533,7 +589,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "账号查询失败")
 			return
 		}
-		_, _ = s.security.recordLoginFailure(req.Username, c.ClientIP(), policy)
+		_, _ = s.security.recordLoginFailure(req.Username, resolveClientIP(c, s.clientIP), policy)
 		fail(c, http.StatusBadRequest, "用户名或密码错误")
 		return
 	}
@@ -542,7 +598,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 		return
 	}
 	if !verifyDatumSecret(user.Password, req.Password) {
-		lockedNow, lockErr := s.security.recordLoginFailure(req.Username, c.ClientIP(), policy)
+		lockedNow, lockErr := s.security.recordLoginFailure(req.Username, resolveClientIP(c, s.clientIP), policy)
 		if lockErr != nil {
 			fail(c, http.StatusServiceUnavailable, "登录安全存储不可用")
 			return
@@ -554,7 +610,7 @@ func (s *Store) datumLogin(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "用户名或密码错误")
 		return
 	}
-	if err := s.security.clearLoginFailures(req.Username, c.ClientIP()); err != nil {
+	if err := s.security.clearLoginFailures(req.Username, resolveClientIP(c, s.clientIP)); err != nil {
 		fail(c, http.StatusServiceUnavailable, "登录安全存储不可用")
 		return
 	}
@@ -590,9 +646,16 @@ func (s *Store) datumRegister(c *gin.Context) {
 	var req datumRegisterRequest
 	_ = c.ShouldBind(&req)
 	req.Username = strings.TrimSpace(req.Username)
+	normalizedAvatar := ""
+	if !avatar.IsBlank(req.Avatar) {
+		normalizedAvatar = avatar.NormalizeForWrite(req.Avatar)
+	}
 	switch {
 	case req.Username == "":
 		fail(c, http.StatusBadRequest, "用户名不能为空")
+		return
+	case usernameContainsChinese(req.Username):
+		fail(c, http.StatusBadRequest, "用户名不能包含中文字符")
 		return
 	case len([]rune(req.Username)) > 64:
 		fail(c, http.StatusBadRequest, "用户名格式错误")
@@ -606,10 +669,17 @@ func (s *Store) datumRegister(c *gin.Context) {
 	case strings.TrimSpace(req.SecurityQuestionOne) == "" || strings.TrimSpace(req.SecurityQuestionTwo) == "" || strings.TrimSpace(req.SecurityQuestionThree) == "":
 		fail(c, http.StatusBadRequest, "密保问题不能为空")
 		return
+	case len([]rune(strings.Join([]string{
+		strings.TrimSpace(req.SecurityQuestionOne),
+		strings.TrimSpace(req.SecurityQuestionTwo),
+		strings.TrimSpace(req.SecurityQuestionThree),
+	}, "|"))) > secrets.MaxPlainQuestionRunes:
+		fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
+		return
 	case strings.TrimSpace(req.SecurityAnswerOne) == "" || strings.TrimSpace(req.SecurityAnswerTwo) == "" || strings.TrimSpace(req.SecurityAnswerThree) == "":
 		fail(c, http.StatusBadRequest, "密保答案不能为空")
 		return
-	case len(req.Avatar) > 255:
+	case len(normalizedAvatar) > 255:
 		fail(c, http.StatusBadRequest, "头像地址格式错误")
 		return
 	}
@@ -618,7 +688,7 @@ func (s *Store) datumRegister(c *gin.Context) {
 	}
 
 	repo := &datumUserRepo{conn: s.conn}
-	if existing, err := repo.findByUserName(req.Username); err == nil && existing != nil {
+	if existing, err := repo.findByUserNameFold(req.Username, 0); err == nil && existing != nil {
 		fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
 		return
 	} else if err != nil && !errors.Is(err, errDatumUserNotFound) {
@@ -647,8 +717,19 @@ func (s *Store) datumRegister(c *gin.Context) {
 		strings.TrimSpace(req.SecurityQuestionThree),
 	}, "|")
 	answer := strings.Join(answerHashes, "|")
-	userID, err := repo.createWithSecurity(req.Username, passwordHash, strings.TrimSpace(req.Avatar), question, answer)
+	avatarURL := normalizedAvatar
+	avatarWarning := ""
+	cleanupAvatar := func() {}
+	if avatarURL == "" {
+		avatarURL, avatarWarning, cleanupAvatar = avatar.ProvisionDefaultWithCleanup(c.Request.Context(), req.Username)
+	}
+	userID, err := repo.createWithSecurity(req.Username, passwordHash, avatarURL, question, answer)
 	if err != nil {
+		cleanupAvatar()
+		if errors.Is(err, errDatumQuestionTooLong) {
+			fail(c, http.StatusBadRequest, errDatumQuestionTooLong.Error())
+			return
+		}
 		if strings.Contains(err.Error(), "duplicate key") {
 			fail(c, http.StatusConflict, "用户名已存在，请更换后重试")
 			return
@@ -657,6 +738,12 @@ func (s *Store) datumRegister(c *gin.Context) {
 		return
 	}
 	result := gin.H{"userId": userID}
+	if avatarURL != "" {
+		result["avatar"] = avatarURL
+	}
+	if avatarWarning != "" {
+		result["avatarWarning"] = avatarWarning
+	}
 	if req.AutoLogin {
 		// The account is already committed; a session storage failure does
 		// not turn registration into a failure or invite a duplicate retry.
@@ -673,6 +760,14 @@ func (s *Store) datumSecurityQuestions(c *gin.Context) {
 	userName := strings.TrimSpace(c.Query("userName"))
 	if userName == "" {
 		fail(c, http.StatusBadRequest, "用户名不能为空")
+		return
+	}
+	policy := s.loadSecurityPolicy()
+	clientIP := strings.TrimSpace(resolveClientIP(c, s.clientIP))
+	if !s.allowDatumRateLimit(c, "security-questions-ip", "ip:"+clientIP, policy.SecurityQuestionIPRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
+	if !s.allowDatumRateLimit(c, "security-questions-account", "account:"+normalizeAccount(userName), policy.SecurityQuestionAccountRateLimit, policy.SensitiveRateWindow) {
 		return
 	}
 	if !s.verifyDatumCaptcha(c, c.Query("uuid"), c.Query("code")) {
@@ -702,8 +797,10 @@ func (s *Store) datumSecurityQuestions(c *gin.Context) {
 		}
 	}
 	// Captcha was consumed here; mint the short-lived ticket that authorizes
-	// the second step (resetPasswordBySecurity).
-	if err := s.datum.IssueResetTicket(c.Query("uuid"), userName); err != nil {
+	// the second step (resetPasswordBySecurity). Bind it to the numeric user_id
+	// resolved by the exact lookup so historical case-variant accounts cannot
+	// share each other's recovery tickets.
+	if err := s.datum.IssueResetTicket(c.Query("uuid"), user.UserID); err != nil {
 		fail(c, http.StatusServiceUnavailable, "身份存储不可用")
 		return
 	}
@@ -739,19 +836,22 @@ func (s *Store) datumResetPassword(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "两次输入的密码不一致")
 		return
 	}
-	// The captcha itself was consumed by step one; the ticket proves this
-	// browser passed the captcha within the last few minutes.
-	matched, err := s.datum.ConsumeResetTicket(req.UUID, req.Username)
-	if err != nil {
-		fail(c, http.StatusServiceUnavailable, "身份存储不可用")
+	policy := s.loadSecurityPolicy()
+	clientIP := strings.TrimSpace(resolveClientIP(c, s.clientIP))
+	if !s.allowDatumRateLimit(c, "reset-password-ip", "ip:"+clientIP, policy.ResetPasswordIPRateLimit, policy.SensitiveRateWindow) {
 		return
 	}
-	if !matched {
-		fail(c, http.StatusBadRequest, "验证码错误或已过期")
+	if !s.allowDatumRateLimit(c, "reset-password-account", "account:"+normalizeAccount(req.Username), policy.ResetPasswordAccountRateLimit, policy.SensitiveRateWindow) {
+		return
+	}
+	if s.rejectDatumSecurityAnswerLock(c, req.Username, clientIP, policy) {
 		return
 	}
 
 	repo := &datumUserRepo{conn: s.conn}
+	// Resolve the target by exact stored spelling first; the ticket is consumed
+	// under that user's numeric id, so a ticket minted for another account (for
+	// example a historical case-variant row) never matches this target.
 	user, err := repo.findByUserName(req.Username)
 	if err != nil {
 		if errors.Is(err, errDatumUserNotFound) {
@@ -759,6 +859,18 @@ func (s *Store) datumResetPassword(c *gin.Context) {
 			return
 		}
 		fail(c, http.StatusInternalServerError, "账号查询失败")
+		return
+	}
+	// The captcha itself was consumed by step one; the ticket proves this
+	// browser passed the captcha for this exact account within the last few
+	// minutes.
+	matched, err := s.datum.ConsumeResetTicket(req.UUID, user.UserID)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "身份存储不可用")
+		return
+	}
+	if !matched {
+		fail(c, http.StatusBadRequest, "验证码错误或已过期")
 		return
 	}
 	storedQuestion, storedAnswer, found, err := repo.securityRow(user.UserID)
@@ -773,14 +885,24 @@ func (s *Store) datumResetPassword(c *gin.Context) {
 	}
 	storedAnswers := strings.Split(storedAnswer, "|")
 	if !found || len(storedAnswers) < len(answers) {
+		if s.recordDatumSecurityAnswerFailure(c, user.UserName, clientIP, policy) {
+			return
+		}
 		fail(c, http.StatusBadRequest, "密保答案不正确")
 		return
 	}
 	for index, answer := range answers {
 		if !verifyDatumSecret(storedAnswers[index], answer) {
+			if s.recordDatumSecurityAnswerFailure(c, user.UserName, clientIP, policy) {
+				return
+			}
 			fail(c, http.StatusBadRequest, "密保答案不正确")
 			return
 		}
+	}
+	if err := s.security.clearSecurityAnswerFailures(user.UserName, clientIP); err != nil {
+		fail(c, http.StatusServiceUnavailable, "安全服务暂不可用，请稍后重试")
+		return
 	}
 	passwordHash, err := hashDatumSecret(req.NewPassword)
 	if err != nil {
@@ -816,7 +938,7 @@ func (s *Store) datumGetInfo(c *gin.Context) {
 			"userId":   user.UserID,
 			"userName": user.UserName,
 			"nickName": user.UserName,
-			"avatar":   user.Avatar,
+			"avatar":   avatar.ResolveForRead(user.Avatar),
 			"count":    user.Count,
 			"status":   user.Status,
 		},

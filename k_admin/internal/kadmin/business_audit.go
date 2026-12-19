@@ -128,7 +128,7 @@ func (s *Store) businessAuditMiddleware() gin.HandlerFunc {
 			UserId:     userID,
 			Path:       truncateRunes(c.Request.URL.Path, 2048),
 			Method:     truncateRunes(c.Request.Method, 16),
-			Ip:         truncateRunes(c.ClientIP(), 45),
+			Ip:         truncateRunes(resolveClientIP(c, s.clientIP), 45),
 			Input:      input,
 			EventId:    newRequestLogID(),
 			EventType:  models.OperationLogEventTypeAudit,

@@ -1,6 +1,7 @@
 package kadmin
 
 import (
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/bootstrap"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/GoAdminGroup/go-admin/modules/db/dialect"
+	"github.com/GoAdminGroup/go-admin/plugins/admin/models"
 	"github.com/gin-gonic/gin"
 )
 
@@ -62,17 +64,101 @@ type dictionaryDataPayload struct {
 	Remark    string `json:"remark"`
 }
 
+const platformUserStatusDictCode = "ptmj_user_status"
+
 func registerDictionaryRoutes(api *gin.RouterGroup, s *Store) {
+	if s != nil && s.conn != nil {
+		if err := ensurePlatformStatusDictionary(s.conn); err != nil {
+			log.Printf("ensure platform status dictionary failed: %v", err)
+		}
+	}
 	dictGroup := api.Group("/dictionaries", s.requireAuth())
 	dictGroup.GET("/overview", s.requirePermission(dictionaryManagePermission), s.dictionaryOverview)
 	dictGroup.GET("/types", s.requirePermission(dictionaryManagePermission), s.listDictionaryTypes)
 	dictGroup.POST("/types", s.requirePermission(bootstrap.DictionaryTypeCreatePermission), s.createDictionaryType)
 	dictGroup.PUT("/types/:id", s.requirePermission(bootstrap.DictionaryTypeUpdatePermission), s.updateDictionaryType)
 	dictGroup.DELETE("/types/:id", s.requirePermission(bootstrap.DictionaryTypeDeletePermission), s.deleteDictionaryType)
-	dictGroup.GET("/data", s.requirePermission(dictionaryManagePermission), s.listDictionaryData)
+	dictGroup.GET("/data", s.requirePermission(
+		dictionaryManagePermission,
+		userManagePermission,
+		bootstrap.DatumUserManagePermission,
+		"system:platform_user:list",
+	), s.listDictionaryData)
 	dictGroup.POST("/data", s.requirePermission(bootstrap.DictionaryDataCreatePermission), s.createDictionaryData)
 	dictGroup.PUT("/data/:id", s.requirePermission(bootstrap.DictionaryDataUpdatePermission), s.updateDictionaryData)
 	dictGroup.DELETE("/data/:id", s.requirePermission(bootstrap.DictionaryDataDeletePermission), s.deleteDictionaryData)
+}
+
+// ensurePlatformStatusDictionary 幂等初始化平台用户专用状态字典 ptmj_user_status（1=正常，0=封禁），
+// 并将未改动的历史默认英文种子原地补齐中文名称与说明，防止管理员误把后台账号使用的 sys_status 套用到 ptmj_user。
+func ensurePlatformStatusDictionary(conn db.Connection) error {
+	if conn == nil {
+		return nil
+	}
+	// 仅分别替换仍处原始默认英文或空说明的字段，绝不覆盖管理员已自定义的 description / remark。
+	_, _ = conn.Exec(`UPDATE goadmin_dict_type SET name = ? WHERE code = ? AND name = ?`,
+		"后台管理员状态", "sys_status", "Status")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_type SET description = ? WHERE code = ? AND (description IS NULL OR description = '' OR description = 'System status')`,
+		"后台管理账号（goadmin_users）启用/停用状态，勿用于平台用户", "sys_status")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_data SET label = ? WHERE dict_type = ? AND value = ? AND label = ?`,
+		"启用", "sys_status", "enable", "Enable")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_data SET remark = ? WHERE dict_type = ? AND value = ? AND (remark IS NULL OR remark = '')`,
+		"允许登录管理后台", "sys_status", "enable")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_data SET label = ? WHERE dict_type = ? AND value = ? AND label = ?`,
+		"停用", "sys_status", "disable", "Disable")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_data SET remark = ? WHERE dict_type = ? AND value = ? AND (remark IS NULL OR remark = '')`,
+		"禁止登录管理后台", "sys_status", "disable")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_type SET name = ? WHERE code = ? AND name = ?`,
+		"通用性别", "sys_gender", "Gender")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_type SET description = ? WHERE code = ? AND (description IS NULL OR description = '' OR description = 'User gender')`,
+		"系统通用性别展示字典", "sys_gender")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_data SET label = ? WHERE dict_type = ? AND value = ? AND label = ?`,
+		"男", "sys_gender", "male", "Male")
+	_, _ = conn.Exec(`UPDATE goadmin_dict_data SET label = ? WHERE dict_type = ? AND value = ? AND label = ?`,
+		"女", "sys_gender", "female", "Female")
+
+	typeRows, err := conn.Query(`SELECT id FROM goadmin_dict_type WHERE code = ?`, platformUserStatusDictCode)
+	if err != nil {
+		return err
+	}
+	if len(typeRows) == 0 {
+		if _, err := conn.Exec(`INSERT INTO goadmin_dict_type (name, code, description, sort, status, created_at, updated_at)
+			VALUES (?, ?, ?, 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+			"平台用户状态",
+			platformUserStatusDictCode,
+			"驱动平台用户正常（1）与封禁（0）状态展示；封号唯一真源仍为 ptmj_user.status",
+		); err != nil {
+			return err
+		}
+	}
+
+	seeds := []struct {
+		label     string
+		value     string
+		color     string
+		isDefault int
+		sort      int
+		remark    string
+	}{
+		{"正常", "1", "green", 1, 1, "账号正常可用（默认状态）"},
+		{"封禁", "0", "red", 0, 2, "封禁账号并即时使存量桌面端会话失效"},
+	}
+	for _, item := range seeds {
+		dataRows, err := conn.Query(`SELECT id FROM goadmin_dict_data WHERE dict_type = ? AND value = ?`, platformUserStatusDictCode, item.value)
+		if err != nil {
+			return err
+		}
+		if len(dataRows) > 0 {
+			continue
+		}
+		if _, err := conn.Exec(`INSERT INTO goadmin_dict_data (dict_type, label, value, color, css_class, is_default, sort, status, remark, created_at, updated_at)
+			VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+			platformUserStatusDictCode, item.label, item.value, item.color, item.isDefault, item.sort, item.remark,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) dictionaryOverview(c *gin.Context) {
@@ -223,8 +309,13 @@ func (s *Store) deleteDictionaryType(c *gin.Context) {
 }
 
 func (s *Store) listDictionaryData(c *gin.Context) {
+	dictType := strings.TrimSpace(c.Query("dictType"))
+	if !s.canReadDictionaryType(c, dictType) {
+		fail(c, http.StatusForbidden, "permission denied")
+		return
+	}
 	items, err := s.loadDictionaryData(dictionaryDataFilter{
-		DictType: strings.TrimSpace(c.Query("dictType")),
+		DictType: dictType,
 		Keyword:  strings.TrimSpace(c.Query("keyword")),
 		Status:   strings.TrimSpace(c.Query("status")),
 	})
@@ -236,6 +327,46 @@ func (s *Store) listDictionaryData(c *gin.Context) {
 		"items": items,
 		"total": len(items),
 	})
+}
+
+// canReadDictionaryType 按调用者所持权限收敛字典项读取范围：
+// 拥有字典管理权限者可查询全量类型；仅拥有平台用户或后台用户权限者只允许读取其业务绑定的指定字典类型。
+func (s *Store) canReadDictionaryType(c *gin.Context, dictType string) bool {
+	val, exists := c.Get("vben_user")
+	if !exists {
+		return false
+	}
+	user, ok := val.(models.UserModel)
+	if !ok {
+		return false
+	}
+	if userModelIsSuperAdmin(user) || userHasPermission(user, dictionaryManagePermission) {
+		return true
+	}
+	if s != nil && s.conn != nil {
+		if okMenu, err := s.userHasMenuPermission(user, dictionaryManagePermission); err == nil && okMenu {
+			return true
+		}
+	}
+	switch dictType {
+	case platformUserStatusDictCode:
+		if userHasPermission(user, "system:platform_user:list", bootstrap.DatumUserManagePermission) {
+			return true
+		}
+		if s != nil && s.conn != nil {
+			okMenu, err := s.userHasMenuPermission(user, "system:platform_user:list", bootstrap.DatumUserManagePermission)
+			return err == nil && okMenu
+		}
+	case "sys_status", "sys_gender":
+		if userHasPermission(user, userManagePermission) {
+			return true
+		}
+		if s != nil && s.conn != nil {
+			okMenu, err := s.userHasMenuPermission(user, userManagePermission)
+			return err == nil && okMenu
+		}
+	}
+	return false
 }
 
 func (s *Store) createDictionaryData(c *gin.Context) {

@@ -4,7 +4,6 @@ import { request } from '../client';
 export interface PlatformUser {
   userId: number;
   userName: string;
-  password: string;
   avatar: string;
   count: number;
   status: string;
@@ -13,6 +12,7 @@ export interface PlatformUser {
   updateBy: string;
   updateTime: string;
   remark: string;
+  avatarWarning?: string;
 }
 
 export interface PlatformUserPayload {
@@ -33,7 +33,6 @@ export interface PlatformUserFilters {
   pageSize?: number;
   keyword?: string;
   userName?: string;
-  password?: string;
   avatar?: string;
   status?: string;
   creatBy?: string;
@@ -80,6 +79,21 @@ export function updatePlatformUser(id: number, payload: PlatformUserPayload) {
   return request<PlatformUser>(`/api/platform-users/${id}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
+  });
+}
+
+export function updatePlatformUserPassword(id: number, password: string) {
+  return request<boolean>(`/api/platform-users/${id}/password`, {
+    method: 'PUT',
+    body: JSON.stringify({ password }),
+  });
+}
+
+// 仅更新唯一封号真源列 ptmj_user.status，避免快捷封禁回写整行列表快照。
+export function updatePlatformUserStatus(id: number, status: string) {
+  return request<PlatformUser>(`/api/platform-users/${id}?fields=status`, {
+    method: 'PUT',
+    body: JSON.stringify({ status }),
   });
 }
 

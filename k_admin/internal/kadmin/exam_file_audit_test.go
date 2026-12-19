@@ -1,10 +1,13 @@
 package kadmin
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/GoAdminGroup/go-admin/plugins/admin/models"
 	"github.com/gin-gonic/gin"
 )
@@ -849,6 +852,54 @@ func TestExamFileAuditRoutesRequireAuth(t *testing.T) {
 		recorder := datumJSON(t, engine, testCase.method, testCase.path, "", nil)
 		if recorder.Code != http.StatusUnauthorized {
 			t.Fatalf("%s %s without token status = %d, want 401", testCase.method, testCase.path, recorder.Code)
+		}
+	}
+}
+
+type auditErrorConn struct {
+	db.Connection
+	err error
+}
+
+func (c *auditErrorConn) Query(string, ...interface{}) ([]map[string]interface{}, error) {
+	return nil, c.err
+}
+
+func TestExamFileAuditQueuesRejectExtremePagination(t *testing.T) {
+	store, _ := newDatumAuthStore(t, nil)
+	engine := newExamAuditEngine(t, store, 1)
+	for _, path := range []string{
+		"/exam-file-audit/pending?page=9223372036854775807&pageSize=100",
+		"/exam-file-audit/reported?page=9223372036854775807&pageSize=100",
+		"/exam-file-audit/pending?kind=ebook&page=9223372036854775807&pageSize=100",
+		"/exam-file-audit/reported?kind=ebook&page=9223372036854775807&pageSize=100",
+	} {
+		recorder := datumJSON(t, engine, http.MethodGet, path, "", nil)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400, body = %s", path, recorder.Code, recorder.Body.String())
+		}
+		if body := recorder.Body.String(); strings.Contains(body, "pq:") || strings.Contains(body, "OFFSET must not be negative") {
+			t.Fatalf("%s leaks database error: %s", path, body)
+		}
+	}
+}
+
+func TestExamFileAuditQueuesHideDatabaseErrors(t *testing.T) {
+	store, _ := newDatumAuthStore(t, nil)
+	store.conn = &auditErrorConn{err: errors.New("pq: OFFSET must not be negative")}
+	engine := newExamAuditEngine(t, store, 1)
+	for _, path := range []string{
+		"/exam-file-audit/pending?page=1&pageSize=20",
+		"/exam-file-audit/reported?page=1&pageSize=20",
+		"/exam-file-audit/pending?kind=ebook&page=1&pageSize=20",
+		"/exam-file-audit/reported?kind=ebook&page=1&pageSize=20",
+	} {
+		recorder := datumJSON(t, engine, http.MethodGet, path, "", nil)
+		if recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("%s status = %d, want 500, body = %s", path, recorder.Code, recorder.Body.String())
+		}
+		if body := recorder.Body.String(); strings.Contains(body, "pq:") || strings.Contains(body, "OFFSET") || strings.Contains(body, "negative") {
+			t.Fatalf("%s leaks database error: %s", path, body)
 		}
 	}
 }

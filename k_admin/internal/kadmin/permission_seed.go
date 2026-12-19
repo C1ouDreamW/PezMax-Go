@@ -29,6 +29,7 @@ const (
 
 	datumUserManagePermission          = bootstrap.DatumUserManagePermission
 	datumFileManagePermission          = bootstrap.DatumFileManagePermission
+	datumRankCreateTimePermission      = bootstrap.DatumRankCreateTimePermission
 	datumNotificationManagePermission  = bootstrap.DatumNotificationManagePermission
 	datumReportAuditPermission         = bootstrap.DatumReportAuditPermission
 	datumBookmarkReportAuditPermission = bootstrap.DatumBookmarkReportAuditPermission
@@ -80,7 +81,7 @@ func (s *Store) permissionRequired(resolveUser func(*gin.Context) (models.UserMo
 			c.Abort()
 			return
 		}
-		if user.IsSuperAdmin() || isAdminUser(user.UserName) || userHasPermission(user, codes...) {
+		if userModelIsSuperAdmin(user) || userHasPermission(user, codes...) {
 			c.Set("vben_user", user)
 			c.Next()
 			return

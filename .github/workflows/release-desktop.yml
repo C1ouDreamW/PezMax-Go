@@ -1,14 +1,23 @@
 name: Desktop Release
 
-# 桌面端跨平台构建：Linux x64 与 macOS x64/arm64 必须在各自平台上构建。
+# 桌面端跨平台构建：Linux x64 与 macOS arm64 必须在各自平台上构建。
 # 智能体运行时由 PyInstaller 生成原生程序，不能交叉编译，因此统一交给 GitHub 托管运行器。
 on:
   workflow_dispatch:
     inputs:
+      api_base_url:
+        description: 线上正式后端地址（如 http://example.com:9033；留空时读取 Secret PEZMAX_DESKTOP_API_BASE）
+        required: false
+        default: ''
       release_tag:
-        description: 上传资产的 GitHub Release 标签（需已存在）
-        required: true
+        description: 上传资产的 GitHub Release 标签（仅勾选上传 Release 时生效）
+        required: false
         default: '2.0.1'
+      upload_release:
+        description: 是否将构建产物自动上传到 GitHub Release（个人 Fork 仅下载 Artifacts 时保持关闭）
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - 'release/desktop-*'
@@ -38,6 +47,38 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Configure production API target
+        working-directory: PezMax-Desktop
+        env:
+          INPUT_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
+          SECRET_API_BASE_URL: ${{ secrets.PEZMAX_DESKTOP_API_BASE }}
+        run: |
+          set -euo pipefail
+          API_BASE_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
+          API_BASE_URL="${API_BASE_URL%/}"
+          if [ -z "$API_BASE_URL" ]; then
+            echo "::error::必须通过 workflow_dispatch 参数 api_base_url 或仓库 Secret PEZMAX_DESKTOP_API_BASE 提供线上后端地址，禁止回退为本地地址。"
+            exit 1
+          fi
+          case "$API_BASE_URL" in
+            http://*|https://*) ;;
+            *)
+              echo "::error::线上后端地址必须以 http:// 或 https:// 开头。"
+              exit 1
+              ;;
+          esac
+          if printf '%s' "$API_BASE_URL" | grep -Eiq '^https?://(127\.0\.0\.1|localhost|0\.0\.0\.0)(:|/|$)'; then
+            echo "::error::禁止使用本机回环地址打包正式桌面端安装包。"
+            exit 1
+          fi
+          cat > .env.production <<EOF
+          VITE_APP_TITLE=PezMax
+          VITE_APP_ENV=production
+          VITE_APP_BASE_API=$API_BASE_URL
+          VITE_APP_TARGET_URL=$API_BASE_URL
+          VITE_BUILD_COMPRESS=gzip
+          EOF
+          echo "RESOLVED_API_BASE_URL=$API_BASE_URL" >> "$GITHUB_ENV"
       - name: Install desktop dependencies
         working-directory: PezMax-Desktop
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -52,6 +93,12 @@ jobs:
       - name: Build renderer
         working-directory: PezMax-Desktop
         run: npx electron-vite build
+      - name: Verify production API target in bundle
+        working-directory: PezMax-Desktop
+        run: |
+          set -euo pipefail
+          grep -R -Fq "$RESOLVED_API_BASE_URL" out/renderer
+          grep -R -Fq "$RESOLVED_API_BASE_URL" out/main
       - name: Package Linux
         working-directory: PezMax-Desktop
         run: npx electron-builder --linux AppImage deb --publish never
@@ -76,6 +123,38 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Configure production API target
+        working-directory: PezMax-Desktop
+        env:
+          INPUT_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
+          SECRET_API_BASE_URL: ${{ secrets.PEZMAX_DESKTOP_API_BASE }}
+        run: |
+          set -euo pipefail
+          API_BASE_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
+          API_BASE_URL="${API_BASE_URL%/}"
+          if [ -z "$API_BASE_URL" ]; then
+            echo "::error::必须通过 workflow_dispatch 参数 api_base_url 或仓库 Secret PEZMAX_DESKTOP_API_BASE 提供线上后端地址，禁止回退为本地地址。"
+            exit 1
+          fi
+          case "$API_BASE_URL" in
+            http://*|https://*) ;;
+            *)
+              echo "::error::线上后端地址必须以 http:// 或 https:// 开头。"
+              exit 1
+              ;;
+          esac
+          if printf '%s' "$API_BASE_URL" | grep -Eiq '^https?://(127\.0\.0\.1|localhost|0\.0\.0\.0)(:|/|$)'; then
+            echo "::error::禁止使用本机回环地址打包正式桌面端安装包。"
+            exit 1
+          fi
+          cat > .env.production <<EOF
+          VITE_APP_TITLE=PezMax
+          VITE_APP_ENV=production
+          VITE_APP_BASE_API=$API_BASE_URL
+          VITE_APP_TARGET_URL=$API_BASE_URL
+          VITE_BUILD_COMPRESS=gzip
+          EOF
+          echo "RESOLVED_API_BASE_URL=$API_BASE_URL" >> "$GITHUB_ENV"
       - name: Install desktop dependencies
         working-directory: PezMax-Desktop
         run: npm ci --ignore-scripts --no-audit --no-fund
@@ -90,15 +169,29 @@ jobs:
       - name: Build renderer
         working-directory: PezMax-Desktop
         run: npx electron-vite build
+      - name: Verify production API target in bundle
+        working-directory: PezMax-Desktop
+        run: |
+          set -euo pipefail
+          grep -R -Fq "$RESOLVED_API_BASE_URL" out/renderer
+          grep -R -Fq "$RESOLVED_API_BASE_URL" out/main
       - name: Use official electron-builder binaries
         working-directory: PezMax-Desktop
         # @electron/get 优先读取 npm_config_electron_mirror，会把 dmg-builder 也指向
         # npmmirror 的 electron 目录并 404。删除该行后 Electron 仍由 electron-builder.yml
         # 的 electronDownload.mirror 走镜像，dmg-builder 回落到官方 release 地址。
         run: sed -i.bak -e '/electron_builder_binaries_mirror/d' -e '/^electron_mirror=/d' .npmrc
-      - name: Package macOS
+      - name: Package macOS (unified ad-hoc sign)
         working-directory: PezMax-Desktop
-        run: npx electron-builder --mac --arm64 --publish never
+        # 未配置苹果付费证书时（CSC_IDENTITY_AUTO_DISCOVERY=false），主程序与 Electron Framework
+        # 的 Team ID 会不一致并在 macOS 15 触发 dyld 闪退；先产出 .app 并统一执行 ad-hoc 深度重签与验签，
+        # 再基于已验签的 .app 打包 dmg/zip。
+        run: |
+          set -euo pipefail
+          npx electron-builder --mac --arm64 --dir --publish never
+          codesign --force --deep --sign - dist/mac-arm64/PezMax.app
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/PezMax.app
+          npx electron-builder --mac --arm64 --prepackaged dist/mac-arm64/PezMax.app --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: mac-arm64
@@ -111,6 +204,7 @@ jobs:
 
   publish:
     needs: [linux, mac]
+    if: ${{ github.event_name == 'push' || inputs.upload_release == true }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

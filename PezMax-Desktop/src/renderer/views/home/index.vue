@@ -55,7 +55,7 @@
               :favorite-bookmark-ids="favoriteBookmarkIdList"
               :favorite-ebook-ids="favoriteEbookIdList"
               :favorite-loading-ids="favoriteLoadingFileIdList"
-              @change-tab="activeTab = $event"
+              @change-tab="changeTab"
               @close-tab="closeTab"
               @open-info="openFileInfo"
               @download-file="handleDownload"
@@ -178,6 +178,7 @@ import { fetchAllPages } from '@/utils/pagination'
 import { Document } from '@element-plus/icons-vue'
 import { listFavorite, addFavorite, delFavorite } from '@/api/datum/favorite'
 import { listBookmarkFavorite, addBookmarkFavorite, delBookmarkFavorite } from '@/api/datum/bookmarkFavorite'
+import { confirmInkNavigation } from '@/utils/ink/ink-lifecycle.mjs'
 
 defineOptions({ name: 'HomeWorkspace' })
 const AssistantWorkspace = defineAsyncComponent(() => import('@/components/assistant/AssistantWorkspace.vue'))
@@ -887,6 +888,7 @@ const openLocalPreview = async (files) => {
     ElMessage.warning('本地预览仅支持 PDF / EPUB 文件')
     return
   }
+  if (!await confirmInkNavigation()) return
   const existing = openTabs.value.find((t) => t.localPath === filePath)
   if (existing) {
     activeTab.value = ''
@@ -1074,9 +1076,10 @@ const openFileInfo = (node, data, event) => {
 }
 
 // 树节点点击(打开文件、书签或电子书)
-const openAssistantResource = (node) => {
+const openAssistantResource = async (node) => {
   if (!node || !['file', 'ebook', 'bookmark'].includes(node.type)) return
-  handleNodeClick(node)
+  const handled = await handleNodeClick(node)
+  if (handled === false) return
   if (Number.isInteger(node.knowledgeLocation) && node.knowledgeLocation > 0) {
     const tab = openTabs.value.find(item => item.id === node.id)
     if (tab) {
@@ -1088,8 +1091,16 @@ const openAssistantResource = (node) => {
   forceChangeView(node.type === 'file' ? 'explorer' : node.type)
 }
 
-const handleNodeClick = (data) => {
-  // 0. 电子书：预览 URL 走 inline 内容流（带 token），按格式分流渲染
+const handleNodeClick = async (data, confirmed = false) => {
+  if (confirmed !== true && ['file', 'ebook', 'bookmark'].includes(data?.type) && data.id !== activeTab.value) {
+    return confirmInkNavigation().then(canLeave => {
+      // 无预览 URL 等分支不会切换标签；只进入一次授权，避免递归守卫忙等。
+      if (!canLeave) return false
+      handleNodeClick(data, true)
+      return true
+    })
+  }
+  // 0. 电子书：先用会话换取短时签名预览票据，再走 inline 内容流
   if (data.type === 'ebook') {
     const ebookId = data.rawId ?? data.originalData?.ebookId
     if (!ebookId) {
@@ -1098,10 +1109,19 @@ const handleNodeClick = (data) => {
     }
     const existingTab = openTabs.value.find(tab => tab.id === data.id)
     if (!existingTab) {
+      let previewUrl = data.url
+      if (!data.knowledgeRevision) {
+        try {
+          previewUrl = await ebookPreviewUrl(ebookId)
+        } catch (error) {
+          console.warn('电子书预览凭据获取失败:', error)
+          return
+        }
+      }
       openTabs.value.push({
         id: data.id,
         title: data.label,
-        url: data.knowledgeRevision ? data.url : ebookPreviewUrl(ebookId),
+        url: previewUrl,
         fileExt: String(data.fileExt || data.originalData?.ebookFormat || '').toLowerCase(),
         type: 'ebook',
         cover: data.cover,
@@ -1361,7 +1381,12 @@ onDeactivated(removeWorkspaceListeners)
 onUnmounted(removeWorkspaceListeners)
 
 // 关闭 Tab
-const closeTab = (id) => {
+const closeTab = (id, confirmed = false) => {
+  if (confirmed !== true && id === activeTab.value) {
+    return confirmInkNavigation().then(canLeave => {
+      if (canLeave) closeTab(id, true)
+    })
+  }
   const index = openTabs.value.findIndex(tab => tab.id === id)
   if (index !== -1) {
     openTabs.value.splice(index, 1)
@@ -1369,6 +1394,13 @@ const closeTab = (id) => {
       activeTab.value = openTabs.value.length > 0 ? openTabs.value[openTabs.value.length - 1].id : ''
     }
   }
+}
+
+const changeTab = (id) => {
+  if (id === activeTab.value) return
+  return confirmInkNavigation().then(canLeave => {
+    if (canLeave) activeTab.value = id
+  })
 }
 
 const startResize = () => {

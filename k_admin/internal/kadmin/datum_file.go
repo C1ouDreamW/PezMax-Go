@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/modules/datum"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/avatar"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/convert"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/fileurl"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/storage"
@@ -211,6 +212,10 @@ func (s *Store) registerDatumFileRoutes(datumGroup *gin.RouterGroup) {
 	// rank 读取与 rank/cache 清理经 datumUserGet / datumUserDeleteDispatch 分发到这里。
 	// 缓存强制刷新是管理操作：管理端 JWT + datum 文件管理权限（原为 datum 会话）
 	datumGroup.DELETE("/file-tree/cache", s.requireAuth(), s.requirePermission(datumFileManagePermission), s.datumTreeCachePurge)
+
+	// 管理端排行榜：公开榜 /datum/user/rank 不返回 createTime，
+	// 这里单独要求管理端 JWT + datum:rank:createTime 权限。
+	datumGroup.GET("/rank", s.requireAuth(), s.requirePermission(datumRankCreateTimePermission), s.datumRankAdmin)
 }
 
 // datumFileGet dispatches the read-only file routes:
@@ -255,8 +260,11 @@ func (s *Store) treeStateStore() *datumStateStore {
 	state.version = datumTreeStateVersion
 	return state
 }
-func (s *Store) treeStateKey() string  { return s.datum.keyPrefix + ":tree-state" }
-func (s *Store) rankStateKey() string  { return s.datum.keyPrefix + ":rank-state" }
+func (s *Store) treeStateKey() string { return s.datum.keyPrefix + ":tree-state" }
+
+// 排行榜缓存 key 带版本：v2 起出站结构稳定；以后字段再变时继续 +1，
+// 旧 key 不再命中并随 TTL 自然过期。详见 docs/rank-create-time.md。
+func (s *Store) rankStateKey() string  { return s.datum.keyPrefix + ":rank-state:v2" }
 func (s *Store) invalidateDatumTree()  { s.stateStore().invalidate(s.treeStateKey()) }
 func (s *Store) invalidateDatumRank()  { s.stateStore().invalidate(s.rankStateKey()) }
 func (s *Store) invalidateDatumFiles() { s.invalidateDatumTree(); s.invalidateDatumRank() }
@@ -626,8 +634,7 @@ func (s *Store) datumFileTextContent(c *gin.Context) {
 		fail(c, http.StatusRequestEntityTooLarge, "文本文件过大，无法预览")
 		return
 	}
-	c.Header("Cache-Control", "no-store")
-	c.Header("X-Content-Type-Options", "nosniff")
+	setDatumPreviewHeaders(c)
 	c.Data(http.StatusOK, "text/plain; charset=utf-8", content)
 }
 
@@ -640,19 +647,40 @@ func (s *Store) datumUserRank(c *gin.Context) {
 	respondState(c, entry, strings.TrimSpace(c.Query("hash")), false)
 }
 
+// datumRankAdmin 返回带账号创建时间的排行榜，仅管理端 JWT 且具备
+// datum:rank:createTime 权限时可用；公开的 /datum/user/rank 永远不带该字段。
+func (s *Store) datumRankAdmin(c *gin.Context) {
+	ranks, err := datum.NewUserStats(s.conn).TopUploaders(50)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "排行榜暂不可用，请稍后重试")
+		return
+	}
+	success(c, datumRankRows(ranks, true))
+}
+
 func (s *Store) computeDatumRank() (interface{}, error) {
 	ranks, err := datum.NewUserStats(s.conn).TopUploaders(50)
 	if err != nil {
 		return nil, err
 	}
+	return datumRankRows(ranks, false), nil
+}
+
+// datumRankRows 统一出站字段；withCreateTime 为 false 时完全不出现 createTime 键，
+// 避免无权限账号通过 JSON 探测到账号注册时间。
+func datumRankRows(ranks []datum.UploaderRank, withCreateTime bool) []gin.H {
 	rows := make([]gin.H, 0, len(ranks))
 	for _, rank := range ranks {
-		rows = append(rows, gin.H{
+		row := gin.H{
 			"userId": rank.UserID, "userName": rank.UserName,
-			"avatar": rank.Avatar, "count": rank.Uploads, "uploads": rank.Uploads,
-		})
+			"avatar": avatar.ResolveForRead(rank.Avatar), "count": rank.Uploads, "uploads": rank.Uploads,
+		}
+		if withCreateTime {
+			row["createTime"] = rank.CreateTime
+		}
+		rows = append(rows, row)
 	}
-	return rows, nil
+	return rows
 }
 
 func (s *Store) datumRankCachePurge(c *gin.Context) {
@@ -762,8 +790,16 @@ func (s *Store) datumFileUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "科目不能为空且不超过 64 个字符")
 		return
 	}
+	if !validDatumObjectRoot(subject) {
+		fail(c, http.StatusBadRequest, "科目名称不合法")
+		return
+	}
 	if len(school) > 100 {
 		fail(c, http.StatusBadRequest, "学校名称不能超过 100 个字符")
+		return
+	}
+	if school != "" && !validDatumObjectSegment(school) {
+		fail(c, http.StatusBadRequest, "学校名称不合法")
 		return
 	}
 	if year < 1900 || year > 2100 {
@@ -782,10 +818,6 @@ func (s *Store) datumFileUpload(c *gin.Context) {
 	if !datumAllowedExts[ext] {
 		fail(c, http.StatusBadRequest, "不支持的文件格式：仅支持 doc/docx/pdf/jpg/png/webp/txt/md/ppt/pptx")
 		return
-	}
-	contentType := file.Header.Get("Content-Type")
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = mimeByExt(ext)
 	}
 	if ext == "txt" || ext == "md" {
 		valid, err := validDatumUTF8(opened)
@@ -821,7 +853,15 @@ func (s *Store) datumFileUpload(c *gin.Context) {
 		body = bytes.NewReader(pdf)
 		storedSize = int64(len(pdf))
 		ext = "pdf"
-		contentType = "application/pdf"
+	}
+
+	// 客户端 multipart part 的 Content-Type 完全不可信：曾把 text/html 原样写进
+	// 对象元数据并由 /api/uploads 内联回放，形成存储型 XSS。类型只从已校验的
+	// 扩展名派生，且生成结果必须落在服务端允许的安全类型集合中。
+	contentType, ok := safeDatumUploadContentType(ext)
+	if !ok {
+		fail(c, http.StatusBadRequest, "不支持的文件格式")
+		return
 	}
 
 	unique, err := randomHex(6)
