@@ -6,7 +6,7 @@ import test from 'node:test'
 import {
   buildHistory, buildQuestion, extractMemoryContext, isAllowedSyncRequest, isSafeHttpUrl,
   loadOrCreateDeviceId, makeRequestId, memoryEditorText, normalizeSources,
-  normalizeAssistantResult, validateMemoryJson
+  normalizeAssistantResult, titleFromRequest, validateMemoryJson
 } from './src/lib/core.mjs'
 import { callAssistant, callSync, unwrapHostResult } from './src/lib/host.mjs'
 
@@ -90,5 +90,20 @@ test('built package is one self-contained signed-DLC HTML file with no direct ne
   const html = readFileSync(out, 'utf8')
   assert.match(html, /^<!doctype html>/i)
   assert.equal(/<script\b[^>]*\bsrc=|<link\b[^>]*\brel=["']stylesheet["']/i.test(html), false)
-  assert.equal(/\bfetch\s*\(/.test(html), false)
+  // KaTeX's parser has an internal `fetch()` token method; reject real network calls only.
+  assert.equal(/(?:window|globalThis|self)\.fetch\s*\(|(?<![.\w])fetch\s*\(\s*["'`]/.test(html), false)
+  assert.equal(/new\s+XMLHttpRequest|new\s+WebSocket|navigator\.sendBeacon/.test(html), false)
+  assert.ok(html.includes('Librarian') && !html.includes('我的知识库'))
+  assert.ok(html.includes('katex-display') || html.includes('.katex'))
+  assert.ok(!html.includes('>你</div>') && !html.includes('avatar'))
+})
+
+test('first request gives a concise deterministic session title without losing unicode', () => {
+  assert.equal(titleFromRequest('  帮我梳理## 离散数学期末重点\n并列出公式  '), '梳理 离散数学期末重点 并列出公式')
+  assert.equal(titleFromRequest('# 请制定复习计划：线性代数'), '制定复习计划：线性代数')
+  assert.equal(titleFromRequest('   \n#  '), '新的学习会话')
+  const long = titleFromRequest('📐'.repeat(50) + '考试')
+  assert.equal(Array.from(long).length, 28)
+  assert.ok(long.endsWith('…'))
+  assert.ok(!long.includes('\n'))
 })

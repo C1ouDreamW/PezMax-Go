@@ -33,3 +33,14 @@
 - 首次 iframe 在 `sandbox="allow-scripts"` 下访问 localStorage 抛 SecurityError（deviceId 持久化），已改为 `allow-scripts allow-same-origin`；独立 custom 源仍与父页 file:// 不同源。重载后页面实际渲染，父页 RPC 能读到会话列表。
 - 模块化验证：停止启用 `study-assistant` 并强制重载后，主页 Librarian 图标与 iframe 都消失，路由回到 explorer；重新启用后图标恢复，点击再次在 iframe 内打开。原 no_proxy 连接测试修复也已在真实应用中返回“连接成功”。
 - 仍由用户人工验收：真实模型在 Librarian 内发送并完成一个回合、Sources 点击和保存附件；自动 remember/真实 PDF 等边界与上节相同。
+
+## Librarian 0.2.2：流式、Markdown/LaTeX、本机 RAG 优先（2026-12-19 后续）
+
+- 发布签名包 `study-assistant 0.2.2`：1,937,352 bytes，SHA-256 `31a8a870a64b5f14471b1679c6b0b37d0cd3b83dfdb769be99e515861c1a25ea`，包含 KaTeX 0.16.22 与内联字体。iframe CSP 新增 `font-src data:`（原 `default-src 'none'` 会拦截 KaTeX 字体）；仍无网络源、`connect-src 'none'`。
+- 实测主窗口更新 0.2.1 -> 0.2.2，唯一主 page + 唯一 `pezmax-dlc://study-assistant/index.html` iframe，无独立 DLC 窗口。iframe 内 `window.electronAPI` / `window.dlcHost` 不存在。UI 去掉了“你/助”头像、旧“本版仅手动管理记忆”和常驻侧栏；汉堡按钮收起时侧栏宽 1px、展开 264px。新会话欢迎区显示“晚上好，lab_a_f26b09ee / 今天想学点什么？”与 3 个建议；composer 改为大圆角卡片（实测高约 112px）。
+- 自动标题：点“新会话”只在本地进入新草稿，不创建空会话；首条请求通过 `titleFromRequest` 生成标题并随 `POST /v1/study/sessions` 保存。真实 UI 发送后标题与侧栏第一项为新问题的简洁标题。注意：Go 端尚不会对旧版本已经存在的“新的学习会话”空会话补写标题。
+- 本机 RAG 优先已真实验收：在实验 profile 的本机 SQLite 只写入合成《离散数学期末预测卷复习笔记（本机合成）》。提问“欧拉回路存在的充要条件是什么？请根据我的本机复习笔记回答。”时，状态依次为优先检索本机资料(1份) -> 检索文档片段 -> 基于本机资料生成并核对引用；**没有进入平台目录助手**。最终答案引用本机资料，Sources 显示 `本机资料 · 第 1 段`，点击读取缓存的已核验片段；自动生成 `.md` 附件（243 B）。本机资料弹窗显示 1 份文档。若本机无匹配片段或已核验引用为空，则回退原有目录助手；无本机文档时不发本机 RAG 模型请求。
+- Markdown/LaTeX 已真实验收：模型最终回答 DOM 渲染出 3 行 Markdown 表格、2 个 KaTeX 节点（其中 1 个独立公式）和 1 个代码块；`marked` 后 DOMPurify 清洗、代码先隔离不解析数学、KaTeX `trust:false`、Markdown 链接经主进程 `openExternal` 打开。
+- SSE 已真实验收：`ChatCompletionsModel` 在 `on_text` 存在时对所有模型轮发 `stream:true`；解析真实上游 `data:` 增量并立即发 `{delta}`，工具调用按分片组装 `tool_calls`，缺 `[DONE]`/截断/非法分片拒绝；跨 chunk 的 API Key 替换后不泄漏。修改 `provider.py`/`graph.py` 后 Python 流测试 4 项、graph 5 项、CLI CLI round-trip 3 项通过并重建冻结 Agent。Electron 仍走 raw bridge (`dlc:assistant-progress` → iframe `progress` → `subscribeProgress`)，真实目录回答 DOM 在生成阶段观察到流式长度 104→118→140，结束后呈现最终 Markdown/LaTeX，无重复/伪造块。
+- 说明：本机 RAG 的模型输出是带精确引用的 JSON，必须完整生成并通过 `inspect_knowledge` 后才返回；当前只对最终文本核验后渲染并同步，不把未核验的原始 JSON 流到界面。平台目录路径和普通文本回答已真实 SSE 流式。
+- 测试：DLC 包 8 项通过（含标题与 self-contained/no-network/KaTeX 标记）；主进程 knowledge/assistant/dlc 22 项通过；Python 上述 12 项通过。仍未宣称：真实自动 remember、PDF/DOCX 自动生成、旧“新的学习会话”历史回填标题，以及 Saiku worker 成功（本机模型网关 503/过期导致工人 0 改动，最终由 lead 直接实现）。

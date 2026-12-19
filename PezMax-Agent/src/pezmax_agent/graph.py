@@ -1,3 +1,4 @@
+import inspect
 import json
 from typing import TypedDict
 
@@ -28,8 +29,13 @@ def build_graph(model, catalog, on_progress=lambda event: None, metrics=None):
     """
     async def call_model(state: AssistantState):
         on_progress({"status": "正在整理检索结果…" if state["rounds"] else "正在理解你的需求…"})
-        message = await model.complete(state["messages"], allow_tools=(
-            state["rounds"] < MAX_MODEL_ROUNDS - 1 and state["searches"] < MAX_SEARCHES))
+        allow_tools = state["rounds"] < MAX_MODEL_ROUNDS - 1 and state["searches"] < MAX_SEARCHES
+        if "on_text" in inspect.signature(model.complete).parameters:
+            message = await model.complete(
+                state["messages"], allow_tools=allow_tools,
+                on_text=lambda delta: on_progress({"delta": delta}))
+        else:
+            message = await model.complete(state["messages"], allow_tools=allow_tools)
         return {"messages": [*state["messages"], message], "rounds": state["rounds"] + 1}
 
     def after_model(state: AssistantState):

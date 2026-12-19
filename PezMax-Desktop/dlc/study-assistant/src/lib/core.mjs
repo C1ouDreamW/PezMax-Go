@@ -353,6 +353,22 @@ export function normalizeAssistantResult(raw) {
   return { content, sources, resources }
 }
 
+// A sidebar title is derived once from the first request, on the device that
+// creates the session. Pure and deterministic so every device sees the title.
+export function titleFromRequest(text, max = 28) {
+  const clean = String(text ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#>*_`~\[\]()]/g, ' ')
+    .replace(/^\s*(?:请|麻烦|帮我|帮忙|我想|我要|能否|可以)+\s*/u, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s:：,，、.。!！?？-]+|[\s:：,，、.。!！?？-]+$/g, '')
+    .trim()
+  const chars = Array.from(clean)
+  if (!chars.length) return '新的学习会话'
+  if (chars.length <= max) return clean
+  return chars.slice(0, max - 1).join('').trimEnd() + '…'
+}
+
 function resourceKindMatches(sourceKind) {
   if (sourceKind === 'catalog_file') return 'file'
   if (sourceKind === 'catalog_ebook') return 'ebook'

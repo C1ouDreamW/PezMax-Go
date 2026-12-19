@@ -45,6 +45,28 @@ class CliTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
+            def send_sse(self, message):
+                chunks = []
+                if message.get("tool_calls"):
+                    chunks.append({"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "id": "c1", "type": "function", "function": {
+                            "name": "search_resources", "arguments": message["tool_calls"][0]["function"]["arguments"]}}]},
+                        "finish_reason": None}]})
+                    finish = "tool_calls"
+                else:
+                    content = message["content"]
+                    half = len(content) // 2
+                    for part in (content[:half], content[half:]):
+                        chunks.append({"choices": [{"delta": {"content": part}, "finish_reason": None}]})
+                    finish = "stop"
+                chunks.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+                data = ("".join("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 captured.append(("model", self.headers["Authorization"], body))
@@ -52,7 +74,10 @@ class CliTests(unittest.TestCase):
                 if body["messages"][-1]["role"] == "user":
                     message = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
                         "name": "search_resources", "arguments": '{"kinds":["file"],"keyword":"数学"}'}}]}
-                self.send_json({"choices": [{"message": message, "finish_reason": "stop"}]})
+                if body.get("stream"):
+                    self.send_sse(message)
+                else:
+                    self.send_json({"choices": [{"message": message, "finish_reason": "stop"}]})
 
             def do_GET(self):
                 captured.append(("catalog", self.headers["Authorization"], self.path))
@@ -76,6 +101,9 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("fixture-api-key", result.stdout + result.stderr)
             self.assertNotIn("platform-secret", result.stdout + result.stderr)
             self.assertTrue(any(event["type"] == "progress" and event["data"].get("resources") for event in events))
+            deltas = "".join(event["data"].get("delta", "") for event in events if event["type"] == "progress")
+            self.assertIn("找到了", deltas)
+            self.assertNotIn("fixture-api-key", deltas)
         finally:
             server.shutdown()
             server.server_close()
