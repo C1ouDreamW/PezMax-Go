@@ -11,6 +11,7 @@ from .errors import AgentError
 from .knowledge_schema import KnowledgeAnswer, KnowledgeOutput
 from .knowledge_store import prepare_document, retrieve
 from .reading_schema import ReadingEnvelope
+from .sources import sources_from_rag
 from .telemetry import RunMetrics
 
 
@@ -130,9 +131,11 @@ async def run_rag(model, service, query):
         state = await build_rag_graph(model, service, query, metrics).ainvoke({
             'retrieval': {}, 'message': {}, 'answers': [], 'attempts': 0, 'invalid': False, 'rejected': 0, 'failures': 0,
         }, config={'recursion_limit': 7})
-    return {'content': '\n\n'.join(a['text'] for a in state['answers']) or '没有足够的已核验引用支持回答，请调整问题或导入相关文档。',
+    result = {'content': '\n\n'.join(a['text'] for a in state['answers']) or '没有足够的已核验引用支持回答，请调整问题或导入相关文档。',
             'answers': state['answers'], 'retrieval': state['retrieval'],
             'diagnostics': metrics.snapshot(modelCalls=state['attempts'], searches=1,
                 selectedChunks=len(state['retrieval']['chunks']), verifiedAnswers=len(state['answers']),
                 verifiedCitations=sum(len(a['citations']) for a in state['answers']), rejectedAnswers=state['rejected'],
                 validationFailures=state['failures'], repairAttempts=max(0, state['attempts'] - 1))}
+    result['sources'] = sources_from_rag(result)
+    return result

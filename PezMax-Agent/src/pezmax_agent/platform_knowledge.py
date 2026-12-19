@@ -14,6 +14,7 @@ from .document_import import MAX_FILE_BYTES, extract_document
 from .errors import AgentError
 from .http import read_json
 from .knowledge_store import prepare_document
+from .sources import sources_from_rag
 
 
 class PlatformSource(BaseModel):
@@ -128,4 +129,6 @@ class PlatformKnowledge:
             if not doc:
                 raise AgentError('文档已变化，请同步平台资料后重新检索', 'stale_source')
             chunk['source'] = doc['source']
+        if 'answers' in result:
+            result['sources'] = sources_from_rag(result)
         return result

@@ -27,6 +27,7 @@ from .knowledge_store import KnowledgeStore
 from .provider import ChatCompletionsModel
 from .reading_schema import StrictOutput
 from .service_config import ServiceSettings
+from .sources import Source
 
 
 class Connection(StrictOutput):
@@ -56,6 +57,7 @@ class AskResult(KnowledgeOutput):
     content: Annotated[str, Field(max_length=8200)]
     retrieval: SearchResult
     diagnostics: dict[str, Any]
+    sources: list[Source] = Field(default_factory=list)
 
 
 class RunRequest(StrictOutput):

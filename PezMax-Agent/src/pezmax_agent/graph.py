@@ -6,6 +6,7 @@ from langsmith import tracing_context
 
 from .contracts import bounded_history, json_text
 from .errors import AgentError
+from .sources import sources_from_catalog
 from .telemetry import RunMetrics
 
 MAX_MODEL_ROUNDS = 5
@@ -104,4 +105,5 @@ async def run_assistant(model, catalog, *, history, question, on_progress=lambda
         }, config={"recursion_limit": 16})
     return {"messages": bounded_history(state["messages"]), "content": state["content"],
             "resources": list(state["resources"].values()), "reports": state["reports"],
+            "sources": sources_from_catalog(state["resources"].values()),
             "diagnostics": metrics.snapshot(modelCalls=state["rounds"], searches=state["searches"])}
