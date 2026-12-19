@@ -158,6 +158,7 @@ func (r *Runtime) environment() []string {
 		}
 	}
 	result = append(result, "ELECTRON_RUN_AS_NODE=1", "DSH_HOME="+r.config.Home,
+		"DSH_AGENTS_HOME="+filepath.Join(r.config.Home, "agents"),
 		"DSH_TELEMETRY_DISABLED=1", "DSH_PERMISSION_MODE=read-only", "DSH_PRIMARY_RUNTIME=",
 		"OTEL_SDK_DISABLED=true", "LANGSMITH_TRACING=false", "LANGCHAIN_TRACING_V2=false")
 	for key, value := range r.config.Environment {

@@ -116,6 +116,140 @@ test('subject folders are created, renamed and removed through the real componen
     }
 })
 
+test('message copy, copy-all and edit-after-resend keep original history intact', async () => {
+    const clipboardDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
+    const copied = []
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+        value: { writeText: async text => { copied.push(text) } }, configurable: true
+    })
+    const sent = []
+    const conversation = {
+        id: 'conv_copy', title: '消息操作', workspace: '高等数学', state: 'idle',
+        version: 3, generation: 1, lastSeq: 3
+    }
+    const originalUser = { seq: 1, kind: 'message', payload: { role: 'user', text: '原始问题，需要保留。' } }
+    const originalAssistant = { seq: 2, kind: 'message', payload: { role: 'assistant', text: '这是助手的原始回答。' } }
+    const completed = { seq: 3, kind: 'turn', payload: { requestId: 'req_old', generation: 1, state: 'completed' } }
+    const api = {
+        capabilities: async () => ({ enabled: true, features: { documents: false } }),
+        getProfile: async () => ({
+            major: '软件工程', grade: '本科', subjects: ['高等数学'], goal: '', preferences: {}, revision: 1
+        }),
+        getModel: async () => ({ baseUrl: 'https://model.invalid/v1', model: 'fixture-model', hasApiKey: true, remember: false }),
+        list: async () => ({ rows: [{ ...conversation }] }),
+        get: async () => ({ ...conversation }),
+        events: async (_id, after = 0) => {
+            const events = [originalUser, originalAssistant, completed].filter(event => event.seq > Number(after || 0))
+            return { events, nextAfter: Math.max(Number(after || 0), events.at(-1)?.seq || 0) }
+        },
+        turn: async (_id, input) => {
+            sent.push(input.text)
+            return {
+                requestId: input.requestId, generation: 2, version: 4,
+                events: [
+                    { seq: 4, kind: 'message', payload: { role: 'user', text: input.text } },
+                    { seq: 5, kind: 'turn', payload: { requestId: input.requestId, generation: 2, state: 'accepted' } }
+                ]
+            }
+        },
+        stop: async () => ({ seq: 6, kind: 'turn', payload: { requestId: 'new', generation: 2, state: 'stopped' } })
+    }
+    const application = await mountAssistant('StudyAssistant', { active: true, enabled: true }, {
+        '@/store/modules/user': { default: () => ({ id: 7, token: 'fixture-session', nickName: '小宇' }) }
+    }, { api })
+    try {
+        const { bindings, flush } = application
+        assert.equal(bindings.state.events.length, 3)
+        const userEvent = bindings.state.events.find(event => event.seq === 1)
+        await bindings.copyMessage(userEvent)
+        assert.equal(copied.at(-1), '原始问题，需要保留。')
+        assert.equal(bindings.copiedKey.value, 'message:1')
+        await bindings.copyMessage(originalAssistant)
+        assert.equal(copied.at(-1), '这是助手的原始回答。')
+        await bindings.copyConversation()
+        assert.equal(copied.at(-1), '小宇\n原始问题，需要保留。\n\n学习助手\n这是助手的原始回答。')
+        assert.equal(copied.at(-1).includes('completed'), false)
+        assert.equal(bindings.copiedKey.value, 'conversation')
+
+        bindings.editMessage(userEvent)
+        await flush()
+        assert.equal(bindings.draft.value, '原始问题，需要保留。')
+        assert.equal(bindings.draftOriginSeq.value, 1)
+        assert.equal(bindings.t('editNotice'), '原消息会保留；修改后的内容会作为新一轮发送。')
+        bindings.draft.value = '修改后的追问，原问题不改写。'
+        await bindings.submit()
+        await flush()
+        assert.deepEqual(sent, ['修改后的追问，原问题不改写。'])
+        assert.equal(bindings.draftOriginSeq.value, null)
+        assert.equal(bindings.state.events.find(event => event.seq === 1).payload.text, '原始问题，需要保留。')
+        assert.equal(bindings.state.events.find(event => event.seq === 4).payload.text, '修改后的追问，原问题不改写。')
+        assert.equal(bindings.visibleEvents.value.some(event => event.kind === 'progress'), false)
+    } finally {
+        application.dispose()
+        if (clipboardDescriptor) Object.defineProperty(globalThis.navigator, 'clipboard', clipboardDescriptor)
+        else delete globalThis.navigator.clipboard
+    }
+})
+
+test('drag handlers reorder subject folders and move an idle chat to another subject', async () => {
+    let savedProfile = {
+        major: '软件工程', grade: '本科', subjects: ['高等数学', '线性代数'], goal: '', preferences: {}, revision: 1
+    }
+    const rows = [{ id: 'conv_drag', title: '拖动会话', workspace: '高等数学', state: 'idle', version: 1, generation: 0, lastSeq: 0 }]
+    const moved = []
+    const api = {
+        capabilities: async () => ({ enabled: true, features: { documents: false } }),
+        getProfile: async () => structuredClone(savedProfile),
+        getModel: async () => ({ baseUrl: 'https://model.invalid/v1', model: 'fixture-model', hasApiKey: true, remember: false }),
+        list: async () => ({ rows: rows.map(row => ({ ...row })) }),
+        get: async () => ({ ...rows[0] }),
+        events: async () => ({ events: [], nextAfter: 0 }),
+        saveProfile: async input => {
+            savedProfile = { ...input, revision: savedProfile.revision + 1 }
+            return structuredClone(savedProfile)
+        },
+        update: async (id, input) => {
+            moved.push({ id, workspace: input.workspace })
+            Object.assign(rows[0], { workspace: input.workspace, title: input.title })
+            return { ...rows[0] }
+        }
+    }
+    const application = await mountAssistant('StudyAssistant', { active: true, enabled: true }, {
+        '@/store/modules/user': { default: () => ({ id: 7, token: 'fixture-session', nickName: '小宇' }) }
+    }, { api })
+    const transfer = () => ({ effectAllowed: '', dropEffect: '', setData() {} })
+    const dragEvent = (clientY = 101) => ({
+        dataTransfer: transfer(), clientY, preventDefault() {},
+        currentTarget: { getBoundingClientRect: () => ({ top: 100, height: 30 }) }
+    })
+    try {
+        const { bindings, flush } = application
+        assert.equal(bindings.canReorderSubject('高等数学'), true)
+        assert.equal(bindings.canReorderSubject('global'), false)
+        bindings.onSubjectDragStart({ dataTransfer: transfer(), preventDefault() {} }, '线性代数')
+        bindings.onWorkspaceDragOver(dragEvent(101), '高等数学')
+        assert.equal(bindings.dragState.target, '高等数学')
+        assert.equal(bindings.dragState.position, 'before')
+        await bindings.onWorkspaceDrop(dragEvent(), '高等数学')
+        await flush()
+        assert.deepEqual(bindings.state.profile.subjects, ['线性代数', '高等数学'])
+        assert.deepEqual(savedProfile.subjects, ['线性代数', '高等数学'])
+        assert.equal(bindings.dragState.kind, '')
+
+        assert.equal(bindings.state.selected?.id, 'conv_drag')
+        bindings.onConversationDragStart({ dataTransfer: transfer(), preventDefault() {} }, rows[0])
+        bindings.onWorkspaceDragOver(dragEvent(), '线性代数')
+        await bindings.onWorkspaceDrop(dragEvent(), '线性代数')
+        await flush()
+        assert.deepEqual(moved, [{ id: 'conv_drag', workspace: '线性代数' }])
+        assert.equal(bindings.state.conversations.find(row => row.id === 'conv_drag').workspace, '线性代数')
+        assert.equal(bindings.state.selected.workspace, '线性代数')
+        assert.equal(bindings.state.workspace, '线性代数')
+    } finally {
+        application.dispose()
+    }
+})
+
 test('account changes clear course and model drafts before loading another user', async () => {
     const user = reactive({ id: 7, token: 'fixture-token-a', nickName: '甲测试' })
     const reads = []

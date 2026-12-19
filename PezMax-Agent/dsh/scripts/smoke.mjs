@@ -43,6 +43,8 @@ const THINKING_2 = 'SECRET_CHAIN_OF_THOUGHT_2';
 const THINKING_3 = 'SECRET_CHAIN_OF_THOUGHT_3';
 const VISIBLE_FAKE_CREDENTIAL = 'smoke-visible-fake-credential-123';
 const FINAL_ANSWER = `已找到高等数学资料，仅含目录信息，未读取正文。 Authorization: Bearer ${VISIBLE_FAKE_CREDENTIAL}`;
+const SKILL_FINAL_ANSWER = '已创建科目“大学英语”，当前共 3 个科目。';
+const ORDINARY_ANSWER = '导数是函数在某一点处的瞬时变化率。';
 const RESUME_ANSWER = '继续：先前检索记录仍可用，仅含目录元数据。';
 const STUDY_PROFILE_TEXT = 'PezMax smoke study profile：本轮背景为高等数学复习，先查目录再学习。';
 const SEARCH_ARGS = {
@@ -240,9 +242,27 @@ async function startModelFixture() {
         choices: [],
         usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
       });
+    } else if (index === 2) {
+      chunks.push({
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'call_subject_1',
+              type: 'function',
+              function: { name: 'manage_subjects', arguments: JSON.stringify({ action: 'create', name: '大学英语' }) },
+            }],
+          },
+          finish_reason: null,
+        }],
+      });
+      chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
     } else {
       const thinking = index === 1 ? THINKING_2 : THINKING_3;
-      const text = index === 1 ? FINAL_ANSWER : RESUME_ANSWER;
+      const text = index === 1 ? FINAL_ANSWER
+        : index === 3 ? SKILL_FINAL_ANSWER
+        : index === 4 ? ORDINARY_ANSWER : RESUME_ANSWER;
       chunks.push({
         choices: [{
           index: 0,
@@ -310,14 +330,33 @@ const RAW_BOOKMARK_JSON = JSON.stringify({
 
 async function startCatalogFixture() {
   const requests = [];
-  const server = createServer((request, response) => {
-    request.resume();
+  let profileState = {
+    major: '计算机科学与技术', grade: '本科二年级', subjects: ['高等数学', '程序设计'],
+    goal: '期末复习', preferences: { language: 'zh' }, revision: 3,
+  };
+  const server = createServer(async (request, response) => {
+    let bodyText = '';
+    try { for await (const chunk of request) bodyText += chunk; } catch { response.writeHead(400); response.end(); return; }
+    let body;
+    try { body = bodyText ? JSON.parse(bodyText) : undefined; } catch { response.writeHead(400); response.end(); return; }
     requests.push({
       method: request.method,
       url: request.url,
       headers: { ...request.headers },
+      body,
     });
     const url = new URL(request.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/datum/assistant/profile' && request.method === 'GET') {
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      response.end(JSON.stringify({ code: 0, data: { ...profileState, subjects: [...profileState.subjects] } }));
+      return;
+    }
+    if (url.pathname === '/api/datum/assistant/profile' && request.method === 'PUT') {
+      profileState = { ...body, revision: profileState.revision + 1 };
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      response.end(JSON.stringify({ code: 0, data: { ...profileState, subjects: [...profileState.subjects] } }));
+      return;
+    }
     if (url.pathname === '/api/datum/file/list') {
       // Raw literal integer deliberately bypasses JS JSON.stringify precision loss.
       const payload = `{"code":200,"data":{"total":3,"rows":${RAW_FILE_ROWS}}}`;
@@ -347,6 +386,7 @@ async function startCatalogFixture() {
   return {
     port,
     requests,
+    get profile() { return { ...profileState, subjects: [...profileState.subjects] }; },
     async close() {
       server.closeAllConnections?.();
       await new Promise(resolve => server.close(resolve));
@@ -621,6 +661,10 @@ function prepareIsolatedProfile(runtime, root, home, workspace) {
     fs.copyFileSync(path.join(PACKAGE_ROOT, 'package.json'), path.join(dest, 'package.json'));
     fs.copyFileSync(path.join(PACKAGE_ROOT, 'cordis.patch.yml'), path.join(dest, 'cordis.patch.yml'));
     fs.cpSync(path.join(PACKAGE_ROOT, 'src'), path.join(dest, 'src'), { recursive: true });
+    // The user-only Skill is installed into this temporary conversation home,
+    // never into an existing user's profile or skills directory.
+    fs.mkdirSync(path.join(home, 'skills'), { recursive: true });
+    fs.cpSync(path.join(PACKAGE_ROOT, 'skills'), path.join(home, 'skills'), { recursive: true });
 
     const dump = await runCliCollect(
       runtime,
@@ -633,6 +677,7 @@ function prepareIsolatedProfile(runtime, root, home, workspace) {
     assert.ok(dump.stdout.includes("name: '@pezmax/dsh-study'"), 'real SDK did not resolve package row');
     assert.ok(dump.stdout.includes('configEnv: PEZMAX_DSH_CONFIG'), 'preset row config missing in composed tree');
     assert.ok(dump.stdout.includes('headroomTokens: 1024'), 'compaction config missing in composed tree');
+    assert.ok(dump.stdout.includes('id: user-only-skills'), 'user-only Skill composition missing from real SDK tree');
     return { profileDir, dumpChars: dump.stdout.length };
   })();
 }
@@ -779,9 +824,52 @@ async function runFirstProcess({ runtime, home, workspace, patchPath, env, sessi
     assert.equal(projectedSerialized.includes('quiz'), false);
     assert.equal(projectedSerialized.includes('document'), false);
 
+    // Explicit user-invocable Skill: only this turn gets the subject tool.
+    const skillPrompt = await client.request('session/prompt', {
+      sessionId,
+      contentBlocks: [{ type: 'text', text: '/subject-manager 请新建一个科目：大学英语' }],
+      timeZone: 'UTC',
+    });
+    assert.equal(typeof skillPrompt.messageId, 'string');
+    assert.deepEqual(await client.request('session/wait', { sessionId }), {});
+    const afterSkillEvents = extractSessionEvents(client, sessionId);
+    assert.ok(afterSkillEvents.some(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'user'
+      && JSON.stringify(event.data.content).includes('/subject-manager')),
+    'literal explicit skill prompt was not claimed as a real user message');
+    assert.ok(afterSkillEvents.some(event => event.type === 'user/message'
+      && event.data?.source?.kind === 'skill-invocation'
+      && event.data?.source?.name === 'subject-manager'),
+    'real DSH skill loader did not inject the user-invoked subject-manager Skill');
+    assert.ok(afterSkillEvents.some(event => event.type === 'tool/call'
+      && event.data?.name === 'manage_subjects'
+      && event.data?.callId === 'call_subject_1'),
+    'manage_subjects was not registered/called after explicit Skill invocation');
+    const subjectResults = afterSkillEvents.filter(event => event.type === 'tool/result');
+    if (!subjectResults.some(event => event.data?.message?.toolCallId === 'call_subject_1'
+      && JSON.stringify(event.data.message.content).includes('大学英语'))) {
+      console.error('SUBJECT_TOOL_RESULTS', JSON.stringify(subjectResults).slice(0, 4000));
+    }
+    assert.ok(subjectResults.some(event => event.data?.message?.toolCallId === 'call_subject_1'
+      && JSON.stringify(event.data.message.content).includes('大学英语')),
+    'subject-management tool result missing or did not include the created subject');
+
+    // The next ordinary human turn must not expose or retain subject management.
+    await client.request('session/prompt', {
+      sessionId,
+      contentBlocks: [{ type: 'text', text: '请用一句话解释导数的定义。' }],
+      timeZone: 'UTC',
+    });
+    assert.deepEqual(await client.request('session/wait', { sessionId }), {});
+    const allEvents = extractSessionEvents(client, sessionId);
+    assert.ok(allEvents.some(event => event.type === 'assistant/message'
+      && event.data.message.content.some(block => block?.type === 'text' && block.text.includes('瞬时变化率'))),
+    'ordinary prompt after the Skill turn did not complete');
+
     assert.deepEqual(await client.request('shutdown'), {});
     return {
       events,
+      allEvents,
       statuses,
       projected,
       eventTypes: [...new Set(events.map(event => event.type))],
@@ -900,8 +988,12 @@ async function main() {
     assert.ok(firstLogText.includes('assistant/message'));
     const firstSeqs = assertEventSeqContiguous(firstLog);
 
-    assert.equal(modelFixture.requests.length, 2, 'first turn must issue exactly 2 model requests');
-    assert.equal(catalogFixture.requests.length, 2, 'first turn must issue exactly 2 catalog requests');
+    assert.equal(modelFixture.requests.length, 5, 'ordinary search turn (2), explicit Skill turn (2), ordinary follow-up (1)');
+    const catalogRequests = catalogFixture.requests.filter(item => {
+      const pathname = new URL(item.url, 'http://127.0.0.1').pathname;
+      return pathname === '/api/datum/file/list' || pathname === '/api/datum/bookmark/list';
+    });
+    assert.equal(catalogRequests.length, 2, 'the catalog-only turns must issue exactly 2 catalog requests');
 
     const firstModelRequest = modelFixture.requests[0];
     assert.equal(firstModelRequest.method, 'POST');
@@ -934,19 +1026,55 @@ async function main() {
       'CATALOG_BODY_SECRET',
     ], 'second model request body');
 
-    assert.equal(catalogFixture.requests.length, 2);
-    for (const request of catalogFixture.requests) {
+    const skillRequest = modelFixture.requests[2];
+    const skillTools = modelToolNames(skillRequest.body);
+    assert.deepEqual([...skillTools].sort(), ['manage_subjects', 'search_resources']);
+    const skillRequestText = JSON.stringify(skillRequest.body);
+    assert.ok(skillRequestText.includes('skill_content') && skillRequestText.includes('subject-manager'),
+      'explicit /subject-manager did not inject the Skill body into the model request');
+    assert.ok(skillRequestText.includes('manage_subjects'), 'Skill did not make its subject tool callable');
+    assert.ok(skillRequestText.includes('默认工作区'), 'Skill constraints missing from injected instructions');
+    assert.equal(skillRequestText.includes('fixture-only-secret-token'), false);
+
+    const skillToolResultBody = modelFixture.requests[3].body;
+    assert.deepEqual([...modelToolNames(skillToolResultBody)].sort(), ['manage_subjects', 'search_resources']);
+    const skillToolResultText = JSON.stringify(skillToolResultBody);
+    assert.ok(skillToolResultText.includes('大学英语') && skillToolResultText.includes('高等数学'),
+      'subject tool result did not report the created subject');
+
+    const ordinaryAfterSkillBody = modelFixture.requests[4].body;
+    assert.deepEqual(modelToolNames(ordinaryAfterSkillBody), ['search_resources'],
+      'the ordinary turn after the Skill invocation must revoke manage_subjects');
+
+    const subjectRequests = catalogFixture.requests.filter(item => item.url.startsWith('/api/datum/assistant/'));
+    assert.deepEqual(subjectRequests.map(item => `${item.method} ${item.url}`), [
+      'GET /api/datum/assistant/profile',
+      'PUT /api/datum/assistant/profile',
+    ]);
+    for (const request of subjectRequests) {
+      assert.equal(request.headers.authorization, `Bearer ${FAKE_CATALOG_TOKEN}`);
+      assert.equal(request.headers.referer, undefined);
+    }
+    const profileUpdate = subjectRequests[1];
+    assert.deepEqual(profileUpdate.body.subjects, ['高等数学', '程序设计', '大学英语']);
+    assert.equal(profileUpdate.body.major, '计算机科学与技术');
+    assert.equal(profileUpdate.body.grade, '本科二年级');
+    assert.deepEqual(profileUpdate.body.preferences, { language: 'zh' });
+    assert.equal(Object.hasOwn(profileUpdate.body, 'userId'), false);
+    assert.deepEqual(catalogFixture.profile.subjects, ['高等数学', '程序设计', '大学英语']);
+
+    for (const request of catalogRequests) {
       assert.equal(request.method, 'GET');
       assert.equal(request.headers.authorization, `Bearer ${FAKE_CATALOG_TOKEN}`);
       assert.equal(request.headers.referer, undefined);
     }
-    const fileCatalogRequest = new URL(catalogFixture.requests[0].url, 'http://127.0.0.1');
+    const fileCatalogRequest = new URL(catalogRequests[0].url, 'http://127.0.0.1');
     assert.equal(fileCatalogRequest.pathname, '/api/datum/file/list');
     assert.equal(fileCatalogRequest.searchParams.get('keyword'), '高等数学');
     assert.equal(fileCatalogRequest.searchParams.get('fileSubject'), '高等数学');
     assert.equal(fileCatalogRequest.searchParams.get('pageSize'), '50');
     assert.equal(fileCatalogRequest.searchParams.get('pageNum'), '1');
-    const bookmarkCatalogRequest = new URL(catalogFixture.requests[1].url, 'http://127.0.0.1');
+    const bookmarkCatalogRequest = new URL(catalogRequests[1].url, 'http://127.0.0.1');
     assert.equal(bookmarkCatalogRequest.pathname, '/api/datum/bookmark/list');
     assert.equal(bookmarkCatalogRequest.searchParams.get('keyword'), '高等数学');
     assert.equal(bookmarkCatalogRequest.searchParams.get('subject'), '高等数学');
@@ -967,8 +1095,8 @@ async function main() {
     assert.equal(resumed.exit.code, 0, 'resume DSH process did not exit 0 after shutdown');
     assert.equal(resumed.exit.signal, null);
 
-    assert.equal(modelFixture.requests.length, 3, 'resume turn must issue exactly 1 additional model request');
-    const resumeBody = modelFixture.requests[2].body;
+    assert.equal(modelFixture.requests.length, 6, 'resume turn must issue exactly 1 additional model request');
+    const resumeBody = modelFixture.requests.at(-1).body;
     assert.deepEqual(modelToolNames(resumeBody), ['search_resources']);
     const resumeBodyText = JSON.stringify(resumeBody);
     assert.ok(resumeBodyText.includes('PezMax 学习助手'),
@@ -1010,7 +1138,8 @@ async function main() {
       },
       fixture: {
         modelRequests: modelFixture.requests.length,
-        catalogRequests: catalogFixture.requests.map(item => new URL(item.url, 'http://127.0.0.1').pathname),
+        catalogRequests: catalogRequests.map(item => new URL(item.url, 'http://127.0.0.1').pathname),
+        subjectProfileRequests: subjectRequests.map(item => item.method),
       },
       firstTurn: {
         sessionId,
@@ -1031,6 +1160,14 @@ async function main() {
         appendedRows: secondLog.lines.length - firstLog.lines.length,
         processExitCode: resumed.exit.code,
         processSequencedAfterFirstExit: true,
+      },
+      explicitSubjectSkill: {
+        ordinaryTools: modelToolNames(firstBody),
+        explicitSkillTools: skillTools,
+        ordinaryAfterSkillTools: modelToolNames(ordinaryAfterSkillBody),
+        createdSubject: '大学英语',
+        currentSubjects: catalogFixture.profile.subjects,
+        profileRevision: catalogFixture.profile.revision,
       },
       cleanup: {
         subprocessesTerminated: true,

@@ -1,8 +1,10 @@
 # PezMax study preset compatible with DSH ^0.3.0-rc.4.
-# Only the read-only catalog tool, persona/time/profile context, and compaction
-# are mounted. Each Agent composed under this preset gets search_resources in
-# its own scoped context plus an allow-empty restriction that masks all inherited
-# host tools while keeping that own read-only registration callable.
+# The ordinary turn exposes only the read-only catalog tool, persona/time/profile
+# context, compaction, and a user-only skill provider. Each Agent composed under
+# this preset gets search_resources in its own scoped context plus an
+# allow-empty restriction that masks all inherited host tools. subject-manager
+# is disabled for model invocation; only an explicit user /subject-manager makes
+# the plugin register manage_subjects for that turn.
 - insert:
     - id: agent-preset-registry
       name: '@deepseek-ai/dsh-agent-preset-registry'
@@ -22,12 +24,24 @@
             config:
               includeRuntimeContext: true
               prefix: |-
-                你是 PezMax 学习助手。仅在需要检索已上架资料目录时调用 search_resources；该工具只返回真实目录元数据，不读取文件正文。不要编造资源，不要声称做过 OCR、读取正文、出题或生成文档；检索失败或部分结果要如实说明，回答保持简洁并以学习建议和目录信息为界。
+                你是 PezMax 学习助手。仅在需要检索已上架资料目录时调用 search_resources；该工具只返回真实目录元数据，不读取文件正文。不要编造资源，不要声称做过 OCR、读取正文、出题或生成文档；检索失败或部分结果要如实说明，回答保持简洁并以学习建议和目录信息为界。不要主动新增、重命名、删除或移动科目；仅当用户显式输入 /subject-manager 时，按该 Skill 的说明管理科目。
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
             config:
               timeZone: Asia/Shanghai
               refreshIntervalMs: 600000
+          - id: user-only-skills
+            name: cordis:group
+            group: true
+            isolate:
+              skills: true
+            config:
+              - id: skill-registry
+                name: '@deepseek-ai/dsh-skill'
+              - id: skill-filesystem
+                name: '@deepseek-ai/dsh-skill-filesystem'
+              - id: skill-loader
+                name: '@deepseek-ai/dsh-tool-skill'
           - id: study-tools
             name: '@pezmax/dsh-study'
             config:

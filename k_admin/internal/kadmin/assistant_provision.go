@@ -120,6 +120,19 @@ registered:
 			return fmt.Errorf("install private study code: %w", err)
 		}
 	}
+	// The Skill is user-invocable only. It lives in this conversation's private
+	// DSH_HOME skills root, never in an existing user profile or skill folder.
+	skill, err := readBundleFile(bundleDir, filepath.Join("skills", "subject-manager", "SKILL.md"))
+	if err != nil {
+		return err
+	}
+	skillDirectory := filepath.Join(config.Home, "skills", "subject-manager")
+	if err := os.MkdirAll(skillDirectory, 0o700); err != nil {
+		return fmt.Errorf("prepare private study skill: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDirectory, "SKILL.md"), skill, 0o600); err != nil {
+		return fmt.Errorf("install private study skill: %w", err)
+	}
 	return nil
 }
 

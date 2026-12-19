@@ -73,7 +73,7 @@ test('package manifest declares the compatible DSH range and no third-party runt
   assert.equal(pkg.exports['./projection'], './src/projection.js');
 });
 
-test('preset declares only the read-only tool, learning profile/time context, and compaction', () => {
+test('preset declares the read-only tool, user-only skill loader, profile/time context, and compaction', () => {
   const patch = readFileSync(`${packageRoot}/cordis.patch.yml`, 'utf8');
   assert.ok(patch.includes('id: preset-pezmax-study'));
   assert.ok(patch.includes('name: \'@deepseek-ai/dsh-agent-preset\''));
@@ -90,7 +90,10 @@ test('preset declares only the read-only tool, learning profile/time context, an
     '@deepseek-ai/dsh-compaction-basic',
     '@deepseek-ai/dsh-compaction-tool-result-pruner',
     '@deepseek-ai/dsh-persona',
+    '@deepseek-ai/dsh-skill',
+    '@deepseek-ai/dsh-skill-filesystem',
     '@deepseek-ai/dsh-time-context',
+    '@deepseek-ai/dsh-tool-skill',
     '@pezmax/dsh-study',
     'cordis:group',
   ].sort());
@@ -99,12 +102,19 @@ test('preset declares only the read-only tool, learning profile/time context, an
     'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search', 'tool-jobs',
     'tool-workflow', 'tool-subagent', 'tool-subagent-fork', 'tool-schedule',
     'command-goal', 'tool-goal', 'tool-web', 'tool-plugin-manager',
-    'tool-plugin-market', 'tool-document', 'tool-cordis', 'tool-skill',
+    'tool-plugin-market', 'tool-document', 'tool-cordis',
     'workflow-ptc', 'subagent', 'plugin-manager',
   ];
-  for (const tool of forbidden) {
-    assert.equal(names.some((candidate) => candidate.includes(tool)), false, `forbidden tool row ${tool}`);
-  }
+    for (const tool of forbidden) {
+      assert.equal(names.some((candidate) => candidate.includes(tool)), false, `forbidden tool row ${tool}`);
+    }
+    const skill = readFileSync(`${packageRoot}/skills/subject-manager/SKILL.md`, 'utf8');
+    assert.match(skill, /^disable-model-invocation: true$/m);
+    assert.match(skill, /^user-invocable: true$/m);
+    assert.match(skill, /^name: subject-manager$/m);
+    assert.match(skill, /^description: .+$/m);
+    assert.ok(patch.includes('id: skill-loader'));
+    assert.ok(patch.includes('@deepseek-ai/dsh-skill-filesystem'));
 });
 
 test('host config requires explicit env config, env credential references, and bounded profile', () => {
@@ -199,6 +209,7 @@ test('plugin registers only search_resources per agent, masks inherited tools, a
     assert.ok(created, 'missing agent/created listener');
     const agentRegistered = [];
     const agentRestrictions = [];
+    const agentIncludes = [];
     const agentCtx = {
       tools: {
         register(tool) {
@@ -209,6 +220,10 @@ test('plugin registers only search_resources per agent, masks inherited tools, a
           agentRestrictions.push(filter);
           return () => {};
         },
+        include(registry) {
+          agentIncludes.push(registry);
+          return () => {};
+        },
       },
     };
     created.handler({ agent: { id: 'agent-1', ctx: agentCtx } });
@@ -216,6 +231,8 @@ test('plugin registers only search_resources per agent, masks inherited tools, a
     assert.equal(agentRegistered[0].name, 'search_resources');
     assert.equal(agentRegistered[0].parameters.additionalProperties, false);
     assert.deepEqual(agentRestrictions, [{ allow: [] }]);
+    assert.equal(agentIncludes.length, 1);
+    assert.equal(agentIncludes[0].getAll('agent-1').length, 0, 'subject tool is hidden before any explicit Skill invocation');
 
     const preStep = listeners.find(entry => entry.event === 'agent/pre-step');
     assert.ok(preStep, 'missing agent/pre-step listener');
@@ -316,6 +333,113 @@ test('plugin fails loudly when host config or agent-scoped restriction is missin
       /requires agent\.ctx\.tools\.restrict\/register/,
     );
   } finally {
+    restoreConfig();
+  }
+});
+
+test('subject tool is registered only for an explicit /subject-manager turn and revoked for the next ordinary prompt', async () => {
+  const restoreConfig = setEnv('PEZMAX_DSH_CONFIG', JSON.stringify(validHostConfig()));
+  const restoreToken = setEnv('TEST_CATALOG_TOKEN', 'fixture-only-token');
+  try {
+    const { ctx, listeners } = mockContext();
+    apply(ctx, { configEnv: 'PEZMAX_DSH_CONFIG' });
+    const created = listeners.find(entry => entry.event === 'agent/created');
+    const preStep = listeners.find(entry => entry.event === 'agent/pre-step');
+    const claimed = listeners.find(entry => entry.event === 'agent/inbox/claimed');
+    const registered = [];
+    const included = [];
+    const agent = { id: 'agent-subject', session: { id: 'session-subject' } };
+    agent.ctx = {
+      tools: {
+        restrict() { return () => {}; },
+        register(tool) {
+          registered.push(tool);
+          return () => {};
+        },
+        include(registry) {
+          included.push(registry);
+          return () => {};
+        },
+      },
+    };
+    created.handler({ agent });
+    assert.deepEqual(registered.map(tool => tool.name), ['search_resources']);
+    assert.equal(included.length, 1);
+    assert.deepEqual(included[0].getAll(agent), []);
+    assert.ok(claimed, 'missing agent/inbox/claimed visibility hook');
+
+    // Visibility is decided on the literal user claim, before AgentLoop's tool
+    // capture, but the execution grant still requires the real Skill injection.
+    claimed.handler({
+      agent,
+      message: {
+        role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '/subject-manager 新建科目 大学英语' }],
+      },
+    });
+    assert.deepEqual(included[0].getAll(agent).map(tool => tool.name), ['manage_subjects']);
+    await assert.rejects(
+      included[0].get('manage_subjects', agent).execute({ action: 'list' }, { agent }),
+      error => error.code === 'subject_skill_required',
+      'a raw slash token alone before Skill injection cannot authorize execution',
+    );
+    claimed.handler({
+      agent,
+      message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '普通问题，不应显示科目工具。' }] },
+    });
+    assert.deepEqual(included[0].getAll(agent), []);
+
+    const signal = new AbortController().signal;
+    const normalUser = {
+      id: 'user-ordinary', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '帮我解释一下积分中值定理。' }],
+    };
+    const nextWith = messages => async () => ({ kind: 'enter', messages });
+
+    await preStep.handler({ agent, signal }, nextWith([normalUser]));
+    assert.deepEqual(registered.map(tool => tool.name), ['search_resources'], 'ordinary question must not register a subject tool');
+    assert.deepEqual(included[0].getAll(agent), []);
+
+    const skillMessage = {
+      id: 'skill-injected', role: 'user', source: { kind: 'skill-invocation', name: 'subject-manager', form: 'instructions' },
+      content: [{ type: 'text', text: '<skill_content name="subject-manager">...</skill_content>' }],
+    };
+    await preStep.handler({ agent, signal }, nextWith([normalUser, skillMessage]));
+    assert.deepEqual(registered.map(tool => tool.name), ['search_resources'], 'the subject tool uses the Agent-scoped registry, not late registration');
+    assert.deepEqual(included[0].getAll(agent).map(tool => tool.name), ['manage_subjects']);
+    const manageTool = included[0].get('manage_subjects', agent);
+    assert.equal(included[0].get('manage_subjects', { id: 'other-agent' }), undefined);
+    assert.match(manageTool.description, /仅在用户显式调用 \/subject-manager/);
+    await assert.rejects(
+      manageTool.execute({ action: 'invalid-action' }, { agent }),
+      /action 必须/,
+      'the explicit invocation authorizes this turn before HTTP/argument processing',
+    );
+
+    // A tool-result follow-up belongs to the same turn and keeps the tool.
+    const toolFollowup = {
+      id: 'tool-result-step', role: 'user', source: { kind: 'tool-result' },
+      content: [{ type: 'tool_result', text: 'ok' }],
+    };
+    await preStep.handler({ agent, signal }, nextWith([toolFollowup]));
+    assert.deepEqual(included[0].getAll(agent).map(tool => tool.name), ['manage_subjects']);
+    await assert.rejects(manageTool.execute({ action: 'invalid-action' }, { agent }), /action 必须/);
+
+    // The next ordinary human prompt must revoke both the tool registration and
+    // the in-memory capability before the model's next tool capture.
+    await preStep.handler({ agent, signal }, nextWith([normalUser]));
+    assert.deepEqual(included[0].getAll(agent), []);
+    assert.equal(included[0].get('manage_subjects', agent), undefined);
+    await assert.rejects(
+      manageTool.execute({ action: 'list' }, { agent }),
+      error => error.code === 'subject_skill_required',
+      'a stale reference must not retain subject-management authority',
+    );
+    await assert.rejects(
+      manageTool.execute({ action: 'invalid-action' }, { agent: { id: 'different-agent' } }),
+      error => error.code === 'subject_skill_required',
+    );
+  } finally {
+    restoreToken();
     restoreConfig();
   }
 });

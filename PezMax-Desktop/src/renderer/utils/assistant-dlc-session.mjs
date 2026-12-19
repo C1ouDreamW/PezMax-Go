@@ -143,6 +143,35 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
             // legitimately be followed by an explanatory final answer.
             state.errorCode = 'CATALOG_PARTIAL'
         }
+        return closesCurrentRequest
+    }
+    // A user-explicit subject-management skill can change profile subjects or
+    // move conversations. Refresh after the turn settles so the sidebar shows
+    // the authoritative state without a reload.
+    async function refreshAfterTurn(snapshot = epoch) {
+        const life = accountEpoch
+        try {
+            const [profile, conversations] = await Promise.all([
+                request.getProfile(),
+                request.list()
+            ])
+            if (disposed || snapshot !== epoch || life !== accountEpoch) return
+            state.profile = storedProfile(profile)
+            state.conversations = conversations.rows || []
+            if (state.selected) {
+                const latest = state.conversations.find((item) => item.id === state.selected.id)
+                if (latest) {
+                    state.selected = {
+                        ...latest,
+                        version: Math.max(latest.version, state.selected.version)
+                    }
+                    state.workspace = latest.workspace || DEFAULT_WORKSPACE
+                }
+            }
+        } catch {
+            // Keep the already-projected public state; the next successful
+            // poll or user refresh can reconcile it.
+        }
     }
     async function readEvents(snapshot = epoch) {
         if (disposed || snapshot !== epoch || !state.selected?.id) return
@@ -158,14 +187,16 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
                 const before = state.nextAfter
                 const page = await request.events(id, before)
                 if (snapshot !== epoch || disposed || id !== state.selected?.id) return
-                applyPage(page)
+                const closedCurrent = applyPage(page)
+                if (closedCurrent) await refreshAfterTurn(snapshot)
                 if ((page.events || []).length < 100) break
             } while (true)
             while (pending && snapshot === epoch && state.selected?.id === id) {
                 pending = false
                 const page = await request.events(id, state.nextAfter)
                 if (snapshot !== epoch || disposed || id !== state.selected?.id) return
-                applyPage(page)
+                const closedCurrent = applyPage(page)
+                if (closedCurrent) await refreshAfterTurn(snapshot)
                 if ((page.events || []).length < 100) break
             }
         } finally {
@@ -445,6 +476,46 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         if (state.workspace === from) state.workspace = DEFAULT_WORKSPACE
         return state.profile
     }
+    async function reorderSubject(fromRaw, targetRaw, position = 'before') {
+        if (disposed) throw subjectError('ASSISTANT_UNAVAILABLE')
+        const from = String(fromRaw ?? '').trim()
+        const target = String(targetRaw ?? '').trim()
+        if (!from || from === DEFAULT_WORKSPACE || !target || target === DEFAULT_WORKSPACE)
+            throw subjectError('ASSISTANT_SUBJECT_RESERVED')
+        const subjects = Array.isArray(state.profile.subjects) ? state.profile.subjects : []
+        if (!subjects.includes(from) || !subjects.includes(target))
+            throw subjectError('ASSISTANT_SUBJECT_INVALID')
+        if (from === target) return state.profile
+        const order = subjects.filter((subject) => subject !== from)
+        let index = order.indexOf(target)
+        if (position === 'after') index += 1
+        order.splice(index, 0, from)
+        const life = accountEpoch
+        const saved = await request.saveProfile(profileInput(state.profile, order))
+        if (disposed || life !== accountEpoch) return state.profile
+        state.profile = storedProfile(saved)
+        return state.profile
+    }
+    async function moveConversation(conversationID, rawWorkspace) {
+        if (disposed) throw subjectError('ASSISTANT_UNAVAILABLE')
+        const target = String(rawWorkspace ?? '').trim() || DEFAULT_WORKSPACE
+        const conversation = state.conversations.find((item) => item.id === conversationID)
+        if (!conversation) throw subjectError('ASSISTANT_UNKNOWN')
+        const known = target === DEFAULT_WORKSPACE
+            || (state.profile.subjects || []).includes(target)
+            || state.conversations.some((item) => (item.workspace || DEFAULT_WORKSPACE) === target)
+        if (!known) throw subjectError('ASSISTANT_SUBJECT_INVALID')
+        const current = conversation.workspace || DEFAULT_WORKSPACE
+        if (current === target) return conversation
+        if (conversation.state === 'running') throw subjectError('ASSISTANT_BUSY')
+        const life = accountEpoch
+        const updated = await request.update(conversationID, { title: conversation.title, workspace: target })
+        if (disposed || life !== accountEpoch) return conversation
+        const changed = updated && typeof updated === 'object' ? updated : { ...conversation, workspace: target }
+        applyConversationUpdate(conversationID, changed)
+        if (state.selected?.id === conversationID) state.workspace = target
+        return { ...conversation, ...changed }
+    }
     function dispose() {
         ++epoch
         accountEpoch++
@@ -487,6 +558,8 @@ export function createDlcSession({ request, pollMs = 1000, idGenerator, wrapStat
         createSubject,
         renameSubject,
         deleteSubject,
+        reorderSubject,
+        moveConversation,
         dispose,
         poll: schedule
     }

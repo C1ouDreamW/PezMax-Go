@@ -24,7 +24,7 @@ import {
 // Execute the real SFC event handlers and lifecycle, without model credentials
 // or network access. Ant's visual internals are covered by the production build.
 export async function mountAssistant(name, props = {}, imports = {}, options = {}) {
-    const context = createContext({ console })
+    const context = createContext({ console, setTimeout, clearTimeout, navigator: globalThis.navigator })
     const filename = new URL(`../src/renderer/components/assistant/${name}.vue`, import.meta.url)
     const { descriptor } = parse(await readFile(filename, 'utf8'), { filename: filename.pathname })
     const { content } = compileScript(descriptor, { id: name })
@@ -72,7 +72,7 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
         'ProfileOutlined', 'ReadOutlined', 'MessageOutlined', 'UserOutlined',
         'MenuFoldOutlined', 'MenuUnfoldOutlined', 'MoreOutlined', 'EditOutlined',
         'CheckCircleOutlined', 'InfoCircleOutlined', 'SendOutlined',
-        'DownOutlined', 'FolderOutlined', 'RightOutlined'
+        'DownOutlined', 'FolderOutlined', 'RightOutlined', 'CopyOutlined'
     ]
     const exports = {
         vue: Vue,

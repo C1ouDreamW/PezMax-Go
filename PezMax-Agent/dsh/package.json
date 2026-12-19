@@ -12,11 +12,13 @@
     ".": "./src/plugin.js",
     "./config": "./src/config.js",
     "./catalog": "./src/catalog.js",
+    "./subjects": "./src/subjects.js",
     "./projection": "./src/projection.js"
   },
   "files": [
     "cordis.patch.yml",
     "src",
+    "skills",
     "README.md"
   ],
   "dsh": {

@@ -334,6 +334,92 @@ test('subject folders create, rename and delete while preserving profile fields 
     session.dispose()
 })
 
+test('subjects can be reordered and idle conversations can move between subject workspaces', async () => {
+    let savedProfile = {
+        major: '计算机科学', grade: '本科', subjects: ['高等数学', '线性代数', '程序设计'],
+        goal: '期末复习', preferences: { language: 'zh' }, revision: 2
+    }
+    const rows = [
+        { ...conversation, id: 'conv_math', title: '高数复习', workspace: '高等数学' },
+        { ...conversation, id: 'conv_algebra', title: '线代复习', workspace: '线性代数' }
+    ]
+    const request = {
+        ...api(),
+        getProfile: async () => ({ ...savedProfile, subjects: [...savedProfile.subjects] }),
+        list: async () => ({ rows: rows.map((item) => ({ ...item })) }),
+        get: async (id) => ({ ...rows.find((item) => item.id === id) }),
+        events: async (_id, after = 0) => ({ events: [], nextAfter: after }),
+        saveProfile: async (input) => {
+            savedProfile = { ...input, revision: savedProfile.revision + 1 }
+            return { ...savedProfile, subjects: [...input.subjects], preferences: { ...input.preferences } }
+        },
+        update: async (id, input) => {
+            const row = rows.find((item) => item.id === id)
+            Object.assign(row, { title: input.title, workspace: input.workspace, version: row.version + 1, updatedAt: 'moved' })
+            return { ...row }
+        }
+    }
+    const session = createDlcSession({ request })
+    await session.initialize()
+    await session.select(rows[0])
+    await session.reorderSubject('程序设计', '高等数学', 'before')
+    assert.deepEqual(session.state.profile.subjects, ['程序设计', '高等数学', '线性代数'])
+    assert.deepEqual(savedProfile.subjects, ['程序设计', '高等数学', '线性代数'])
+    assert.equal(savedProfile.major, '计算机科学')
+    assert.equal(savedProfile.grade, '本科')
+    assert.equal(savedProfile.goal, '期末复习')
+    assert.deepEqual(savedProfile.preferences, { language: 'zh' })
+
+    await session.reorderSubject('线性代数', '程序设计', 'after')
+    assert.deepEqual(session.state.profile.subjects, ['程序设计', '线性代数', '高等数学'])
+
+    await session.moveConversation('conv_math', '线性代数')
+    assert.equal(rows.find((item) => item.id === 'conv_math').workspace, '线性代数')
+    assert.equal(session.state.selected.workspace, '线性代数')
+    assert.equal(session.state.workspace, '线性代数')
+    assert.equal(rows.find((item) => item.id === 'conv_algebra').workspace, '线性代数')
+    await assert.rejects(session.moveConversation('conv_algebra', '不存在'), (error) => error.code === 'ASSISTANT_SUBJECT_INVALID')
+    await assert.rejects(session.reorderSubject('global', '程序设计'), (error) => error.code === 'ASSISTANT_SUBJECT_RESERVED')
+    session.dispose()
+})
+
+test('a completed turn refreshes sidebar profile and conversations changed by the subject skill', async () => {
+    let profileReads = 0
+    let listReads = 0
+    const running = { ...conversation, id: 'conv_skill', workspace: '高等数学', state: 'running', generation: 1, activeRequestId: 'req_skill', version: 2 }
+    const terminal = {
+        seq: 2, kind: 'turn', payload: { requestId: 'req_skill', generation: 1, state: 'completed' }
+    }
+    const request = api([{ ...user, seq: 1 }, terminal])
+    request.list = async () => {
+        listReads += 1
+        return { rows: [{ ...running, ...(listReads > 1 ? { workspace: '大学英语', state: 'idle', version: 5 } : {}) }] }
+    }
+    request.get = async (id) => ({ ...running, id })
+    request.getProfile = async () => {
+        profileReads += 1
+        return {
+            ...profile,
+            subjects: profileReads > 1 ? ['高等数学', '大学英语'] : ['高等数学'],
+            revision: profileReads
+        }
+    }
+    request.events = async (_id, after = 0) => ({
+        events: [{ ...user, seq: 1 }, terminal].filter((event) => event.seq > after),
+        nextAfter: 2
+    })
+    const session = createDlcSession({ request, pollMs: 0 })
+    try {
+        await session.initialize()
+        assert.equal(profileReads, 2, 'initial load plus refresh after the terminal turn')
+        assert.equal(listReads, 2, 'initial list plus refresh after the terminal turn')
+        assert.deepEqual(session.state.profile.subjects, ['高等数学', '大学英语'])
+        assert.equal(session.state.selected.workspace, '大学英语')
+        assert.equal(session.state.workspace, '大学英语')
+        assert.equal(session.state.selected.state, 'idle')
+    } finally { session.dispose() }
+})
+
 test('a previous request terminal event cannot close the newly accepted request', async () => {
     const previousAccepted = {
         seq: 2,

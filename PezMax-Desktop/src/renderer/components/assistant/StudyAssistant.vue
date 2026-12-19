@@ -17,8 +17,13 @@
         </div>
         <nav class="study-workspace-list" :aria-label="t('workspaces')">
           <section v-for="group in groups" :key="group.workspace" class="study-workspace-group">
-            <div class="study-workspace-row" :class="{ active: state.workspace === group.workspace }" role="button" tabindex="0"
-              :aria-label="workspaceLabel(group.workspace)" @click="chooseWorkspace(group.workspace)" @keydown.enter.prevent="chooseWorkspace(group.workspace)">
+            <div class="study-workspace-row" :class="{ active: state.workspace === group.workspace, dragging: dragState.subject === group.workspace,
+              'drop-before': dragState.target === group.workspace && dragState.position === 'before',
+              'drop-after': dragState.target === group.workspace && dragState.position === 'after' }" role="button" tabindex="0"
+              :draggable="canReorderSubject(group.workspace)" :aria-label="workspaceLabel(group.workspace)"
+              @click="chooseWorkspace(group.workspace)" @keydown.enter.prevent="chooseWorkspace(group.workspace)"
+              @dragstart="onSubjectDragStart($event, group.workspace)" @dragend="clearDrag"
+              @dragover="onWorkspaceDragOver($event, group.workspace)" @dragleave="onWorkspaceDragLeave($event, group.workspace)" @drop="onWorkspaceDrop($event, group.workspace)">
               <button type="button" class="study-workspace-toggle" :aria-label="t('toggleWorkspace')"
                 :aria-expanded="!isGroupCollapsed(group.workspace)" @click.stop="toggleGroup(group.workspace)">
                 <DownOutlined v-if="!isGroupCollapsed(group.workspace)" /><RightOutlined v-else />
@@ -36,7 +41,11 @@
             </div>
             <div v-show="!isGroupCollapsed(group.workspace)" class="study-session-list">
               <button v-for="item in group.rows" :key="item.id" type="button" class="study-session"
-                :class="{ selected: item.id === state.selected?.id }" @click="selectConversation(item)">
+                :class="{ selected: item.id === state.selected?.id, dragging: dragState.conversation === item.id,
+                  'drop-session': dragState.target === item.id }" :draggable="item.state !== 'running'"
+                @click="selectConversation(item)"
+                @dragstart.stop="onConversationDragStart($event, item)" @dragend="clearDrag"
+                @dragover.prevent.stop="onConversationDragOver($event, item)" @drop.prevent.stop="onConversationDrop($event, item)">
                 <MessageOutlined /><span>{{ item.title || t('newChat') }}</span>
                 <i v-if="item.state === 'running'" class="study-running-dot" :aria-label="t('generating')" />
                 <MoreOutlined v-else class="study-more" @click.stop="beginEdit(item)" />
@@ -50,6 +59,7 @@
             <template #overlay><AMenu>
               <AMenuItem key="model" @click="state.modelOpen = true">{{ t('modelSettings') }}</AMenuItem>
               <AMenuItem key="profile" @click="openProfile">{{ t('configureProfile') }}</AMenuItem>
+              <AMenuItem key="skill" @click="useSubjectSkill">{{ t('subjectSkillEntry') }}</AMenuItem>
               <AMenuItem key="legacy" @click="emit('legacy-assistant')">{{ t('backLegacy') }}</AMenuItem>
             </AMenu></template>
           </ADropdown>
@@ -66,6 +76,7 @@
             <template v-else><h1>{{ workspaceLabel(state.workspace) }}</h1></template>
           </div>
           <div class="study-title-actions"><span v-if="state.model.model" class="study-model-label">{{ state.model.model }}</span>
+            <AButton v-if="copyableMessages.length" size="small" @click="copyConversation"><CopyOutlined />{{ t(copiedKey === 'conversation' ? 'copied' : copiedKey === 'failed' ? 'copyFailed' : 'copyConversation') }}</AButton>
             <AButton v-if="state.selected" size="small" @click="beginEdit(state.selected)"><EditOutlined />{{ t('rename') }}</AButton>
           </div>
         </header>
@@ -78,16 +89,23 @@
               <h2 class="study-welcome-title">{{ welcomeTitle }}</h2>
               <p class="study-welcome-subtitle">{{ t('welcomeBody') }}</p>
               <div v-if="suggestions.length" class="study-suggestions">
-                <button v-for="suggestion in suggestions" :key="suggestion.key" type="button" class="study-suggestion" @click="draft = suggestion.text">
+                <button v-for="suggestion in suggestions" :key="suggestion.key" type="button" class="study-suggestion" @click="draft = suggestion.text; draftOriginSeq = null">
                   <span>{{ suggestion.text }}</span><ArrowRightOutlined />
                 </button>
               </div>
+              <button v-if="state.capabilities.enabled" type="button" class="study-skill-entry" @click="useSubjectSkill"><RobotOutlined />{{ t('subjectSkillEntry') }}<span class="study-skill-token">/subject-manager</span></button>
               <p class="study-boundary"><SafetyCertificateOutlined />{{ t('catalogOnly') }}</p>
             </section>
             <template v-else>
               <template v-for="event in visibleEvents" :key="event.seq">
                 <article v-if="event.kind === 'message'" class="study-message" :class="`study-${event.payload.role}`">
-                  <div class="study-message-identity"><UserOutlined v-if="event.payload.role === 'user'" /><RobotOutlined v-else />{{ event.payload.role === 'user' ? userStore.nickName || t('you') : t('title') }}</div>
+                  <div class="study-message-head">
+                    <div class="study-message-identity"><UserOutlined v-if="event.payload.role === 'user'" /><RobotOutlined v-else />{{ event.payload.role === 'user' ? userStore.nickName || t('you') : t('title') }}</div>
+                    <div class="study-message-actions">
+                      <button type="button" class="study-message-action" :aria-label="t('copyMessage')" :title="t('copyMessage')" @click="copyMessage(event)"><CheckCircleOutlined v-if="copiedKey === `message:${event.seq}`" /><CopyOutlined v-else />{{ t(copiedKey === `message:${event.seq}` ? 'copied' : copiedKey === 'failed' ? 'copyFailed' : 'copy') }}</button>
+                      <button v-if="event.payload.role === 'user'" type="button" class="study-message-action" :disabled="state.selected?.state === 'running' || !state.capabilities.enabled" :aria-label="t('editResend')" :title="t('editResend')" @click="editMessage(event)"><EditOutlined />{{ t('editResend') }}</button>
+                    </div>
+                  </div>
                   <div class="study-message-text">{{ event.payload.text }}</div>
                 </article>
                 <div v-else-if="event.kind === 'progress'" class="study-progress" role="status" :data-code="event.payload.code">
@@ -103,8 +121,9 @@
           </div>
         </main>
         <footer class="study-composer">
+          <div v-if="draftOriginSeq" class="study-edit-note"><InfoCircleOutlined /><span>{{ t('editNotice') }}</span><button type="button" @click="draftOriginSeq = null">{{ t('cancel') }}</button></div>
           <div class="study-composer-box">
-            <ATextarea v-model:value="draft" :disabled="state.stopping || !state.capabilities.enabled" :maxlength="2000" :auto-size="{ minRows: 2, maxRows: 6 }"
+            <ATextarea ref="composerInput" v-model:value="draft" :disabled="state.stopping || !state.capabilities.enabled" :maxlength="2000" :auto-size="{ minRows: 2, maxRows: 6 }"
               :placeholder="t('placeholder')" :aria-label="t('placeholder')" @keydown="composerKey" />
             <div class="study-composer-footer">
               <span class="study-composer-workspace" :title="workspaceLabel(state.workspace)"><FolderOutlined />{{ workspaceLabel(state.workspace) }}</span>
@@ -173,7 +192,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { Alert as AAlert, Button as AButton, Checkbox as ACheckbox, Dropdown as ADropdown, Form as AForm, FormItem as AFormItem, Input as AInput, InputPassword as AInputPassword, Menu as AMenu, MenuItem as AMenuItem, Modal as AModal, Select as ASelect, Tag as ATag, Textarea as ATextarea } from 'ant-design-vue'
-import { ArrowRightOutlined, CheckCircleOutlined, DownOutlined, EditOutlined, FolderOutlined, InfoCircleOutlined, LoadingOutlined, MenuFoldOutlined, MenuUnfoldOutlined, MessageOutlined, MoreOutlined, PlusOutlined, RightOutlined, RobotOutlined, SafetyCertificateOutlined, SendOutlined, SettingOutlined, StopOutlined, UserOutlined } from '@ant-design/icons-vue'
+import { ArrowRightOutlined, CheckCircleOutlined, CopyOutlined, DownOutlined, EditOutlined, FolderOutlined, InfoCircleOutlined, LoadingOutlined, MenuFoldOutlined, MenuUnfoldOutlined, MessageOutlined, MoreOutlined, PlusOutlined, RightOutlined, RobotOutlined, SafetyCertificateOutlined, SendOutlined, SettingOutlined, StopOutlined, UserOutlined } from '@ant-design/icons-vue'
 import AssistantTheme from './AssistantTheme.vue'
 import { assistantDlcApi, assistantErrorCode } from '@/api/assistantDlc'
 import { createDlcSession, groupConversations, workspaceSuggestions } from '@/utils/assistant-dlc-session'
@@ -190,7 +209,12 @@ const collapsed = ref(false)
 const collapsedGroups = reactive({})
 const draft = ref('')
 const draftSending = ref(false)
+const draftOriginSeq = ref(null)
+const copiedKey = ref('')
+let copyTimer = null
+const dragState = reactive({ kind: '', subject: '', conversation: '', target: '', position: 'before' })
 const scrollArea = ref(null)
+const composerInput = ref(null)
 const modelDraft = reactive({ baseUrl: '', model: '', apiKey: '', remember: false })
 const profileDraft = reactive({ major: '', grade: '', subjects: [], goal: '', preferences: {} })
 const modelSaving = ref(false), profileSaving = ref(false)
@@ -207,6 +231,7 @@ const isGroupCollapsed = workspace => Boolean(collapsedGroups[workspace])
 const toggleGroup = workspace => { collapsedGroups[workspace] = !collapsedGroups[workspace] }
 const workspaceOptions = computed(() => [...new Set(['global', ...state.profile.subjects, ...state.conversations.map(item => item.workspace), editDraft.value?.workspace].filter(Boolean))].map(value => ({ value, label: workspaceLabel(value) })))
 const visibleEvents = computed(() => state.events.filter(event => event.payload))
+const copyableMessages = computed(() => visibleEvents.value.filter(event => event.kind === 'message' && typeof event.payload?.text === 'string' && event.payload.text.length > 0))
 const welcomeTitle = computed(() => state.workspace === 'global' ? t('welcomeTitle') : t('workspaceGreeting', { workspace: state.workspace }))
 const suggestions = computed(() => {
   const focused = state.workspace === 'global' ? workspaceSuggestions(state.profile).slice(0, 2) : [state.workspace]
@@ -235,6 +260,7 @@ watch(() => state.modelOpen, open => {
 }, { immediate: true })
 watch(() => [state.nextAfter, draft.value], async () => { await nextTick(); if (scrollArea.value && draft.value.length === 0) scrollArea.value.scrollTop = scrollArea.value.scrollHeight })
 watch(() => state.workspace, workspace => { if (workspace) collapsedGroups[workspace] = false })
+watch(() => state.selected?.id, () => { draftOriginSeq.value = null })
 watch(() => [userStore.id, userStore.token], ([id, token]) => {
   session.dispose()
   Object.assign(modelDraft, { baseUrl: '', model: '', apiKey: '', remember: false })
@@ -265,7 +291,7 @@ const submit = async () => {
   draftSending.value = true
   const text = draft.value
   draft.value = ''
-  try { await session.send(text) } catch { if (!draft.value) draft.value = text }
+  try { await session.send(text); draftOriginSeq.value = null } catch { if (!draft.value) draft.value = text }
   finally { draftSending.value = false }
 }
 const stop = () => session.stop().catch(error => { state.error = t('requestFailed'); state.errorCode = assistantErrorCode(error) })
@@ -284,6 +310,123 @@ const saveModel = async () => {
   try { await session.saveModel({ ...modelDraft, apiKey: modelDraft.apiKey.trim() }); modelDraft.apiKey = ''; if (!state.profile.major || !state.profile.grade || !state.profile.subjects.length) state.profileOpen = true }
   catch (error) { modelError.value = errorText(error) }
   finally { modelSaving.value = false }
+}
+const notifyCopied = (key, ok) => {
+  copiedKey.value = ok ? key : 'failed'
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => { copiedKey.value = ''; copyTimer = null }, 1800)
+}
+const writeClipboard = async text => {
+  if (globalThis.navigator?.clipboard?.writeText) {
+    await globalThis.navigator.clipboard.writeText(text)
+    return
+  }
+  const doc = globalThis.document
+  const area = doc?.createElement?.('textarea')
+  if (!area || !doc.body) throw new Error('clipboard unavailable')
+  area.value = text
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  doc.body.appendChild(area)
+  try {
+    area.select()
+    if (!doc.execCommand('copy')) throw new Error('copy failed')
+  } finally { area.remove() }
+}
+const copyMessage = async event => {
+  try { await writeClipboard(event.payload.text); notifyCopied(`message:${event.seq}`, true) }
+  catch { notifyCopied('failed', false) }
+}
+const formatConversation = () => copyableMessages.value.map(event => `${event.payload.role === 'user' ? (userStore.nickName || t('you')) : t('title')}\n${event.payload.text}`).join('\n\n')
+const copyConversation = async () => {
+  try { await writeClipboard(formatConversation()); notifyCopied('conversation', true) }
+  catch { notifyCopied('failed', false) }
+}
+const editMessage = event => {
+  if (event.payload.role !== 'user' || state.selected?.state === 'running') return
+  draft.value = event.payload.text
+  draftOriginSeq.value = event.seq
+  nextTick(() => composerInput.value?.focus?.())
+}
+const useSubjectSkill = () => {
+  draft.value = '/subject-manager '
+  draftOriginSeq.value = null
+  nextTick(() => composerInput.value?.focus?.())
+}
+const canReorderSubject = workspace => workspace !== 'global' && (state.profile.subjects || []).includes(workspace)
+const clearDrag = () => { dragState.kind = ''; dragState.subject = ''; dragState.conversation = ''; dragState.target = ''; dragState.position = 'before' }
+const onSubjectDragStart = (event, workspace) => {
+  if (!canReorderSubject(workspace)) { event.preventDefault?.(); return }
+  dragState.kind = 'subject'; dragState.subject = workspace; dragState.conversation = ''; dragState.target = ''
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-pezmax-subject', workspace)
+    event.dataTransfer.setData('text/plain', workspace)
+  }
+}
+const onConversationDragStart = (event, item) => {
+  if (item.state === 'running') { event.preventDefault?.(); return }
+  dragState.kind = 'conversation'; dragState.conversation = item.id; dragState.subject = ''; dragState.target = ''
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-pezmax-conversation', item.id)
+    event.dataTransfer.setData('text/plain', item.title || '')
+  }
+}
+const dragPosition = (event, target) => {
+  const rect = event.currentTarget?.getBoundingClientRect?.()
+  if (!rect) return 'before'
+  return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+}
+const onWorkspaceDragOver = (event, workspace) => {
+  if (dragState.kind === 'subject') {
+    if (!canReorderSubject(dragState.subject) || dragState.subject === workspace) return
+    dragState.target = workspace
+    dragState.position = dragPosition(event, workspace)
+  } else if (dragState.kind === 'conversation') {
+    dragState.target = workspace
+    dragState.position = 'before'
+  } else return
+  event.preventDefault?.()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+}
+const onWorkspaceDragLeave = (event, workspace) => {
+  const related = event.relatedTarget
+  if (!related || !event.currentTarget?.contains?.(related)) {
+    if (dragState.target === workspace) dragState.target = ''
+  }
+}
+const showActionError = error => {
+  state.error = subjectErrorText(error)
+  state.errorCode = assistantErrorCode(error)
+}
+const onWorkspaceDrop = async (event, workspace) => {
+  event.preventDefault?.()
+  const kind = dragState.kind
+  const subject = dragState.subject
+  const conversationID = dragState.conversation
+  const position = dragState.position
+  clearDrag()
+  try {
+    if (kind === 'subject' && subject && subject !== workspace && canReorderSubject(workspace))
+      await session.reorderSubject(subject, workspace, position)
+    else if (kind === 'conversation' && conversationID)
+      await session.moveConversation(conversationID, workspace)
+  } catch (error) { showActionError(error) }
+}
+const onConversationDragOver = (event, item) => {
+  if (dragState.kind !== 'conversation' || dragState.conversation === item.id) return
+  dragState.target = item.id
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+}
+const onConversationDrop = async (event, item) => {
+  event.preventDefault?.()
+  const kind = dragState.kind
+  const conversationID = dragState.conversation
+  clearDrag()
+  if (kind !== 'conversation' || !conversationID || conversationID === item.id) return
+  try { await session.moveConversation(conversationID, item.workspace || 'global') }
+  catch (error) { showActionError(error) }
 }
 const openCreateSubject = () => { Object.assign(subjectEditor, { open: true, mode: 'create', original: '', name: '', error: '' }) }
 const openRenameSubject = workspace => {
@@ -328,7 +471,7 @@ const archiveConversation = async () => {
 }
 watch(() => props.active, active => { if (active) session.poll() })
 onMounted(() => { if (props.active && props.enabled) void initializeSession() })
-onUnmounted(() => session.dispose())
+onUnmounted(() => { if (copyTimer) clearTimeout(copyTimer); session.dispose() })
 </script>
 <style scoped>
 .study-shell { --study-border: var(--ide-border, #e2e8f0); display: grid; grid-template-columns: 256px minmax(0, 1fr); width: 100%; min-width: 0; height: 100%; min-height: 0; flex: 1; overflow: hidden; background: var(--ide-editor-bg, #fff); color: var(--ide-text, #29323d); border: 1px solid var(--study-border); border-radius: 12px; }
@@ -347,6 +490,11 @@ onUnmounted(() => session.dispose())
 .study-workspace-row:hover { background: var(--ide-hover, #edf2f7); }
 .study-workspace-row.active { background: var(--ide-hover, #e8eff7); color: var(--ide-text-active, #172434); }
 .study-workspace-row:focus-visible { outline: 2px solid var(--ide-accent, #3b82d0); outline-offset: -2px; }
+.study-workspace-row[draggable="true"] { cursor: grab; }
+.study-workspace-row[draggable="true"]:active { cursor: grabbing; }
+.study-workspace-row.dragging, .study-session.dragging { opacity: .45; }
+.study-workspace-row.drop-before { box-shadow: inset 0 2px 0 var(--ide-accent, #3b82d0); background: var(--ide-hover, #edf2f7); }
+.study-workspace-row.drop-after { box-shadow: inset 0 -2px 0 var(--ide-accent, #3b82d0); background: var(--ide-hover, #edf2f7); }
 .study-workspace-toggle { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 21px; height: 24px; border: 0; border-radius: 5px; padding: 0; background: transparent; color: var(--ide-text-light, #8995a4); cursor: pointer; font-size: 10px; }
 .study-workspace-toggle:hover { background: rgba(80, 100, 125, .09); color: var(--ide-text, #354356); }
 .study-workspace-folder { flex: none; color: var(--ide-text-light, #7e8c9d); font-size: 14px; }
@@ -362,6 +510,9 @@ onUnmounted(() => session.dispose())
 .study-session > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .study-session:hover { background: var(--ide-hover, #edf2f7); color: var(--ide-text, #2b3847); }
 .study-session.selected { background: var(--ide-hover, #e8eff7); color: var(--ide-text-active, #172434); font-weight: 600; }
+.study-session[draggable="true"] { cursor: grab; }
+.study-session[draggable="true"]:active { cursor: grabbing; }
+.study-session.drop-session { outline: 2px dashed var(--ide-accent, #6aa0df); outline-offset: -2px; background: var(--ide-hover, #edf2f7); }
 .study-more { flex: none; font-size: 11px; opacity: .45; }
 .study-session:hover .study-more, .study-session.selected .study-more { opacity: .8; }
 .study-running-dot { flex: none; width: 6px; height: 6px; background: #3f9b65; border-radius: 50%; margin: 0 5px 0 2px; }
@@ -388,18 +539,31 @@ onUnmounted(() => session.dispose())
 .study-suggestion > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .study-suggestion > .anticon { flex: none; font-size: 10px; opacity: .5; }
 .study-suggestion:hover, .study-suggestion:focus-visible { border-color: var(--ide-accent, #6aa0df); color: var(--ide-text-active, #24364b); background: var(--ide-hover, #f5f9fe); outline: none; }
+.study-skill-entry { display: inline-flex; align-items: center; gap: 6px; margin-top: 14px; padding: 4px 9px; border: 1px dashed var(--study-border); border-radius: 7px; background: transparent; color: var(--ide-text-light, #788697); font-size: 11.5px; line-height: 1.55; cursor: pointer; }
+.study-skill-entry > .anticon { font-size: 12px; }
+.study-skill-token { padding-left: 5px; border-left: 1px solid var(--study-border); color: var(--ide-accent, #3b82d0); font: 11px Consolas, monospace; }
+.study-skill-entry:hover, .study-skill-entry:focus-visible { color: var(--ide-text-active, #24364b); border-color: var(--ide-accent, #6aa0df); outline: none; }
 .study-boundary { display: inline-flex; align-items: center; gap: 6px; margin: 22px 0 0; color: var(--ide-text-light, #8d99a7); font-size: 12px; line-height: 1.6; }
 .study-message { margin: 20px 0; }
-.study-message-identity { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; color: var(--ide-text-light, #7a8898); font-size: 12px; }
+.study-message-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 5px; }
+.study-message-identity { display: flex; align-items: center; gap: 7px; color: var(--ide-text-light, #7a8898); font-size: 12px; }
+.study-message-actions { display: flex; align-items: center; gap: 2px; opacity: .58; transition: opacity .15s ease; }
+.study-message:hover .study-message-actions, .study-message:focus-within .study-message-actions { opacity: 1; }
+.study-message-action { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--ide-text-light, #748393); font-size: 11.5px; line-height: 1.4; cursor: pointer; }
+.study-message-action > .anticon { font-size: 11.5px; }
+.study-message-action:hover, .study-message-action:focus-visible { background: var(--ide-hover, #edf2f7); color: var(--ide-text-active, #24364b); outline: none; }
+.study-message-action:disabled { opacity: .35; cursor: not-allowed; }
 .study-message-text { white-space: pre-wrap; word-break: break-word; line-height: 1.85; }
 .study-user .study-message-text { width: fit-content; max-width: 90%; margin-left: auto; padding: 10px 14px; background: var(--ide-user-bubble, #eef4fb); border-radius: 12px 12px 3px 12px; }
-.study-user .study-message-identity { justify-content: flex-end; }
 .study-progress { display: flex; align-items: center; gap: 7px; margin: 11px 0; color: var(--ide-text-light, #748191); font-size: 12px; }
 .study-progress.running { margin: 4px 0; }
 .study-turn-status { display: flex; align-items: center; gap: 6px; margin: 10px 0; padding-top: 10px; border-top: 1px dashed var(--study-border); color: #358453; font-size: 12px; }
 .study-turn-status.stopped { color: var(--ide-text-light, #77818c); }
 .study-turn-status.failed { color: #bd5e4b; }
 .study-composer { padding: 4px 28px 16px; }
+.study-edit-note { display: flex; align-items: center; gap: 7px; max-width: 820px; margin: 0 auto 8px; padding: 6px 10px; border: 1px solid #f1d9a0; border-radius: 8px; background: #fff8e8; color: #86601f; font-size: 12px; line-height: 1.5; }
+.study-edit-note > span { flex: 1; min-width: 0; }
+.study-edit-note > button { flex: none; padding: 0; border: 0; background: transparent; color: inherit; font-size: 12px; text-decoration: underline; cursor: pointer; }
 .study-composer-box { max-width: 820px; margin: 0 auto; padding: 11px 11px 8px 14px; border: 1px solid var(--study-border); border-radius: 16px; background: var(--ide-bg, #fff); box-shadow: 0 4px 18px rgba(34, 63, 92, .06); transition: border-color .15s ease, box-shadow .15s ease; }
 .study-composer-box:focus-within { border-color: var(--ide-accent, #8fb8e5); box-shadow: 0 5px 22px rgba(34, 84, 140, .1); }
 .study-composer-box :deep(textarea) { border: 0; box-shadow: none; background: transparent; resize: none; color: var(--ide-text, #2a3745); font-size: 14px; line-height: 1.65; padding: 0; }
