@@ -1,0 +1,52 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 420] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 226 >>
+stream
+0.90 0.94 1 rg 8 8 304 404 re f
+0.10 0.25 0.65 rg 18 330 284 72 re f
+0.15 0.15 0.20 RG 3 w 30 60 m 285 290 l S
+BT /F1 22 Tf 1 1 1 rg 34 368 Td (INK PAGE ONE) Tj ET
+BT /F1 13 Tf 0.1 0.1 0.1 rg 34 35 Td (320 x 420 points) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] /Rotate 90 /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 230 >>
+stream
+0.95 0.98 0.91 rg 8 8 284 344 re f
+0.10 0.48 0.28 rg 18 268 264 66 re f
+0.75 0.18 0.12 RG 4 w 32 62 m 265 230 l S
+BT /F1 20 Tf 1 1 1 rg 34 298 Td (PAGE TWO) Tj ET
+BT /F1 12 Tf 0.1 0.1 0.1 rg 34 35 Td (300 x 360 / Rotate 90) Tj ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000127 00000 n 
+0000000197 00000 n 
+0000000323 00000 n 
+0000000599 00000 n 
+0000000736 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1016
+%%EOF

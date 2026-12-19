@@ -51,6 +51,46 @@ func (c *schemaSQLConnection) Query(query string, args ...interface{}) ([]map[st
 	return result, rows.Err()
 }
 
+func (c *schemaSQLConnection) BeginTx() *sql.Tx {
+	tx, err := c.database.Begin()
+	if err != nil {
+		return nil
+	}
+	return tx
+}
+
+func (c *schemaSQLConnection) QueryWithTx(tx *sql.Tx, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	result := []map[string]interface{}{}
+	for rows.Next() {
+		values, targets := make([]interface{}, len(columns)), make([]interface{}, len(columns))
+		for index := range values {
+			targets[index] = &values[index]
+		}
+		if err := rows.Scan(targets...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]interface{}, len(columns))
+		for index, column := range columns {
+			row[column] = values[index]
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+func (c *schemaSQLConnection) ExecWithTx(tx *sql.Tx, query string, args ...interface{}) (sql.Result, error) {
+	return tx.Exec(query, args...)
+}
+
 // 双键表上 A、B 各自收藏同一书签后，取消 A 只删 A 的关联；
 // 重复取消与未关联删除按 ErrNotFound 处理。
 func TestBookmarkFavoritesSQLitePreservesOtherUsers(t *testing.T) {

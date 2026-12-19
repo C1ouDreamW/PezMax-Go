@@ -90,8 +90,9 @@ export async function loadPdfText(source, { signal, getDocument, fetcher = fetch
         }
         signal?.throwIfAborted()
         if (!getDocument) {
-            const pdfjs = await import('pdfjs-dist/build/pdf.mjs')
-            const { default: workerUrl } = await import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+            // 与手写笔记一致，用同版本 legacy 包覆盖 Electron 的缺失 Map 提案方法。
+            const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+            const { default: workerUrl } = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
             pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
             getDocument = pdfjs.getDocument
         }

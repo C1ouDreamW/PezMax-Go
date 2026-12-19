@@ -169,6 +169,8 @@ service.interceptors.request.use(config => {
 
 // 响应拦截器
 service.interceptors.response.use(res => {
+    // 条件读取需要拿 ETag/304 响应头；只有显式请求才返回原始 axios 响应。
+    if (res.config.returnRawResponse) return Promise.resolve(res)
     // 二进制数据则直接返回
     if (res.config.responseType === 'blob' || res.config.responseType === 'arraybuffer') {
       return res.data

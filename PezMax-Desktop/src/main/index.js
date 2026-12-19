@@ -527,7 +527,7 @@ app.whenReady().then(() => {
   })
 
   // 本地文件预览：读取拖入的 PDF/EPUB 文件内容（仅白名单扩展名）
-  ipcMain.handle('read-file-buffer', async (event, filePath) => {
+  ipcMain.handle('read-file-buffer', async (event, filePath, maxBytes) => {
     try {
       if (!filePath || typeof filePath !== 'string') {
         return { success: false, message: '文件路径无效' }
@@ -536,8 +536,15 @@ app.whenReady().then(() => {
       if (!['pdf', 'epub'].includes(ext)) {
         return { success: false, message: '仅支持 PDF / EPUB 文件本地预览' }
       }
+      if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)) {
+        return { success: false, message: '文件大小限制无效' }
+      }
       if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
         return { success: false, message: '文件不存在或不可读' }
+      }
+      // 笔迹调用方可限制大文件内存占用；旧的两参数预览调用保持原行为。
+      if (maxBytes !== undefined && fs.statSync(filePath).size > maxBytes) {
+        return { success: false, message: '文档超过指定大小限制，暂不支持手写笔记' }
       }
       const buffer = await fs.promises.readFile(filePath)
       return { success: true, buffer, ext }

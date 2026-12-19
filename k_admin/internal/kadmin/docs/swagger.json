@@ -4062,6 +4062,352 @@
                 }
             }
         },
+        "/datum/ink/document": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "读取一份文档的全部笔记页",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "file（平台试卷文件）或 local（本地文件）",
+                        "name": "docKind",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "file 为文件 ID:实际 PDF 的 SHA-256；local 为内容 SHA-256（64 位十六进制）",
+                        "name": "docKey",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "422": {
+                        "description": "整份文档超过 16MB 的读取保护",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "并发读取保护，稍后重试",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "删除一份文档的全部笔记（幂等）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "file 或 local",
+                        "name": "docKind",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "文档标识，格式同 GET",
+                        "name": "docKey",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{deletedPages}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/datum/ink/index": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "返回每页 pageNo/revision/size/strokeCount/updateTime；客户端按需再读 /datum/ink/page。",
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "读取一份文档的笔记页索引（不含正文）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "file 或 local",
+                        "name": "docKind",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "文档标识，格式同 GET /document",
+                        "name": "docKey",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{docKind,docKey,pageCount,totalBytes,pages[{pageNo,revision,size,strokeCount,updateTime}]}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/datum/ink/list": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "页码",
+                        "name": "pageNum",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "每页条数（≤100）",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerTableDataResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/datum/ink/page": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "成功响应带 ETag 与 Cache-Control: private, no-store；If-None-Match 命中回 304（无正文）。revision 参数必须等于当前版本，否则回 410。",
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "按页读取版本化笔记正文（支持 ETag 条件读取）",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "file 或 local",
+                        "name": "docKind",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "文档标识",
+                        "name": "docKey",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "页码；page 为兼容别名",
+                        "name": "pageNo",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "请求的当前版本，不符回 410",
+                        "name": "revision",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{pageNo,revision,size,content,strokeCount,updateTime}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "304": {
+                        "description": "If-None-Match 命中，无正文",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "批注页不存在",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "410": {
+                        "description": "请求的版本已被覆盖，请读取最新版本",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "content 为带版本号的 JSON 对象（v:1；笔画等内部格式不再由服务端强制校验）；单页 ≤2MiB，单文档累计 ≤16MiB；\n文档累计限额在事务内按用户/文档加锁后检查；版本不符返回 409，data 携带服务端当前页，客户端合并后重试。",
+                "tags": [
+                    "桌面端手写笔记"
+                ],
+                "summary": "条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）",
+                "parameters": [
+                    {
+                        "description": "docKind/docKey/docTitle/pageNo/baseRevision/content",
+                        "name": "payload",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.datumInkSaveRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "{pageNo,revision,strokeCount,updateTime}",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "版本冲突，data 为服务端当前页",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    },
+                    "422": {
+                        "description": "单页或单文档累计超过大小限制",
+                        "schema": {
+                            "$ref": "#/definitions/kadmin.SwaggerErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/datum/notification": {
             "put": {
                 "security": [
@@ -12307,6 +12653,29 @@
                 },
                 "userName": {
                     "type": "string"
+                }
+            }
+        },
+        "kadmin.datumInkSaveRequest": {
+            "type": "object",
+            "properties": {
+                "baseRevision": {
+                    "type": "integer"
+                },
+                "content": {
+                    "type": "object"
+                },
+                "docKey": {
+                    "type": "string"
+                },
+                "docKind": {
+                    "type": "string"
+                },
+                "docTitle": {
+                    "type": "string"
+                },
+                "pageNo": {
+                    "type": "integer"
                 }
             }
         },

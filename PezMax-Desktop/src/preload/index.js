@@ -80,7 +80,7 @@ if (process.contextIsolated) {
         mark: (userId, notifyIds) => ipcRenderer.invoke('notice-read:mark', { userId, notifyIds })
       },
       // 本地文件预览：拖入窗口的 PDF/EPUB
-      readFileBuffer: (filePath) => ipcRenderer.invoke('read-file-buffer', filePath),
+      readFileBuffer: (filePath, options) => ipcRenderer.invoke('read-file-buffer', filePath, options?.maxBytes),
       getPathForFile: (file) => webUtils.getPathForFile(file)
     })
   } catch (error) {

@@ -7,6 +7,7 @@ import * as Vue from 'vue'
 import * as VueRouter from 'vue-router'
 import { sortFileTree } from '../src/renderer/utils/fileTreeSort.mjs'
 import { searchFileTree } from '../src/renderer/utils/file-tree-search.mjs'
+import * as inkLifecycle from '../src/renderer/utils/ink/ink-lifecycle.mjs'
 
 // Use the real SFCs, router and Vue lifecycle with a DOM-free renderer. Child
 // views and backend/Electron APIs are isolated so this runs without a login.
@@ -186,6 +187,7 @@ async function createWorkspace({ treeResponses = [], initialTreeCache, realTreeU
         '@/utils/url': { normalizeFileUrl: (url) => url },
         '@/utils/avatar': { normalizeAvatar: (avatar) => avatar },
         '@/utils/pagination': { fetchAllPages: (api) => api() },
+        '@/utils/ink/ink-lifecycle.mjs': inkLifecycle,
         '@/utils/request': { handleSessionExpired: async () => {} },
         '@/utils/ideAppearance': {
             applyIdeAppearanceFromSettings: async () => {},

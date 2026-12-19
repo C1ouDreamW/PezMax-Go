@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>PezMax Ink UI Smoke</title>
+        <style>
+            html,
+            body,
+            #app {
+                width: 100%;
+                height: 100%;
+                margin: 0;
+                overflow: hidden;
+            }
+            body {
+                --ide-border: #d7dce3;
+                --ide-text: #1f2937;
+                --ide-text-light: #667085;
+                --ide-accent: #2563eb;
+                --ide-accent-rgb: 37, 99, 235;
+            }
+            #unmounted-proof {
+                display: grid;
+                place-items: center;
+                height: 100%;
+                color: #475467;
+                font: 14px sans-serif;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="app"></div>
+        <script type="module" src="/smoke-main.mjs"></script>
+    </body>
+</html>

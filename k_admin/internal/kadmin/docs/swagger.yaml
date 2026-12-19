@@ -268,6 +268,21 @@ definitions:
       userName:
         type: string
     type: object
+  kadmin.datumInkSaveRequest:
+    properties:
+      baseRevision:
+        type: integer
+      content:
+        type: object
+      docKey:
+        type: string
+      docKind:
+        type: string
+      docTitle:
+        type: string
+      pageNo:
+        type: integer
+    type: object
   kadmin.datumLoginRequest:
     properties:
       code:
@@ -3239,6 +3254,230 @@ paths:
       summary: 试卷文件树（匿名，哈希缓存协议）
       tags:
       - 桌面端文件
+  /datum/ink/document:
+    delete:
+      parameters:
+      - description: file 或 local
+        in: query
+        name: docKind
+        required: true
+        type: string
+      - description: 文档标识，格式同 GET
+        in: query
+        name: docKey
+        required: true
+        type: string
+      responses:
+        "200":
+          description: '{deletedPages}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 删除一份文档的全部笔记（幂等）
+      tags:
+      - 桌面端手写笔记
+    get:
+      parameters:
+      - description: file（平台试卷文件）或 local（本地文件）
+        in: query
+        name: docKind
+        required: true
+        type: string
+      - description: file 为文件 ID:实际 PDF 的 SHA-256；local 为内容 SHA-256（64 位十六进制）
+        in: query
+        name: docKey
+        required: true
+        type: string
+      responses:
+        "200":
+          description: '{docKind,docKey,pages[{pageNo,revision,content,strokeCount,updateTime}]}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "422":
+          description: 整份文档超过 16MB 的读取保护
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "503":
+          description: 并发读取保护，稍后重试
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 读取一份文档的全部笔记页
+      tags:
+      - 桌面端手写笔记
+  /datum/ink/index:
+    get:
+      description: 返回每页 pageNo/revision/size/strokeCount/updateTime；客户端按需再读 /datum/ink/page。
+      parameters:
+      - description: file 或 local
+        in: query
+        name: docKind
+        required: true
+        type: string
+      - description: 文档标识，格式同 GET /document
+        in: query
+        name: docKey
+        required: true
+        type: string
+      responses:
+        "200":
+          description: '{docKind,docKey,pageCount,totalBytes,pages[{pageNo,revision,size,strokeCount,updateTime}]}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 读取一份文档的笔记页索引（不含正文）
+      tags:
+      - 桌面端手写笔记
+  /datum/ink/list:
+    get:
+      parameters:
+      - description: 页码
+        in: query
+        name: pageNum
+        type: integer
+      - description: 每页条数（≤100）
+        in: query
+        name: pageSize
+        type: integer
+      responses:
+        "200":
+          description: rows[].docKind/docKey/docTitle/pageCount/strokeCount/updateTime
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerTableDataResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 我的手写笔记文档列表（按最近更新倒序，不含已清空的文档）
+      tags:
+      - 桌面端手写笔记
+  /datum/ink/page:
+    get:
+      description: '成功响应带 ETag 与 Cache-Control: private, no-store；If-None-Match 命中回
+        304（无正文）。revision 参数必须等于当前版本，否则回 410。'
+      parameters:
+      - description: file 或 local
+        in: query
+        name: docKind
+        required: true
+        type: string
+      - description: 文档标识
+        in: query
+        name: docKey
+        required: true
+        type: string
+      - description: 页码；page 为兼容别名
+        in: query
+        name: pageNo
+        type: integer
+      - description: 请求的当前版本，不符回 410
+        in: query
+        name: revision
+        type: integer
+      responses:
+        "200":
+          description: '{pageNo,revision,size,content,strokeCount,updateTime}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "304":
+          description: If-None-Match 命中，无正文
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "404":
+          description: 批注页不存在
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "410":
+          description: 请求的版本已被覆盖，请读取最新版本
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 按页读取版本化笔记正文（支持 ETag 条件读取）
+      tags:
+      - 桌面端手写笔记
+    put:
+      description: |-
+        content 为带版本号的 JSON 对象（v:1；笔画等内部格式不再由服务端强制校验）；单页 ≤2MiB，单文档累计 ≤16MiB；
+        文档累计限额在事务内按用户/文档加锁后检查；版本不符返回 409，data 携带服务端当前页，客户端合并后重试。
+      parameters:
+      - description: docKind/docKey/docTitle/pageNo/baseRevision/content
+        in: body
+        name: payload
+        required: true
+        schema:
+          $ref: '#/definitions/kadmin.datumInkSaveRequest'
+      responses:
+        "200":
+          description: '{pageNo,revision,strokeCount,updateTime}'
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "409":
+          description: 版本冲突，data 为服务端当前页
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+        "422":
+          description: 单页或单文档累计超过大小限制
+          schema:
+            $ref: '#/definitions/kadmin.SwaggerErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: 条件保存一页笔记（baseRevision 与库内版本一致才写入，新页传 0）
+      tags:
+      - 桌面端手写笔记
   /datum/notification:
     post:
       parameters:

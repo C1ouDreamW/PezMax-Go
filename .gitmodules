@@ -1,0 +1,3 @@
+[submodule "PezMax-Desktop/vendor/Strial"]
+	path = PezMax-Desktop/vendor/Strial
+	url = https://github.com/GuitaristRin/Strial.git

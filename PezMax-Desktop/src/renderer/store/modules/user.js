@@ -5,6 +5,7 @@ import { getToken, setToken, removeToken } from '@/utils/auth'
 import { removeStorageItem } from '@/utils/clientStorage'
 import { normalizeAvatar } from '@/utils/avatar'
 import defAva from '@/assets/images/default_avatar.jpg'
+import { confirmInkNavigation } from '@/utils/ink/ink-lifecycle.mjs'
 
 const useUserStore = defineStore(
   'user',
@@ -99,7 +100,9 @@ const useUserStore = defineStore(
         })
       },
       // 退出系统
-      logOut() {
+      async logOut() {
+        // 主动登出先给当前笔迹一次同步机会；用户明确取消时不清登录态。
+        if (!await confirmInkNavigation()) return false
         return new Promise((resolve) => {
           // 服务端吊销失败（如 token 已过期返回 401）不阻断本地清理：
           // 过期会话在服务端本已失效，本地必须无条件清干净，
@@ -112,7 +115,7 @@ const useUserStore = defineStore(
             // 清除密码缓存，保留账号
             removeStorageItem('password')
             removeStorageItem('rememberMe')
-            resolve()
+            resolve(true)
           })
         })
       }
