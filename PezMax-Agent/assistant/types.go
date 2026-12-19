@@ -118,6 +118,34 @@ type ModelSettingsUpdate struct {
 	Grade       string `json:"grade,omitempty"`
 }
 
+// WorkerModel is an internal DSH/model snapshot. Its key can never be
+// serialized into an API response or a tool argument.
+type WorkerModel struct {
+	BaseURL string `json:"baseUrl"`
+	Model   string `json:"model"`
+	APIKey  string `json:"-"`
+}
+
+// Keep the public subject-management contract identical while the service is
+// moved behind PezMax-Agent. Unknown action keys remain rejected by the HTTP
+// layer; action-specific validation stays in the owning store package.
+type SubjectManageRequest struct {
+	Action         string `json:"action"`
+	Name           string `json:"name,omitempty"`
+	NewName        string `json:"newName,omitempty"`
+	Target         string `json:"target,omitempty"`
+	Position       string `json:"position,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
+}
+
+type SubjectManageResponse struct {
+	Profile            Profile        `json:"profile"`
+	Workspace          string         `json:"workspace"`
+	Conversations      []Conversation `json:"conversations"`
+	Changed            string         `json:"changed"`
+	MovedConversations int64          `json:"movedConversations"`
+}
+
 type Clock func() time.Time
 
 func defaultClock() Clock { return time.Now }
