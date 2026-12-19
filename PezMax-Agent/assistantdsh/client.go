@@ -138,7 +138,7 @@ func Start(config Config) (*Runtime, error) {
 		return nil, fmt.Errorf("start DSH: %w", err)
 	}
 	go runtime.read(stdout)
-	go io.Copy(io.Discard, stderr) // Never expose arbitrary provider diagnostics.
+	go reportDiagnostics(stderr) // Emit only configured classification codes.
 	go func() { runtime.exitErr = runtime.cmd.Wait(); close(runtime.done) }()
 	return runtime, nil
 }
@@ -210,6 +210,7 @@ func (r *Runtime) read(output io.Reader) {
 			if waiter, ok := r.pending.LoadAndDelete(*frame.ID); ok {
 				result := rpcResult{result: frame.Result}
 				if frame.Error != nil {
+					reportRPCCode(frame.Error.Code)
 					result.err = errors.New("DSH request rejected")
 				}
 				waiter.(chan rpcResult) <- result
