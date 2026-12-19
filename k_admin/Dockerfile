@@ -15,6 +15,8 @@
 FROM golang:latest
 MAINTAINER josingcjx
 COPY . /home/goadmin
+# 学习助手 DLC 默认关闭；镜像不预装 Node/DSH CLI/学习 bundle，也不把包安装输出当作可用运行时。
+ENV KADMIN_ASSISTANT_ENABLED=false
 ENV GOPATH=$GOPATH:/home/goadmin/ GOPROXY=https://mirrors.aliyun.com/goproxy,https://goproxy.cn,direct
 RUN apt-get update --fix-missing && \
     apt-get install -y zip vim postgresql mysql-common default-mysql-server && \

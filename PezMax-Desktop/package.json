@@ -13,6 +13,7 @@
         "dev": "set VITE_AUTH_ENTRY_MODE=client&& electron-vite dev --watch",
         "dev:client": "set VITE_AUTH_ENTRY_MODE=client&& electron-vite dev --watch",
         "dev:admin": "set VITE_AUTH_ENTRY_MODE=admin&& electron-vite dev --watch",
+        "assistant:dev": "node scripts/assistant-dev.mjs dev",
         "build": "electron-vite build",
         "clean": "powershell -Command \"if (Test-Path out) { Remove-Item -Recurse -Force out }; if (Test-Path dist) { Remove-Item -Recurse -Force dist }\"",
         "build:client": "npm run clean && set VITE_AUTH_ENTRY_MODE=client&& electron-vite build",
