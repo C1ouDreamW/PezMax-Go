@@ -144,6 +144,73 @@ function pushError(report, code, message) {
     report.errors.push({ code, message })
 }
 
+function isLoopbackHostname(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '')
+    if (host === 'localhost' || host.endsWith('.localhost')) return true
+    if (host === '::1') return true
+    const parts = host.split('.')
+    return (
+        parts.length === 4 &&
+        parts[0] === '127' &&
+        parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+    )
+}
+
+function checkAssistantApiUrl(report, value) {
+    const raw = String(value ?? '').trim()
+    if (!raw) return
+    const reject = message => pushError(report, 'front-assistant-url', `VITE_ASSISTANT_API_URL ${message}`)
+    if (raw.length > 2048) {
+        reject('must be at most 2048 characters')
+        return
+    }
+    if (/[\u0000-\u001f\u007f\s\\]/.test(raw)) {
+        reject('must not contain whitespace, control characters or backslashes')
+        return
+    }
+    if (raw.startsWith('/')) {
+        if (
+            raw.startsWith('//') ||
+            raw.split('/').some(segment => segment === '.' || segment === '..') ||
+            /[?#]/.test(raw)
+        ) {
+            reject('relative paths must stay on this site without dot segments, query or hash')
+            return
+        }
+        try {
+            const parsed = new URL(raw, 'https://assistant.invalid')
+            if (
+                parsed.origin !== 'https://assistant.invalid' ||
+                parsed.username ||
+                parsed.password ||
+                parsed.search ||
+                parsed.hash
+            ) {
+                reject('relative paths must stay on this site without credentials, query or hash')
+            }
+        } catch {
+            reject('is not a valid site-relative path')
+        }
+        return
+    }
+    let parsed
+    try {
+        parsed = new URL(raw)
+    } catch {
+        reject('must be a site-relative path or an absolute URL')
+        return
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+        reject('must not embed credentials, query or hash')
+        return
+    }
+    if (parsed.protocol === 'https:') return
+    // The development env file is the explicit dev exception; only loopback
+    // HTTP fixtures are accepted, never an external plaintext endpoint.
+    if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) return
+    reject('must use HTTPS (loopback HTTP is allowed only for local dev fixtures)')
+}
+
 function checkMasterKey(report, env) {
     const canonical = String(env[MASTER_KEY_ENV] ?? '').trim()
     const legacy = String(env[LEGACY_MASTER_KEY_ENV] ?? '').trim()
@@ -546,6 +613,7 @@ export function validateDesktopDevelopment(options = {}) {
             )
         }
     }
+    checkAssistantApiUrl(report, vars.VITE_ASSISTANT_API_URL)
     if (!vars.VITE_APP_TARGET_URL && !vars.VITE_APP_BASE_API) {
         pushWarning(
             report,
