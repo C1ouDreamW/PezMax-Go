@@ -36,3 +36,12 @@ func TestRPCLabelAndCodeNeverIncludeProviderBodies(t *testing.T) {
 		t.Fatalf("unexpected RPC diagnostic: %s", output.String())
 	}
 }
+
+func TestMissingArtifactOnlyDisclosesPublicPackageIdentifier(t *testing.T) {
+	if got := diagnosticClass("Cannot find module '@deepseek-ai/dsh-example' with private-request-details"); got != "missing_@deepseek-ai/dsh-example" {
+		t.Fatalf("public package identifier should be retained without surrounding text: %s", got)
+	}
+	if got := diagnosticClass("Cannot find module '/private/owner/better_sqlite3.node'"); got != "sqlite_native_artifact_missing" {
+		t.Fatalf("native SQLite class must not include a private path: %s", got)
+	}
+}

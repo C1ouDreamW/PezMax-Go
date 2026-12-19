@@ -11,6 +11,7 @@ import (
 // Diagnostic stderr is untrusted provider text. Only fixed labels and numeric
 // RPC codes may escape this boundary; raw stdout/stderr is never persisted.
 var diagnosticHTTPCode = regexp.MustCompile(`\b(401|403|404|408|409|413|415|429|500|502|503|504)\b`)
+var publicPackageSpecifier = regexp.MustCompile(`@(?:deepseek-ai|pezmax)/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}`)
 
 func reportDiagnostics(source io.Reader) {
 	scanner := bufio.NewScanner(source)
@@ -29,6 +30,17 @@ func diagnosticClass(line string) string {
 	}
 	if match := diagnosticHTTPCode.FindStringSubmatch(lower); len(match) == 2 {
 		return "http_" + match[1]
+	}
+	if strings.Contains(lower, "node:sqlite") {
+		return "builtin_sqlite_missing"
+	}
+	if strings.Contains(lower, "sqlite") && strings.Contains(lower, ".node") {
+		return "sqlite_native_artifact_missing"
+	}
+	if strings.Contains(lower, "cannot find module") || strings.Contains(lower, "enoent") {
+		if name := publicPackageSpecifier.FindString(line); name != "" {
+			return "missing_" + name
+		}
 	}
 	if strings.Contains(lower, "unauthorized") || strings.Contains(lower, "invalid api key") || strings.Contains(lower, "invalid_api_key") {
 		return "provider_auth_rejected"
