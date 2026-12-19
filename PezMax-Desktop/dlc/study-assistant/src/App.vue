@@ -57,18 +57,14 @@
         </div>
       </header>
 
-      <Transition name="banner">
-        <div v-if="error || syncError" class="alert" role="alert">
-          <div class="alert-text"><span class="alert-icon">!</span><span>{{ error || syncError }}</span></div>
-          <div class="alert-actions">
-            <button v-if="errorRetry" @click="retryLast">重试</button>
-            <button class="ghost" @click="clearAlert">关闭</button>
-          </div>
+      <div v-if="error || syncError" class="alert" role="alert">
+        <div class="alert-text"><span class="alert-icon">!</span><span>{{ error || syncError }}</span></div>
+        <div class="alert-actions">
+          <button v-if="errorRetry" @click="retryLast">重试</button>
+          <button class="ghost" @click="clearAlert">关闭</button>
         </div>
-      </Transition>
-      <Transition name="banner">
-        <div v-if="notice" class="notice" role="status"><span>{{ notice }}</span><button class="ghost" @click="notice = ''">知道了</button></div>
-      </Transition>
+      </div>
+      <div v-if="notice" class="notice" role="status"><span>{{ notice }}</span><button class="ghost" @click="notice = ''">知道了</button></div>
 
       <section ref="messagesEl" class="messages" aria-live="polite">
         <div v-if="bootLoading" class="boot-skeleton" aria-label="正在加载 Librarian">
@@ -103,50 +99,58 @@
           </div>
         </div>
 
-        <TransitionGroup v-else name="message" tag="div" class="message-flow">
+        <div v-else class="message-flow">
           <article v-for="message in current.messages" :key="message.id" :class="['message', message.role]">
-            <div class="bubble" :class="{ editing: editingMessageId === message.id }">
-              <div class="message-meta">{{ message.role === 'user' ? '你' : 'Librarian' }}<span v-if="message.turnId === activeTurn?.id"> · 当前回合</span></div>
-              <template v-if="message.role === 'user'">
-                <div v-if="editingMessageId === message.id" class="edit-box">
-                  <textarea ref="editInputEl" v-model="editDraft" :disabled="messageActionBusy" rows="3" maxlength="2000" aria-label="修改消息" @keydown.esc.prevent="cancelEdit"></textarea>
-                  <div class="edit-actions">
-                    <button :disabled="messageActionBusy" @click="cancelEdit">取消</button>
-                    <button class="primary" :disabled="messageActionBusy || !editDraft.trim()" @click="submitEdit(message)">{{ messageActionBusy ? '发送中…' : '修改并重发' }}</button>
-                  </div>
-                </div>
-                <p v-else class="plain-text">{{ message.text }}</p>
-              </template>
-              <div v-else class="message-text markdown-body" @click="handleMarkdownClick($event)"><div v-html="renderMarkdown(message.text)"></div></div>
-              <div v-if="message.sources?.length" class="sources">
-                <div class="sources-title"><span>Sources</span><small>{{ message.sources.length }} 个来源</small></div>
-                <template v-for="(source, sIndex) in message.sources" :key="source.id">
-                  <a v-if="source.kind === 'web' && source.href" :href="source.href" class="source-row link" @click.prevent="openSource(source, message.turnId)"><span class="source-num">{{ sIndex + 1 }}</span><span>{{ source.title }}</span><small>网页 ↗</small></a>
-                  <button v-else class="source-row" :class="{ disabled: source.kind !== 'knowledge' && !sourceNode(message.turnId, source) }" @click="source.kind === 'knowledge' ? openLocalEvidence(source, message.turnId) : openSource(source, message.turnId)">
-                    <span class="source-num">{{ sIndex + 1 }}</span><span>{{ source.title }}</span><small>{{ source.kind === 'knowledge' ? '本机资料' + (source.location != null ? ' · 第 ' + source.location + ' 段' : '') : sourceNode(message.turnId, source) ? '平台资料 ↗' : '仅本机当轮可打开' }}</small>
-                  </button>
+            <div class="message-stack">
+              <div class="bubble" :class="{ editing: editingMessageId === message.id }">
+                <template v-if="message.role === 'user'">
+                  <textarea v-if="editingMessageId === message.id" ref="editInputEl" v-model="editDraft" class="edit-textarea" :disabled="messageActionBusy" rows="3" maxlength="2000" aria-label="修改消息" @keydown="handleEditKey($event, message)"></textarea>
+                  <p v-else class="plain-text">{{ message.text }}</p>
                 </template>
+                <div v-else class="message-text markdown-body" @click="handleMarkdownClick($event)"><div v-html="renderMarkdown(message.text)"></div></div>
+                <div v-if="message.sources?.length" class="sources">
+                  <div class="sources-title"><span>Sources</span><small>{{ message.sources.length }} 个来源</small></div>
+                  <template v-for="(source, sIndex) in message.sources" :key="source.id">
+                    <a v-if="source.kind === 'web' && source.href" :href="source.href" class="source-row link" @click.prevent="openSource(source, message.turnId)"><span class="source-num">{{ sIndex + 1 }}</span><span>{{ source.title }}</span><small>网页 ↗</small></a>
+                    <button v-else class="source-row" :class="{ disabled: source.kind !== 'knowledge' && !sourceNode(message.turnId, source) }" @click="source.kind === 'knowledge' ? openLocalEvidence(source, message.turnId) : openSource(source, message.turnId)">
+                      <span class="source-num">{{ sIndex + 1 }}</span><span>{{ source.title }}</span><small>{{ source.kind === 'knowledge' ? '本机资料' + (source.location != null ? ' · 第 ' + source.location + ' 段' : '') : sourceNode(message.turnId, source) ? '平台资料 ↗' : '仅本机当轮可打开' }}</small>
+                    </button>
+                  </template>
+                </div>
               </div>
-              <div v-if="editingMessageId !== message.id" class="message-actions">
-                <button type="button" @click="copyMessage(message)">{{ copiedId === message.id ? '已复制' : '复制' }}</button>
-                <button v-if="message.role === 'assistant'" type="button" :disabled="!canRewriteMessage(message)" title="重新生成本轮回答" @click="rewriteAssistant(message)">重写</button>
-                <button v-else type="button" :disabled="!canEditMessage()" title="修改并重新发送这条要求" @click="startEdit(message)">修改重发</button>
+
+              <div v-if="editingMessageId === message.id" class="edit-actions">
+                <button type="button" :disabled="messageActionBusy" @click="cancelEdit">取消</button>
+                <button type="button" class="edit-send" :disabled="messageActionBusy || !editDraft.trim()" @click="submitEdit(message)">{{ messageActionBusy ? '发送中…' : '发送' }}</button>
+              </div>
+
+              <div v-if="editingMessageId !== message.id" class="message-actions" :class="message.role">
+                <button type="button" class="message-action" :class="{ copied: copiedId === message.id }" :title="copiedId === message.id ? '已复制' : '复制'" :aria-label="copiedId === message.id ? '已复制' : '复制'" @click="copyMessage(message)">
+                  <svg v-if="copiedId === message.id" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 7"/></svg>
+                  <svg v-else viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2.2"/><path d="M5.5 15.5V6.7a2.2 2.2 0 0 1 2.2-2.2h8.8"/></svg>
+                </button>
+                <button v-if="message.role === 'assistant'" type="button" class="message-action" :disabled="!canRewriteMessage(message)" title="重新生成本轮回答" aria-label="重新生成本轮回答" @click="rewriteAssistant(message)">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.35-5.65"/><path d="M20 4.5v5h-5"/></svg>
+                </button>
+                <button v-else type="button" class="message-action" :disabled="!canEditMessage()" title="修改这条消息" aria-label="修改这条消息" @click="startEdit(message)">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4.2L19 9.2a2.25 2.25 0 0 0-3.2-3.2L5 16.8V20z"/><path d="M14.5 7.3l3.2 3.2"/></svg>
+                </button>
               </div>
             </div>
           </article>
           <article v-if="streamingText" key="__streaming__" class="message assistant streaming">
-            <div class="bubble">
-              <div class="message-meta">Librarian <span class="live-label"><i></i>正在生成</span></div>
-              <div class="message-text markdown-body" v-html="renderMarkdown(streamingText)"></div><span class="stream-cursor" aria-hidden="true"></span>
+            <div class="message-stack">
+              <div class="bubble">
+                <div class="live-label"><i></i>正在生成</div>
+                <div class="message-text markdown-body" v-html="renderMarkdown(streamingText)"></div><span class="stream-cursor" aria-hidden="true"></span>
+              </div>
             </div>
           </article>
-        </TransitionGroup>
+        </div>
       </section>
 
       <footer class="composer">
-        <Transition name="slide-up">
-          <div v-if="runningLocal || statusText" class="status"><span class="spinner"></span><span>{{ statusText || '正在本机生成…' }}</span></div>
-        </Transition>
+        <div v-if="runningLocal || statusText" class="status"><span class="spinner"></span><span>{{ statusText || '正在本机生成…' }}</span></div>
         <div class="composer-card">
           <textarea ref="inputEl" v-model="draft" :disabled="sending" :maxlength="2000" rows="2" aria-label="消息" placeholder="给 Librarian 发消息，Enter 发送，Shift+Enter 换行…" @keydown="handleKey"></textarea>
           <div class="composer-toolbar">
@@ -164,8 +168,7 @@
       </footer>
     </main>
 
-    <Transition name="modal">
-      <div v-if="modelOpen" class="modal-mask" @click.self="modelOpen = false">
+    <div v-if="modelOpen" class="modal-mask" @click.self="modelOpen = false">
         <div class="modal" role="dialog" aria-modal="true" aria-label="本机模型设置">
           <h2>本机模型设置</h2>
           <p class="modal-note">API Key 仅保存在本机加密槽或本次内存，不进入 DLC、同步服务或云端 JSON；只由本机 Agent 直连你填写的接口。</p>
@@ -174,8 +177,8 @@
           <label>API Key<input v-model="modelForm.apiKey" type="password" :placeholder="modelConfig.hasApiKey ? '已配置 · 留空保留' : '输入你的 API Key'" autocomplete="new-password" /></label>
           <label class="check"><input v-model="modelForm.remember" type="checkbox" :disabled="!modelConfig.canRemember" /> 加密保存在本机（重启后仍可使用）</label>
           <p v-if="!modelConfig.canRemember" class="hint">当前系统不支持安全加密保存，密钥仅在本机内存会话中使用。</p>
-          <Transition name="banner"><p v-if="modelMessage" class="modal-message">{{ modelMessage }}</p></Transition>
-          <Transition name="banner"><p v-if="modelError" class="modal-error">{{ modelError }}</p></Transition>
+          <p v-if="modelMessage" class="modal-message">{{ modelMessage }}</p>
+          <p v-if="modelError" class="modal-error">{{ modelError }}</p>
           <div class="modal-actions">
             <button @click="modelOpen = false">关闭</button>
             <button v-if="modelConfig.hasApiKey" class="danger" @click="forgetModelKey">移除本机 Key</button>
@@ -183,8 +186,7 @@
             <button :disabled="modelBusy" @click="saveModel(true)">保存并测试连接</button>
           </div>
         </div>
-      </div>
-    </Transition>
+    </div>
 
     <template v-if="sessionMenu">
       <div class="session-menu-mask" @click="closeSessionMenu" @contextmenu.prevent="closeSessionMenu"></div>
@@ -204,8 +206,7 @@
       </div>
     </template>
 
-    <Transition name="modal">
-      <div v-if="knowledgeOpen" class="modal-mask" @click.self="knowledgeOpen = false">
+    <div v-if="knowledgeOpen" class="modal-mask" @click.self="knowledgeOpen = false">
         <div class="modal wide" role="dialog" aria-modal="true" aria-label="本机资料 RAG">
           <h2>本机资料 <span class="modal-pill">RAG 优先</span></h2>
           <p class="modal-note">资料原文与切分片段只保存在这台设备，不会上传到平台。提问时先检索本机资料：找到相关片段且回答带已核验引用时直接回答；否则自动查找平台目录。</p>
@@ -223,19 +224,16 @@
           <div class="modal-actions"><button @click="knowledgeOpen = false">关闭</button><button :disabled="knowledgeBusy" @click="importKnowledge">{{ knowledgeBusy ? '处理中…' : '＋ 导入本机文档' }}</button></div>
           <p class="hint below">支持 PDF、EPUB、TXT、Markdown；仅在本机建立索引，原文不会离开设备。</p>
         </div>
-      </div>
-    </Transition>
+    </div>
 
-    <Transition name="modal">
-      <div v-if="evidence" class="modal-mask" @click.self="evidence = null">
+    <div v-if="evidence" class="modal-mask" @click.self="evidence = null">
         <div class="modal wide" role="dialog" aria-modal="true" aria-label="本机引用证据">
           <h2>本机引用依据</h2>
           <p class="modal-note">{{ evidence.title }} · {{ evidence.location != null ? '第 ' + evidence.location + ' 段' : '本机资料' }} · 以下为回答引用的原始片段</p>
           <blockquote class="evidence-text">{{ evidence.text }}</blockquote>
           <div class="modal-actions"><button @click="evidence = null">关闭</button></div>
         </div>
-      </div>
-    </Transition>
+    </div>
   </div>
 </template>
 
@@ -422,6 +420,11 @@ async function refreshCurrent(silent = false) {
   if (!current.value) return
   const result = await callSync(host, 'GET', sessionPath(current.value.id))
   current.value = result; lastSync.value = formatSync(result.updatedAt); if (!silent) scrollDown()
+  if (!result.activeTurnId && !streamingText.value) {
+    // A completed/failed/stopped turn has no local run. Clear any late
+    // progress status so an idle conversation can never look busy forever.
+    executingTurnId = ''; executingRequestId = ''; runningLocal.value = false; statusText.value = ''
+  }
   await driveIfNeeded()
 }
 async function refreshAll() {
@@ -569,11 +572,22 @@ function canRewriteMessage(message) {
 function startEdit(message) {
   if (!canEditMessage()) return
   editingMessageId.value = message.id; editDraft.value = message.text || ''
-  void nextTick(() => { editInputEl.value?.[0]?.focus?.() || document.querySelector('.edit-box textarea')?.focus() })
+  void nextTick(() => {
+    const target = editInputEl.value?.[0] || document.querySelector('.edit-textarea')
+    target?.focus?.()
+    if (target?.setSelectionRange) target.setSelectionRange(target.value.length, target.value.length)
+  })
 }
 function cancelEdit() {
   if (messageActionBusy.value) return
   editingMessageId.value = ''; editDraft.value = ''
+}
+function handleEditKey(event, message) {
+  if (event.key === 'Escape') { event.preventDefault(); cancelEdit(); return }
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    void submitEdit(message)
+  }
 }
 async function submitEdit(message) {
   const text = editDraft.value.trim()
@@ -852,14 +866,18 @@ button.ghost { border-color:transparent; background:transparent; color:var(--mut
 .boot-skeleton { max-width:640px; margin:8vh auto 0; display:flex; flex-direction:column; gap:12px; }
 .skeleton { background:linear-gradient(90deg,#edf2f9 25%,#f7faff 37%,#edf2f9 63%); background-size:400% 100%; animation:shimmer 1.4s ease infinite; border-radius:10px; }
 .skeleton.line { height:14px; } .w40{width:40%}.w70{width:70%}.w55{width:55%} .skeleton.card { height:130px; margin-top:18px; border-radius:16px; }
-.message-flow { max-width:900px; margin:0 auto; display:flex; flex-direction:column; gap:22px; }
-.message { display:flex; width:100%; }
-.message.user { justify-content:flex-end; } .message.user .bubble { max-width:78%; background:#eef4ff; border-color:#dbe8fc; border-bottom-right-radius:5px; }
+.message-flow { max-width:860px; margin:0 auto; display:flex; flex-direction:column; gap:28px; }
+.message { display:flex; width:100%; justify-content:flex-start; }
+.message.user { justify-content:flex-end; }
+.message-stack { min-width:0; max-width:100%; display:flex; flex-direction:column; align-items:flex-start; }
+.message.assistant .message-stack { width:100%; }
+.message.user .message-stack { align-items:flex-end; max-width:78%; }
+.message.user .bubble { width:100%; background:#eff6ff; border-color:transparent; border-radius:20px; border-bottom-right-radius:7px; padding:11px 16px 10px; box-shadow:none; }
 .message.assistant .bubble { width:100%; background:transparent; border-color:transparent; padding:0 2px; box-shadow:none; }
 .bubble { border:1px solid var(--line); border-radius:16px; padding:12px 15px; min-width:0; box-shadow:0 3px 12px rgba(35,65,110,.035); }
 .message-meta { font-size:10.5px; color:#8e9cb0; margin-bottom:6px; display:flex; align-items:center; gap:8px; }
 .message.user .message-meta { justify-content:flex-end; }
-.plain-text { margin:0; font-size:13.5px; line-height:1.75; white-space:pre-wrap; word-break:break-word; }
+.plain-text { margin:0; font-size:14px; line-height:1.72; white-space:pre-wrap; word-break:break-word; color:#1c2e49; }
 .markdown-body { font-size:14px; line-height:1.82; color:#26364b; word-break:break-word; }
 .markdown-body > div > :first-child { margin-top:0; } .markdown-body > div > :last-child { margin-bottom:0; }
 .markdown-body p { margin:.68em 0; } .markdown-body h1,.markdown-body h2,.markdown-body h3,.markdown-body h4 { color:#17263c; line-height:1.4; margin:1.1em 0 .5em; font-weight:650; } .markdown-body h1{font-size:1.45em}.markdown-body h2{font-size:1.28em}.markdown-body h3{font-size:1.12em}
@@ -918,6 +936,15 @@ button.ghost { border-color:transparent; background:transparent; color:var(--mut
 @keyframes spin { to { transform:rotate(360deg); } }
 @keyframes pulse { 0%,100% { opacity:.35; transform:scale(.85); } 50% { opacity:1; transform:scale(1); } }
 @keyframes blink { 50% { opacity:0; } }
+@keyframes messageIn { from { opacity:0; transform:translateY(7px); } to { opacity:1; transform:none; } }
+@keyframes bannerIn { from { opacity:0; transform:translateY(-4px); } to { opacity:1; transform:none; } }
+@keyframes fadeIn { from { opacity:0; } to { opacity:1; } }
+@keyframes modalIn { from { opacity:0; transform:translateY(8px) scale(.985); } to { opacity:1; transform:none; } }
+.alert, .notice { animation:bannerIn .18s ease both; }
+.message { animation:messageIn .28s cubic-bezier(.22,1,.36,1) both; }
+.status, .edit-actions { animation:bannerIn .18s ease both; }
+.modal-mask { animation:fadeIn .16s ease both; }
+.modal { animation:modalIn .22s cubic-bezier(.22,1,.36,1) both; }
 
 .session-row { position:relative; display:flex; align-items:stretch; border-radius:11px; transition:opacity .18s ease, box-shadow .18s ease, transform .18s ease; }
 .session-row .session-item { flex:1; min-width:0; width:100%; padding-right:30px; }
@@ -938,16 +965,23 @@ button.ghost { border-color:transparent; background:transparent; color:var(--mut
 .session-menu-row { display:flex; justify-content:flex-end; gap:6px; margin-top:4px; }
 .session-menu-row button { width:auto; }
 @keyframes menuIn { from { opacity:0; transform:translateY(-4px) scale(.97); } to { opacity:1; transform:none; } }
-.message-actions { display:flex; gap:4px; margin-top:10px; padding-top:8px; border-top:1px solid #edf1f6; opacity:.72; transition:opacity .18s ease; }
-.message:hover .message-actions, .message:focus-within .message-actions { opacity:1; }
-.message-actions button { border:0; background:transparent; color:#7b8ca3; padding:4px 8px; font-size:11px; border-radius:7px; }
-.message-actions button:hover:not(:disabled) { background:#eef4fd; color:var(--blue-deep); border-color:transparent; }
-.message.user .message-actions { justify-content:flex-end; border-top-color:rgba(120,150,200,.14); }
-.message .bubble.editing { background:#fff; border-color:#9db9ea; }
-.edit-box textarea { width:100%; border:1px solid #cbd9eb; border-radius:9px; padding:8px 10px; line-height:1.65; resize:vertical; outline:none; color:#24364f; background:#fff; }
-.edit-box textarea:focus { border-color:#7da4e8; box-shadow:0 0 0 3px rgba(46,108,229,.09); }
-.edit-actions { display:flex; justify-content:flex-end; gap:6px; margin-top:8px; }
-.edit-actions button { padding:5px 10px; font-size:11.5px; }
+.message-actions { display:flex; align-items:center; gap:2px; margin-top:7px; padding:0 1px; }
+.message.user .message-actions { justify-content:flex-end; }
+.message-action { width:30px; height:30px; display:inline-grid; place-items:center; padding:0; border:0; border-radius:9px; background:transparent; color:#98a5b7; transition:background .16s ease, color .16s ease, transform .16s ease; }
+.message-action svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; pointer-events:none; }
+.message-action:hover:not(:disabled) { background:#eef4fb; color:#42658f; border-color:transparent; transform:translateY(-1px); }
+.message-action:active:not(:disabled) { transform:scale(.94); }
+.message-action.copied { color:#2f8a68; }
+.message-action:disabled { opacity:.28; }
+.message.user .message-actions .message-action { color:#8f9db0; }
+.message .bubble.editing { background:#eff6ff; border-color:transparent; box-shadow:0 0 0 2px rgba(46,108,229,.1); }
+.edit-textarea { display:block; width:100%; margin:0; padding:0; border:0; outline:none; resize:none; background:transparent; color:#1c2e49; font-size:14px; line-height:1.72; min-height:54px; }
+.edit-textarea:disabled { opacity:.7; }
+.edit-actions { display:flex; justify-content:flex-end; gap:7px; margin-top:8px; padding-right:2px; }
+.edit-actions button { padding:5px 13px; font-size:11.5px; border-radius:999px; border-color:#dbe5f1; background:#fff; color:#5a6e87; }
+.edit-actions button.edit-send { background:var(--blue); border-color:var(--blue); color:#fff; }
+.edit-actions button.edit-send:hover:not(:disabled) { background:var(--blue-deep); color:#fff; }
+.live-label { margin-bottom:7px; }
 
 @media (max-width: 860px) { .topbar { align-items:flex-start; padding:12px 14px; } .topbar p { display:none; } .messages { padding:20px 15px 12px; } .composer { padding:9px 14px 10px; } .suggestion-grid { grid-template-columns:1fr; max-width:420px; } .suggestion-card { flex-direction:row; flex-wrap:wrap; align-items:center; } .suggestion-glyph { margin-bottom:0; } .suggestion-card > span:last-child { flex-basis:100%; } .alert { padding:9px 14px; } .model-pill { display:none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; scroll-behavior:auto !important; } }

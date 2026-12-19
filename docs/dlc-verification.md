@@ -57,3 +57,11 @@
 - 会话列表实测：右键出现“重命名/删除会话”；重命名为“复习计划·重命名验收”后顶部和侧栏同步，刷新 iframe 与重启 Electron 后保留；拖动第一项到第三位后顺序为 `[原第二项, 第三项, 重命名会话, 原第四项]`，重启后服务端顺序仍一致；右键删除二次确认后条目消失、标题回退到下一会话、提示“会话已删除”，无运行时异常。新包 8 项测试含新同步白名单/rewrite 路径/无记忆 UI/无附件按钮断言；Go `studysync` 全部测试通过（新增 Markdown 记忆、重写/编辑重发/标题、重命名/删除/排序与重启持久化）。
 - “保存会话”：回答下自动上传/保存附件按钮已删除；右上角改为“保存会话”，调用主进程 `dialog.showSaveDialog` 选位置后写整段 Markdown 会话。实测点击后系统出现原生 `保存会话` 窗口（PID 29756）；CUA 访问 Electron 的批准请求超时，未人工确认保存路径与落盘，该限制不回退为其他系统输入绕过。成功写盘分支代码已接 `fs.writeFileSync(result.filePath, content,'utf8')`，取消返回 `{saved:false}`。
 - 仍待真实自动验收：原生保存对话框选择路径并落盘后的文件内容、记忆自动写入；Saiku 最近任务仍为 503/凭据过期失败，未成功派工。
+
+## Librarian 0.2.7：参考 DeepSeek 的消息图标栏与原地编辑态（2026-12-19 后续）
+
+- 按用户提供的参考图重做消息操作视觉：消息正文不再显示“你 / Librarian”抬头，也不在气泡里放文字按钮；操作栏移到气泡外下方，助手为复制 / 重新生成（SVG 图标），用户为复制 / 铅笔修改（SVG 图标），用户侧右对齐。气泡为圆角浅蓝（`#eff6ff`，圆角 20px/右下 7px）。复制成功切换为对勾图标短时状态。
+- 点击用户铅笔后原地进入编辑态：浅蓝气泡内为无边框透明 textarea（自动聚焦、光标到末尾），气泡外下方显示圆角“取消 / 发送”；Enter 发送、Shift+Enter 换行、Esc 取消。实测 `assistantActionInsideBubble=false`、`userActionInsideBubble=false`、按钮无文字、SVG 各 1；编辑时 `textarea border=none`、`actionsOutside=true`、按钮“取消/发送”，旧“修改并重发”文字不再出现。
+- 实测通过 Enter 从编辑态发送新请求，同一会话只剩 1 条 user + 1 条 assistant，用户文本/回答/标题同步更新，无异常。
+- 顺带修复 Vue `<Transition>/<TransitionGroup>` 在 iframe/减少动态效果环境下未触发 `transitionend` 导致隐藏幽灵节点残留的问题：消息、提示、状态与模态全部改为纯 CSS 进入动画，不再依赖 JS 过渡清理；修复后 idle 状态、消息计数与操作按钮均准确，无残留 `.status`/`.message-leave-active` 节点。
+- 发布签名包 `study-assistant 0.2.7`：1,932,901 bytes，SHA-256 `dbf9c4dfb36ffb4edf97b70f5a1cf1b556d7f3a915b3cc538b576fc7a21121f3`。DLC 包 8 项测试全部通过。之前已实现的后端 Markdown 记忆、重写/编辑重发、隐藏记忆入口、保存会话、会话右键管理/拖动顺序保持有效。
