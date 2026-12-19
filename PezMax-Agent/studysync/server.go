@@ -26,6 +26,7 @@ const (
 type Options struct {
 	Enabled               bool
 	DataDir               string
+	DLCDir                string
 	Resolver              assistant.IdentityResolver
 	MaxArtifactBytes      int64
 	UserStorageLimitBytes int64
@@ -34,6 +35,7 @@ type Options struct {
 type Server struct {
 	enabled               bool
 	dataDir               string
+	dlcDir                string
 	resolver              assistant.IdentityResolver
 	maxArtifactBytes      int64
 	userStorageLimitBytes int64
@@ -47,6 +49,9 @@ func NewServer(opts Options) (*Server, error) {
 			return nil, errors.New("studysync: data directory must be an absolute path")
 		}
 	}
+	if opts.DLCDir != "" && !validDLCDirPath(opts.DLCDir) {
+		return nil, errors.New("studysync: DLC directory must be an absolute path without whitespace or control characters")
+	}
 	if opts.MaxArtifactBytes < 0 || opts.UserStorageLimitBytes < 0 {
 		return nil, errors.New("studysync: storage limits must not be negative")
 	}
@@ -58,9 +63,14 @@ func NewServer(opts Options) (*Server, error) {
 	if userLimit == 0 {
 		userLimit = DefaultUserStorageLimitBytes
 	}
+	dlcDir := ""
+	if opts.DLCDir != "" {
+		dlcDir = filepath.Clean(opts.DLCDir)
+	}
 	s := &Server{
 		enabled:               opts.Enabled,
 		dataDir:               filepath.Clean(opts.DataDir),
+		dlcDir:                dlcDir,
 		resolver:              opts.Resolver,
 		maxArtifactBytes:      maxArtifact,
 		userStorageLimitBytes: userLimit,
@@ -148,6 +158,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.routeAPI(w, r, userKey)
+		return
+	}
+	if path == "/v1/dlc" || strings.HasPrefix(path, "/v1/dlc/") {
+		if !s.enabled {
+			writeError(w, http.StatusServiceUnavailable, codeDLCUnavailable, nil)
+			return
+		}
+		userKey, ok := s.authenticate(w, r)
+		if !ok {
+			return
+		}
+		s.serveDLC(w, r, userKey)
 		return
 	}
 	writeError(w, http.StatusNotFound, codeNotFound, nil)

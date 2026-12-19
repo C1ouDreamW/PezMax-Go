@@ -23,6 +23,8 @@ const (
 	codeAuthInvalid      = "AUTH_INVALID"
 	codeAuthUnavailable  = "AUTH_UNAVAILABLE"
 	codeServiceDisabled  = "SERVICE_DISABLED"
+	codeDLCUnavailable   = "DLC_UNAVAILABLE"
+	codeDLCNotFound      = "DLC_NOT_FOUND"
 	codeMethodNotAllowed = "METHOD_NOT_ALLOWED"
 	codeInternal         = "INTERNAL_ERROR"
 )
@@ -43,6 +45,8 @@ var fixedMessages = map[string]string{
 	codeAuthInvalid:      "身份验证失败",
 	codeAuthUnavailable:  "身份服务暂时不可用",
 	codeServiceDisabled:  "服务未启用",
+	codeDLCUnavailable:   "DLC 内容暂时不可用",
+	codeDLCNotFound:      "DLC 内容不存在",
 	codeMethodNotAllowed: "请求方法不支持",
 	codeInternal:         "服务暂时不可用",
 }

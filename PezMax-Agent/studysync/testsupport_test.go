@@ -80,6 +80,7 @@ type envOptions struct {
 	userLimitBytes   int64
 	resolver         assistant.IdentityResolver
 	dir              string
+	dlcDir           string
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -101,6 +102,7 @@ func newTestEnvWithOptions(t *testing.T, opts envOptions) *testEnv {
 	server, err := NewServer(Options{
 		Enabled:               true,
 		DataDir:               dir,
+		DLCDir:                opts.dlcDir,
 		Resolver:              resolver,
 		MaxArtifactBytes:      opts.maxArtifactBytes,
 		UserStorageLimitBytes: opts.userLimitBytes,
