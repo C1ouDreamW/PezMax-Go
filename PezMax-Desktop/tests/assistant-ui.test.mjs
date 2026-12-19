@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import * as vm from 'node:vm'
+import { createContext, SourceTextModule, SyntheticModule } from 'node:vm'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import * as Vue from 'vue'
 import {
@@ -21,74 +21,10 @@ import {
     createAssistantState
 } from '../src/renderer/utils/assistant-session.mjs'
 
-// The acceptance command runs without --experimental-vm-modules, so evaluate
-// the small ESM fragments emitted by Vue using a plain vm.Script after
-// translating imports/exports. This keeps the real SFC setup code under test
-// without depending on SourceTextModule.
-function evaluateModuleSource(source, context, synthetic, env, filename = 'module.mjs') {
-    const bindings = []
-    const importPattern = /^import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?[ \t\r]*$/gm
-    const body = source.replace(importPattern, (_match, clause, specifier) => {
-        assert.ok(
-            Object.prototype.hasOwnProperty.call(synthetic, specifier),
-            `Unexpected import ${specifier}`
-        )
-        const valueRef = `__synthetic[${JSON.stringify(specifier)}]`
-        const trimmed = clause.trim()
-        if (trimmed.startsWith('{')) {
-            const inner = trimmed.slice(1, trimmed.lastIndexOf('}'))
-            for (const item of inner.split(',').map(part => part.trim()).filter(Boolean)) {
-                const match = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(item)
-                assert.ok(match, `Unsupported import binding ${item}`)
-                const imported = match[1]
-                const local = match[2] || imported
-                assert.ok(
-                    Object.prototype.hasOwnProperty.call(synthetic[specifier], imported),
-                    `Missing export ${imported} from ${specifier}`
-                )
-                bindings.push(`const ${local} = ${valueRef}[${JSON.stringify(imported)}];`)
-            }
-        } else if (trimmed.startsWith('* as ')) {
-            const local = trimmed.slice(5).trim()
-            bindings.push(`const ${local} = ${valueRef};`)
-        } else {
-            assert.match(trimmed, /^[A-Za-z_$][\w$]*$/, `Unsupported import clause ${trimmed}`)
-            assert.ok(
-                Object.prototype.hasOwnProperty.call(synthetic[specifier], 'default'),
-                `Missing default export from ${specifier}`
-            )
-            bindings.push(`const ${trimmed} = ${valueRef}.default;`)
-        }
-        return ''
-    })
-    const exportedNames = []
-    const transformed = body
-        .replace(
-            /^export\s+(?:async\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/gm,
-            (match, name) => {
-                exportedNames.push(name)
-                return match.replace(/^export\s+/, '')
-            }
-        )
-        .replace(/^export\s+default\s+/m, 'const __default = ')
-        .replace(/\bimport\.meta\b/g, '__importMeta')
-    assert.equal(/^\s*(?:import|export)\s/m.test(transformed), false, 'untranslated ESM syntax')
-    const hasDefault = /const __default = /.test(transformed)
-    if (hasDefault) exportedNames.push('default')
-    const returnEntries = exportedNames
-        .filter((name, index) => exportedNames.indexOf(name) === index)
-        .map(name => `${JSON.stringify(name)}: ${name === 'default' ? '__default' : name}`)
-    const wrapper = new vm.Script(
-        `(function(__synthetic, __importMeta) {\n'use strict';\n${bindings.join('\n')}\n${transformed}\n;return {${returnEntries.join(', ')}};\n})`,
-        { filename }
-    )
-    return wrapper.runInContext(context)(synthetic, { env: env || {} })
-}
-
 // Execute the real SFC event handlers and lifecycle, without model credentials
 // or network access. Ant's visual internals are covered by the production build.
-export async function mountAssistant(name, props = {}, imports = {}, options = {}) {
-    const context = vm.createContext({ console, setTimeout, clearTimeout, navigator: globalThis.navigator })
+async function mountAssistant(name, props = {}, imports = {}) {
+    const context = createContext({ console })
     const filename = new URL(`../src/renderer/components/assistant/${name}.vue`, import.meta.url)
     const { descriptor } = parse(await readFile(filename, 'utf8'), { filename: filename.pathname })
     const { content } = compileScript(descriptor, { id: name })
@@ -104,14 +40,12 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
         'Input',
         'InputPassword',
         'InputNumber',
-        'Menu',
-        'MenuItem',
         'Select',
         'Modal',
         'Popconfirm',
         'Spin',
         'Tag',
-        'Textarea', 'Dropdown'
+        'Textarea'
     ]
     const iconNames = [
         'ArrowLeftOutlined',
@@ -132,11 +66,7 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
         'SafetyCertificateOutlined',
         'SearchOutlined',
         'SettingOutlined',
-        'StopOutlined',
-        'ProfileOutlined', 'ReadOutlined', 'MessageOutlined', 'UserOutlined',
-        'MenuFoldOutlined', 'MenuUnfoldOutlined', 'MoreOutlined', 'EditOutlined',
-        'CheckCircleOutlined', 'InfoCircleOutlined', 'SendOutlined',
-        'DownOutlined', 'FolderOutlined', 'RightOutlined', 'CopyOutlined'
+        'StopOutlined'
     ]
     const exports = {
         vue: Vue,
@@ -144,11 +74,6 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
         '@ant-design/icons-vue': Object.fromEntries(iconNames.map((name) => [name, {}])),
         './AssistantSettings.vue': { default: {} },
         './AssistantTheme.vue': { default: {} },
-        '@/utils/assistant-dlc-session.mjs': await import('../src/renderer/utils/assistant-dlc-session.mjs'),
-        '@/utils/assistant-dlc-session': await import('../src/renderer/utils/assistant-dlc-session.mjs'),
-        '@/utils/assistant-dlc-i18n.mjs': await import('../src/renderer/utils/assistant-dlc-i18n.mjs'),
-        '@/utils/assistant-dlc-i18n': await import('../src/renderer/utils/assistant-dlc-i18n.mjs'),
-        '@/api/assistantDlc': { assistantDlcApi: options.api, assistantErrorCode: (error) => error?.code || '' },
         '@/utils/assistant-session.mjs': { createAssistantSession, createAssistantState },
         '@/utils/upload-assistant-session.mjs': {
             createUploadAssistantSession,
@@ -161,13 +86,24 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
         '@/utils/auth': { getToken: () => 'synthetic-session' },
         ...imports
     }
-    const namespace = evaluateModuleSource(
-        content,
+    const module = new SourceTextModule(content, {
         context,
-        exports,
-        { VITE_APP_TARGET_URL: 'https://pezmax.example' },
-        filename.pathname
-    )
+        initializeImportMeta: (meta) => {
+            meta.env = { VITE_APP_TARGET_URL: 'https://pezmax.example' }
+        }
+    })
+    await module.link((specifier) => {
+        const values = exports[specifier]
+        assert.ok(values, `Unexpected import ${specifier}`)
+        return new SyntheticModule(
+            Object.keys(values),
+            function () {
+                for (const [key, value] of Object.entries(values)) this.setExport(key, value)
+            },
+            { context }
+        )
+    })
+    await module.evaluate()
     let bindings
     const emitted = []
     const renderer = Vue.createRenderer({
@@ -179,7 +115,7 @@ export async function mountAssistant(name, props = {}, imports = {}, options = {
     })
     const app = renderer.createApp({
         setup(_props, ctx) {
-            bindings = namespace.default.setup(props, {
+            bindings = module.namespace.default.setup(props, {
                 ...ctx,
                 emit: (...args) => emitted.push(args)
             })
@@ -654,183 +590,6 @@ test('welcome prompts keep the question while opening settings, and IME Enter ne
         assert.equal(ui.state.turns.length, 0)
     } finally {
         page.dispose()
-    }
-})
-
-async function loadAssistantDlcApi({ env = {}, response = () => ({ data: {} }) } = {}) {
-    const context = vm.createContext({ console, URL })
-    const calls = []
-    const request = async (config) => {
-        calls.push(config)
-        return response(config)
-    }
-    const source = await readFile(
-        new URL('../src/renderer/api/assistantDlc.js', import.meta.url),
-        'utf8'
-    )
-    const namespace = evaluateModuleSource(
-        source,
-        context,
-        { '@/utils/request': { default: request } },
-        env,
-        'assistantDlc.js'
-    )
-    return {
-        api: namespace.assistantDlcApi,
-        errorCode: namespace.assistantErrorCode,
-        calls
-    }
-}
-
-test('assistantDlc API keeps the default /datum/assistant contract, plural turns, 202 payload and error codes', async () => {
-    const payload = { requestId: 'req-1', baseVersion: 2, text: 'fixture question' }
-    const accepted = {
-        status: 202,
-        data: { requestId: 'req-1', generation: 3, version: 2, state: 'accepted', replayed: false }
-    }
-    const { api, errorCode, calls } = await loadAssistantDlcApi({
-        env: {},
-        response: () => accepted
-    })
-    const model = {
-        baseUrl: 'https://model.example.invalid/v1',
-        model: 'fixture-model',
-        apiKey: 'only-for-backend'
-    }
-    assert.deepEqual(await api.turn('conv/1', payload), accepted.data)
-    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), {
-        method: 'post',
-        url: '/datum/assistant/conversations/conv%2F1/turns',
-        data: payload,
-        skipErrorMsg: true
-    })
-    const expected = [
-        ['capabilities', ['get', '/datum/assistant/capabilities']],
-        ['getProfile', ['get', '/datum/assistant/profile']],
-        ['saveProfile', ['put', '/datum/assistant/profile', { major: 'fixture' }]],
-        ['getModel', ['get', '/datum/assistant/model']],
-        ['saveModel', ['put', '/datum/assistant/model', model]],
-        ['list', ['get', '/datum/assistant/conversations']],
-        ['create', ['post', '/datum/assistant/conversations', { title: 'fixture' }]],
-        ['get', ['get', '/datum/assistant/conversations/conv%2F1']],
-        ['update', ['patch', '/datum/assistant/conversations/conv%2F1', { title: 'next' }]],
-        ['archive', ['post', '/datum/assistant/conversations/conv%2F1/archive', {}]],
-        ['manageSubjects', ['post', '/datum/assistant/subjects/manage', { action: 'list' }]],
-        [
-            'events',
-            ['get', '/datum/assistant/conversations/conv%2F1/events?after=0&limit=100']
-        ],
-        ['stop', ['post', '/datum/assistant/conversations/conv%2F1/stop', { requestId: 'req-1' }]]
-    ]
-    // Invoke each helper with its fixed fixture input and verify no path drift.
-    const inputs = {
-        capabilities: [],
-        getProfile: [],
-        saveProfile: [{ major: 'fixture' }],
-        getModel: [],
-        saveModel: [model],
-        list: [],
-        create: [{ title: 'fixture' }],
-        get: ['conv/1'],
-        update: ['conv/1', { title: 'next' }],
-        archive: ['conv/1'],
-        manageSubjects: [{ action: 'list' }],
-        events: ['conv/1', 0],
-        stop: ['conv/1', { requestId: 'req-1' }]
-    }
-    for (const [method, args] of expected) {
-        const call = await api[method](...inputs[method])
-        assert.deepEqual(call, accepted.data)
-        assert.equal(calls.at(-1).method, args[0])
-        assert.equal(calls.at(-1).url, args[1])
-        if (args[2] !== undefined) {
-            assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).data)), args[2])
-        }
-    }
-    assert.equal(errorCode({ response: { data: { error: 'ASSISTANT_BUSY' } } }), 'ASSISTANT_BUSY')
-    assert.equal(errorCode({ code: 'ASSISTANT_STALE' }), 'ASSISTANT_STALE')
-    assert.equal(errorCode(null), '')
-    const source = await readFile(
-        new URL('../src/renderer/api/assistantDlc.js', import.meta.url),
-        'utf8'
-    )
-    assert.equal(/localStorage|sessionStorage/.test(source), false)
-})
-
-test('VITE_ASSISTANT_API_URL accepts bounded HTTPS and site paths but rejects arbitrary or HTTP targets', async () => {
-    const https = await loadAssistantDlcApi({
-        env: { VITE_ASSISTANT_API_URL: 'https://assistant.example.invalid/gateway/assistant/' }
-    })
-    await https.api.events('conv/1', -5)
-    assert.equal(
-        https.calls.at(-1).url,
-        'https://assistant.example.invalid/gateway/assistant/conversations/conv%2F1/events?after=0&limit=100'
-    )
-    await https.api.saveModel({
-        baseUrl: 'https://model.example.invalid/v1',
-        model: 'model-text-cannot-change-target',
-        apiKey: 'only-backend'
-    })
-    assert.equal(
-        https.calls.at(-1).url,
-        'https://assistant.example.invalid/gateway/assistant/model'
-    )
-
-    const sitePath = await loadAssistantDlcApi({
-        env: { VITE_ASSISTANT_API_URL: '/gateway/assistant/' }
-    })
-    await sitePath.api.capabilities()
-    assert.equal(sitePath.calls.at(-1).url, '/gateway/assistant/capabilities')
-
-    const defaultWhenBlank = await loadAssistantDlcApi({
-        env: { VITE_ASSISTANT_API_URL: '   ' }
-    })
-    await defaultWhenBlank.api.capabilities()
-    assert.equal(defaultWhenBlank.calls.at(-1).url, '/datum/assistant/capabilities')
-
-    const rejected = [
-        { VITE_ASSISTANT_API_URL: 'http://assistant.example.invalid' },
-        { VITE_ASSISTANT_API_URL: 'http://127.0.0.1:9034' },
-        { DEV: true, VITE_ASSISTANT_API_URL: 'http://assistant.example.invalid' },
-        { VITE_ASSISTANT_API_URL: '//evil.example/path' },
-        { VITE_ASSISTANT_API_URL: 'assistant.example.invalid/path' },
-        { VITE_ASSISTANT_API_URL: '/../assistant' },
-        { VITE_ASSISTANT_API_URL: '/\\evil.example' },
-        { VITE_ASSISTANT_API_URL: 'javascript:alert(1)' },
-        { VITE_ASSISTANT_API_URL: 'file:///tmp/assistant' },
-        { VITE_ASSISTANT_API_URL: 'https://user:pass@assistant.example.invalid' },
-        { VITE_ASSISTANT_API_URL: 'https://assistant.example.invalid/?x=1' },
-        { VITE_ASSISTANT_API_URL: 'https://assistant.example.invalid/#fragment' },
-        { VITE_ASSISTANT_API_URL: 'https://assistant.example.invalid\\@evil.example' },
-        { VITE_ASSISTANT_API_URL: `https://assistant.example.invalid/${'a'.repeat(2049)}` }
-    ]
-    for (const env of rejected) {
-        await assert.rejects(
-            loadAssistantDlcApi({ env }),
-            /VITE_ASSISTANT_API_URL/,
-            `must reject ${JSON.stringify(env)}`
-        )
-    }
-})
-
-test('VITE_ASSISTANT_API_URL loopback HTTP is accepted only in explicit dev mode', async () => {
-    for (const target of ['http://127.0.0.1:9034/', 'http://localhost:9034', 'http://[::1]:9034']) {
-        const dev = await loadAssistantDlcApi({
-            env: { DEV: true, VITE_ASSISTANT_API_URL: target }
-        })
-        await dev.api.capabilities()
-        assert.equal(dev.calls.at(-1).url, `${target.replace(/\/$/, '')}/capabilities`)
-    }
-    for (const target of [
-        'http://localhost.evil.example:9034',
-        'http://127.0.0.1.evil.example:9034',
-        'http://10.0.0.1:9034'
-    ]) {
-        await assert.rejects(
-            loadAssistantDlcApi({ env: { DEV: true, VITE_ASSISTANT_API_URL: target } }),
-            /VITE_ASSISTANT_API_URL/,
-            `dev loopback exception must reject ${target}`
-        )
     }
 })
 

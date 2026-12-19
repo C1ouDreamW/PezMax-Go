@@ -9,9 +9,7 @@
       />
 
       <div v-if="assistantVisited" v-show="activeView === 'assistant'" class="assistant-workspace-host">
-        <StudyAssistant v-if="studyDlcEnabled" :active="activeView === 'assistant'"
-          @legacy-assistant="studyDlcEnabled = false" />
-        <AssistantWorkspace v-else :active="activeView === 'assistant'" @open-resource="openAssistantResource" />
+        <AssistantWorkspace :active="activeView === 'assistant'" @open-resource="openAssistantResource" />
       </div>
 
       <transition name="view-fade" mode="out-in">
@@ -182,8 +180,6 @@ import { confirmInkNavigation } from '@/utils/ink/ink-lifecycle.mjs'
 
 defineOptions({ name: 'HomeWorkspace' })
 const AssistantWorkspace = defineAsyncComponent(() => import('@/components/assistant/AssistantWorkspace.vue'))
-const StudyAssistant = defineAsyncComponent(() => import('@/components/assistant/StudyAssistant.vue'))
-const studyDlcEnabled = ref(import.meta.env.VITE_ASSISTANT_DLC === 'true')
 
 // const activeView = ref('explorer')
 // 状态管理
