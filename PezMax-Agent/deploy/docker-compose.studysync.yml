@@ -1,0 +1,49 @@
+# Optional minimal study sync backend. Default OFF; start only with:
+#   docker compose -f PezMax-Agent/deploy/docker-compose.studysync.yml --profile sync up
+# Runtime is single replica. Data is JSON/Markdown and attachment files only;
+# no main business PostgreSQL, MinIO volume, DSH worker, Node or model keys.
+
+name: pezmax-studysync
+
+services:
+  studysync:
+    profiles: ["sync"]
+    build:
+      context: ${STUDY_SYNC_WORKSPACE_ROOT:-../..}
+      dockerfile: PezMax-Agent/deploy/Dockerfile.studysyncd
+    image: pezmax-studysync:${STUDY_SYNC_IMAGE_SHA:-local-placeholder}
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "10001:10001"
+    environment:
+      STUDY_SYNC_ENABLED: ${STUDY_SYNC_ENABLED:-false}
+      STUDY_SYNC_LISTEN_ADDR: "0.0.0.0:9045"
+      STUDY_SYNC_DATA_DIR: /var/lib/studysync
+      STUDY_SYNC_PLATFORM_URL: ${STUDY_SYNC_PLATFORM_URL:-https://platform.example.invalid}
+      STUDY_SYNC_ALLOW_INSECURE_HTTP: ${STUDY_SYNC_ALLOW_INSECURE_HTTP:-false}
+    expose:
+      - "9045"
+    volumes:
+      - studysync_data:/var/lib/studysync
+    networks:
+      - sync
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9045/readyz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  studysync_data:
+    name: pezmax-studysync-data
+
+networks:
+  sync:
+    name: pezmax-studysync

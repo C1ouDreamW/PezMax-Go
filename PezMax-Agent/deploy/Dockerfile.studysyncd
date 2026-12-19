@@ -1,0 +1,27 @@
+# Minimal study sync backend image. Build context is the repository root.
+# It contains no DSH runtime, Node, model provider credentials or PostgreSQL.
+FROM golang:1.22-bookworm AS build
+COPY PezMax-Agent /src/PezMax-Agent
+COPY k_admin /src/k_admin
+WORKDIR /src/PezMax-Agent
+ENV CGO_ENABLED=0 GOFLAGS=-mod=mod GOTOOLCHAIN=local \
+    GOPROXY=https://goproxy.cn,direct GOSUMDB=off
+RUN go -C /src/PezMax-Agent mod edit -replace github.com/GoAdminGroup/go-admin=/src/k_admin \
+ && go build -trimpath -ldflags='-s -w' -o /out/studysyncd ./cmd/studysyncd
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --home-dir /var/lib/studysync --no-create-home --shell /usr/sbin/nologin studysync \
+ && install -d -m 0700 -o studysync -g studysync /var/lib/studysync
+COPY --from=build /out/studysyncd /usr/local/bin/studysyncd
+ENV STUDY_SYNC_ENABLED=false \
+    STUDY_SYNC_LISTEN_ADDR=0.0.0.0:9045 \
+    STUDY_SYNC_DATA_DIR=/var/lib/studysync \
+    STUDY_SYNC_PLATFORM_URL=https://platform.example.invalid \
+    STUDY_SYNC_ALLOW_INSECURE_HTTP=false
+USER studysync
+EXPOSE 9045
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9045/readyz >/dev/null || exit 1
+ENTRYPOINT ["/usr/local/bin/studysyncd"]
