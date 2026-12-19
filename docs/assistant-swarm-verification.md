@@ -1,5 +1,7 @@
 # Assistant 三条并行线边界审查与验收记录
 
+> 历史归档：以下记录的是旧 `subject-manager`/`manage_subjects` 存在时的审查与验收，**该业务与 Skill 现已在全部代码/测试中移除**；本页仅保留为历史证据，不代表当前功能或配置。现行记录见 [DLC 记录](dlc-verification.md) 与 [学习助手固定 skill](study-assistant-skills.md)。
+
 本文件只记录本轮实际执行过的命令、结果与明确未覆盖面，不是最终用户文案。
 工作目录：`C:\Users\RAIN\Documents\Projects\.saiku\wt\assistant-boundary`，分支 `saiku/dlc-boundary`。
 未读取、未打印任何 auth secret、模型 key 或 `.env` 真实值；未 push、未做生产部署、未修改 Docker 部署。

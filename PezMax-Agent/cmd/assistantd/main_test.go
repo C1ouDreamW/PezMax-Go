@@ -135,8 +135,6 @@ func enabledEnvWithFixtures(t *testing.T) map[string]string {
 	writeCmdFixtureFile(t, filepath.Join(bundle, "cordis.patch.yml"), 0o600, "- insert: []")
 	writeCmdFixtureFile(t, filepath.Join(bundle, "src", "plugin.js"), 0o600, "export const study = true;")
 	writeCmdFixtureFile(t, filepath.Join(bundle, "skills", "assistant", "SKILL.md"), 0o600, "---\nname: assistant\n---\nfixture")
-	// The probe requires skills/subject-manager/SKILL.md (from health.go).
-	writeCmdFixtureFile(t, filepath.Join(bundle, "skills", "subject-manager", "SKILL.md"), 0o600, "---\nname: subject-manager\n---\nfixture")
 	node := filepath.Join(root, "node-fixture")
 	writeCmdFixtureFile(t, node, 0o700, "fixture node binary marker")
 	env := map[string]string{

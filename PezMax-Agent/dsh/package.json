@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "PezMax read-only study catalog preset and SDK event projection for DSH 0.3.0-rc.4.",
+  "description": "PezMax catalog-only study preset and SDK event projection for DSH 0.3.0-rc.4; no Skill or subject tools.",
   "engines": {
     "dsh": "^0.3.0-rc.4"
   },
@@ -12,13 +12,11 @@
     ".": "./src/plugin.js",
     "./config": "./src/config.js",
     "./catalog": "./src/catalog.js",
-    "./subjects": "./src/subjects.js",
     "./projection": "./src/projection.js"
   },
   "files": [
     "cordis.patch.yml",
     "src",
-    "skills",
     "README.md"
   ],
   "dsh": {

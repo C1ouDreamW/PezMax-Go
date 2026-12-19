@@ -1,5 +1,7 @@
 # 学习助手 DLC（Assistant v1）本地开发与容器配置说明
 
+> 收口说明（2026-12-19）：本页记录早期 raw 桌面/Go `assistantd` 试验链路，保留用于理解历史配置。当前对外学习助手是 **Librarian 内嵌 DLC + Python Agent**，进度与验收以 [DLC 记录](dlc-verification.md) 和 [学习助手固定 skill](study-assistant-skills.md) 为准。`subject-manager`、`manage_subjects` 和该 Skill 的私安装已在代码/测试中移除；DSH preset 只能检索目录，不能再写科目，斜杠命令不会授权隐藏工具。
+
 本说明只覆盖**学习助手 DLC** 的本地开发启动、显式启用边界和离线验收。它是可选能力包：**默认关闭**，关闭时不改变资料、书签、下载和旧找资料助手的行为；不会启动 DSH 子进程，也不会写任何真实用户的 DSH profile。
 
 本地配置脚本和测试只做离线契约校验，**不会**启动服务、Electron/GUI、容器或真实模型供应商，也**不会**读取私密 `.env`、`~/.dsh` 或 `auth.json`。真实登录、验证码、真实模型服务与浏览器/桌面点击验收仍由用户自行操作。
@@ -14,8 +16,8 @@
 | `KADMIN_ASSISTANT_ENABLED` | 可选 | `false`（默认关闭） | 只有大小写不敏感的精确 `true` 才开启助手建表、运行时与 DSH worker。关闭时运行时不可用，历史/只读能力不额外启动执行服务。 |
 | `KADMIN_DSH_NODE` | 显式开启时必需，但可留空回退 PATH 的绝对 `node` | 未设置时 `exec.LookPath("node")` | 必须是绝对路径。主程序**不自带 Node**。可指向 Node 或 Electron 可执行文件：worker 始终设置 `ELECTRON_RUN_AS_NODE=1`，因此兼容 Electron run-as-node；但 CLI 若位于 `app.asar`，宿主需自行确认入口可见且版本匹配，当前 Go worker 不追加 `--expose-internals`。 |
 | `KADMIN_DSH_CLI` | 显式开启时**必需** | 无 | 必须是绝对路径，指向 `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-desktop-host` 的 CLI 入口；其上级 `package.json` 的 `version` 必须精确为 **`0.3.0-rc.4`**。主程序**不自带** CLI，不得用 `npm install @deepseek-ai/dsh` 或含糊的 `npm install` 当作可用且版本匹配的运行时；也不要伪造私有可分发 CLI 文件。使用 Electron 安装目录 `app.asar/.../lib/bin.js` 时，`KADMIN_DSH_NODE` 必须是该 Electron 可执行文件；普通 Node 不能读取 ASAR。校验器不会虚假 stat ASAR 内文件，后端仍需通过 Electron Node 模式核验版本。 |
-| `KADMIN_DATUM_BASE_URL` | 可选 | `http://127.0.0.1:9033` | 助手目录/科目工具访问的 PezMax 目录基址。仅接受绝对 http(s) URL，禁止内嵌凭据、query、fragment。本机回环可用 http；远程必须 HTTPS。它不受 `KADMIN_ASSISTANT_ALLOW_LOOPBACK` 影响（该变量只约束模型地址）。 |
-| `KADMIN_ASSISTANT_BUNDLE_DIR` | 可选 | 相对后端工作目录的 `../PezMax-Agent/dsh`（从 `k_admin` 启动即仓库内 `PezMax-Agent/dsh`） | 必须是目录且含 `@pezmax/dsh-study` 的 `package.json`、`cordis.patch.yml`、`src/` 与 `skills/subject-manager/SKILL.md`。安装时只复制评审过的文件到会话隔离存储，不复制测试/临时文件，不写入现有用户 profile。 |
+| `KADMIN_DATUM_BASE_URL` | 可选 | `http://127.0.0.1:9033` | 助手只读目录工具访问的 PezMax 目录基址。仅接受绝对 http(s) URL，禁止内嵌凭据、query、fragment。本机回环可用 http；远程必须 HTTPS。它不受 `KADMIN_ASSISTANT_ALLOW_LOOPBACK` 影响（该变量只约束模型地址）。 |
+| `KADMIN_ASSISTANT_BUNDLE_DIR` | 可选 | 相对后端工作目录的 `../PezMax-Agent/dsh`（从 `k_admin` 启动即仓库内 `PezMax-Agent/dsh`） | 必须是目录且含 `@pezmax/dsh-study` 的 `package.json`、`cordis.patch.yml` 与 `src/`。安装时只复制目录清单/只读 preset 代码到会话隔离存储，不复制测试/临时文件；**不再要求或安装任何 Skill**，也不写入现有用户 profile。 |
 | `KADMIN_ASSISTANT_STORAGE` | 可选 | 相对后端工作目录的 `data/assistant`（从 `k_admin` 启动即 `k_admin/data/assistant`） | 必须是**工作区内独立目录**（额外本地目录受限，不占用工作区以外路径），不能是仓库/项目/data 根目录。worker 会在其下按 `ownerHash` 与 `conversationID` 建私有目录并设置 `DSH_HOME`。**不能指向现有 `DSH_HOME`、`DSH_PROFILE_DIR`、`~/.dsh` 或 `auth.json`**；不能与它们重叠。 |
 | `KADMIN_ASSISTANT_ALLOW_LOOPBACK` | 可选 | `false` | 只有精确 `true` 才允许模型地址指向 loopback（`localhost`、`127.x`、`[::1]`）的 http/https，仅用于本机 mock/假模型 fixture。默认 `false` 与生产环境拒绝 loopback/私网/link-local 模型地址；远程模型地址必须 HTTPS，并依赖系统/Node 的正常证书校验。不要在生产打开。 |
 | `PEZMAX_ASSISTANT_MASTER_KEY` / `PESMAX_ASSISTANT_MASTER_KEY` | 可选；`remember=true` 加密保存模型 Key 时需要 | 空 | 必须恰好为 **64 位十六进制**（32 字节）。新部署优先用规范名 `PEZMAX_`；旧拼写 `PESMAX_` 保留兼容，可解密既有设置。同时设置且值不同会 fail-closed，绝不猜测应使用哪把 key。只放在后端进程环境或 `k_admin` 侧 `.env`，绝不能写进 `VITE_*`、渲染进程、Electron 前端存储或 `.env.development`；错误信息也不回显其值。未设置时仍可使用 `remember=false` 的进程内模型 Key，但“在后端保存凭据”不可用。 |
@@ -98,14 +100,12 @@
 
    桌面端必须由用户用真实平台账号完成**真实登录**（含验证码等既有认证流程）；本地配置测试和启动脚本不会自动登录、不会读取已有 token/`auth.json`、不会绕过受保护的认证。登录后在桌面端“模型设置”填写自己的模型接口地址、模型 ID 与 API Key；**真实模型服务未运行也不会由本工具自动伪装成功**。远程地址必须 HTTPS；使用当前配置的真实服务商连通性、计费与回答质量需要用户自行测试。若只想本地验证界面/契约，请使用隔离测试脚本和假 fixture，不要调用真实供应商。
 
-## 3. 桌面端界面行为与“默认工作区 / 高等数学 / 程序设计”的来源
+## 3. 历史界面行为与已退役科目 Skill
 
-- `默认工作区`：保留工作区 `global` 的界面标签，出现在左侧工作区列表/会话标题与提示中（`assistant-dlc-i18n.mjs` 的 `global: '默认工作区'`，以及 `assistant-dlc-session.mjs` 的保留名检查）。它固定存在，不能改名、删除或拖动；未选择科目时新会话落在默认工作区，删除科目只会把会话移回默认工作区。
-- `高等数学` / `程序设计`：只作为科目输入框的**占位示例文本**出现（`subjectPlaceholder: '例如：高等数学、程序设计'`）；不是预置真实科目，也不会自动写入用户画像。测试 fixture 中的合成科目同样不是真实用户数据。用户需在“完善学习画像”里自行填写真实专业、年级和课程科目。
-- **`/subject-manager` 激活**：该 Skill 是用户显式调用、模型不可自动发现的。界面入口“让助手管理科目”或菜单项只把 `/subject-manager ` 前缀插入输入框；只有用户真实发送以 `/subject-manager` 开头的消息，DSH 才注入 Skill 并在该回合额外开放 `manage_subjects` 工具（普通回合只有 `search_resources`）；下一个普通用户回合撤销。需要后端助手运行时为启用且就绪（`capabilities.enabled`）；关闭时入口不显示、执行不可用，但历史会话仍可只读查看。支持的动作仅 `list/create/rename/delete`，科目最多 12 个、最长 64 字符，保留“默认工作区”，删除不删会话。
-- **消息/会话复制**：每条公开 `message` 可用“复制消息”复制纯文本；标题栏“复制对话”按 `用户 / 学习助手` 顺序拼接当前公开 `message` 事件，不包含 thinking、工具原始参数、`progress` 或 `turn` 事件。
-- **重发不改原**：公开消息是 append-only。用户消息点“编辑后重发”会把原文带回输入框并显示“原消息会保留；修改后的内容会作为新一轮发送”；改完发送只新增一轮，对手写历史/原消息不原地改写，运行中禁用该操作；助手消息只能复制后继续追问。底部固定提示“内容由AI生成，可能会出错”。
-- **不是所有操作都已有后台事务/API**：科目管理复用现有 `PUT /datum/assistant/profile`（画像 `subjects`）与 `PATCH /datum/assistant/conversations/:id`（会话 `workspace`），**不是服务端事务**，中途失败可能出现部分完成；独立科目表、拖拽排序持久化/服务端事务等 API 不在本分支落地（由后续 API 工作项负责），本地验收不能把它当作完整后台 API 已上线。文档生成/OCR/图片 RAG/预测卷/全库语义索引也不在 v1 范围。
+- **科目管理工作区 / `/subject-manager` 已退役并删除**：不再提供科目 Skill 文件、`manage_subjects` 工具、私安装写入或任何斜杠激活路径。DSH preset 的 `cordis.patch.yml` 不再挂载 `user-only-skills`；Go runtime 只校验/安装目录 preset 文件，不创建 `DSH_HOME/skills`。普通与特殊输入均只见 `search_resources`。
+- **当前 Librarian DLC**：会话平铺，支持持久化重命名、删除、拖动排序；消息操作为气泡外图标栏，用户消息可在原气泡修改并重发、助手可重新生成；保存会话，支持 SSE/Markdown/LaTeX/本机 RAG 优先与固定 `academic-documents` 文档生成。细节见 [DLC 记录](dlc-verification.md)。
+- **历史 raw 界面**的追加式复制/重发仅作为旧版本说明保留，不再代表当前内嵌 Librarian。旧 `POST /subjects/manage` 契约仅保留在 [assistant v1 规范](../spec/assistant/v1.md) 作为历史记录，新客户端不得调用。
+- **范围边界**：新 DLC 的文档生成已由固定 `academic-documents` skill 覆盖 DOCX/PPTX/XLSX/MD；OCR/图片 RAG/预测卷/全库语义索引仍不在范围。
 
 ## 4. Docker / 容器边界（默认关闭，不冒充可用）
 

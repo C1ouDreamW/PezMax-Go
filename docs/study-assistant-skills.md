@@ -9,7 +9,7 @@
 | 学术文档 `academic-documents` | `PezMax-Agent/src/pezmax_agent/document_skill.py`（`ACADEMIC_DOCUMENT_SKILL`、`DOCUMENT_TOOL`、`create_document`） | 固定 tool `create_document`；与原有 `search_resources` 一起由学习助手 `graph.py` 显式传入 | 本机生成 PPTX、DOCX、XLSX、Markdown；默认 `academic-clear` 学术主题 |
 | 平台目录找资料 | `PezMax-Agent/src/pezmax_agent/tools.py`、`catalog.py` | 固定 tool `search_resources` | 只读目录元数据，不读正文 |
 | 本机 / 平台资料 RAG | `PezMax-Agent/src/pezmax_agent/knowledge.py`、`knowledge_store.py`、`platform_knowledge.py` | 桌面 `knowledge list/search/ask/...` 固定 RPC；不是自由 skill | 回答须有可核验引用 |
-| 旧 DSH `subject-manager` | `PezMax-Agent/dsh/skills/subject-manager/SKILL.md` | 旧 DSH bundle 里 `/subject-manager` 显式入口 | **遗留，不在 Librarian 新界面/新运行时中启用**；产品已取消科目分组，不迁移到新技能集 |
+| 旧 DSH `subject-manager` | — | — | **已退役并移除**：`SKILL.md`、`manage_subjects` 工具、Skill loader/安装资产与测试均已删除；DSH preset 只保留只读目录工具，任何斜杠文本都不会额外授权工具 |
 
 复制、重新生成、修改重发、保存会话、会话排序、Markdown/LaTeX 渲染等是宿主/UI 行为，不伪装成模型 skills。隐性 Markdown 记忆也不是模型可自由调用的 skill，仍由运行时注入。
 

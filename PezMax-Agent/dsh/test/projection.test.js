@@ -300,5 +300,5 @@ test('redactText masks credential assignments in JSON, quoted keys and plain tex
   // Preserve ordinary text and key names: this is sanitization, not loss of
   // every legitimate mention of credentials in prose or a JSON document.
   assert.ok(scrubbed.includes('api_key'));
-  assert.ok(redactText('普通文本 /subject-manager').includes('/subject-manager'));
+  assert.ok(redactText('普通文本 /any-skill').includes('/any-skill'));
 });
