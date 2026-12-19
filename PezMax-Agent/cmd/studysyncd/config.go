@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/PezMax/PezMax-Go/PezMax-Agent/assistant/identity"
 )
@@ -17,6 +19,7 @@ const (
 	enabledEnv        = "STUDY_SYNC_ENABLED"
 	listenAddrEnv     = "STUDY_SYNC_LISTEN_ADDR"
 	dataDirEnv        = "STUDY_SYNC_DATA_DIR"
+	dlcDirEnv         = "STUDY_SYNC_DLC_DIR"
 	platformURLEnv    = "STUDY_SYNC_PLATFORM_URL"
 	allowInsecureEnv  = "STUDY_SYNC_ALLOW_INSECURE_HTTP"
 )
@@ -27,6 +30,7 @@ type Config struct {
 	Enabled               bool
 	ListenAddr            string
 	DataDir               string
+	DLCDir                string
 	PlatformRoot          string
 	PlatformAllowInsecure bool
 }
@@ -42,8 +46,12 @@ func LoadConfig(lookup func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	dlcDir, err := validateDLCDir(lookup(dlcDirEnv))
+	if err != nil {
+		return Config{}, err
+	}
 	if lookup(enabledEnv) != "true" {
-		return Config{Enabled: false, ListenAddr: listenAddr}, nil
+		return Config{Enabled: false, ListenAddr: listenAddr, DLCDir: dlcDir}, nil
 	}
 	dataDirRaw := strings.TrimSpace(lookup(dataDirEnv))
 	if dataDirRaw == "" || isPlaceholder(dataDirRaw) || strings.ContainsAny(dataDirRaw, "\x00\r\n") {
@@ -68,9 +76,25 @@ func LoadConfig(lookup func(string) string) (Config, error) {
 		Enabled:               true,
 		ListenAddr:            listenAddr,
 		DataDir:               filepath.Clean(dataDirRaw),
+		DLCDir:                dlcDir,
 		PlatformRoot:          platformRaw,
 		PlatformAllowInsecure: allowInsecure,
 	}, nil
+}
+
+func validateDLCDir(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(raw) || isPlaceholder(raw) || strings.ContainsAny(raw, "<>") || !filepath.IsAbs(raw) {
+		return "", fmt.Errorf("%w: %s is invalid", ErrConfigInvalid, dlcDirEnv)
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: %s is invalid", ErrConfigInvalid, dlcDirEnv)
+		}
+	}
+	return filepath.Clean(raw), nil
 }
 
 func validateListenAddr(raw string) (string, error) {

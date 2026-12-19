@@ -64,7 +64,7 @@ func runWithDependencies(ctx context.Context, deps dependencies) error {
 	if err != nil {
 		return err
 	}
-	opts := studysync.Options{Enabled: false}
+	opts := studysync.Options{Enabled: false, DLCDir: cfg.DLCDir}
 	if cfg.Enabled {
 		resolver, err := deps.newResolver(identity.PlatformConfig{
 			RootURL:           cfg.PlatformRoot,
@@ -76,6 +76,7 @@ func runWithDependencies(ctx context.Context, deps dependencies) error {
 		opts = studysync.Options{
 			Enabled:  true,
 			DataDir:  cfg.DataDir,
+			DLCDir:   cfg.DLCDir,
 			Resolver: resolver,
 		}
 	}
