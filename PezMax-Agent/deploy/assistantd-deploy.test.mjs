@@ -85,7 +85,7 @@ test('compose example is optional/default OFF with independent DB/volumes, expos
     assert.match(compose, /POSTGRES_USER:\s*\$\{ASSISTANT_DB_USER:-assistantd\}/)
     assert.match(compose, /assistant_pgdata:\/var\/lib\/postgresql\/data/)
     assert.match(compose, /assistant_dsh_home:\/var\/lib\/assistantd\/dsh/)
-    assert.match(compose, /context:\s*\.\.\/\.\./)
+    assert.match(compose, /context:\s*\$\{ASSISTANT_WORKSPACE_ROOT:-\.\.\/\.\.\}/)
     assert.match(compose, /dockerfile:\s*PezMax-Agent\/deploy\/Dockerfile\.agentd/)
     assert.match(compose, /ASSISTANT_PLATFORM_BASE_URL:\s*\$\{ASSISTANT_PLATFORM_BASE_URL:-https:\/\/platform\.example\.invalid\}/)
     assert.match(compose, /ASSISTANT_MODEL_MASTER_KEY:\s*\$\{ASSISTANT_MODEL_MASTER_KEY:-\}/)

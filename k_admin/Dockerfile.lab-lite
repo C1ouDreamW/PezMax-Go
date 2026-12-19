@@ -5,8 +5,15 @@ WORKDIR /src/k_admin
 ENV GOPROXY=https://goproxy.cn,direct GOSUMDB=off
 COPY ./k_admin/go.mod ./k_admin/go.sum ./
 COPY ./PezMax-Agent/go.mod ./PezMax-Agent/go.sum ../PezMax-Agent/
-RUN go mod download
+# Resolve the two local modules only inside this image's build root.
+# No host GOMOD/GOPATH or repository-relative workspace is assumed.
+RUN go -C /src/PezMax-Agent mod edit -replace github.com/GoAdminGroup/go-admin=/src/k_admin \
+ && go -C /src/k_admin mod edit -replace github.com/PezMax/PezMax-Go/PezMax-Agent=/src/PezMax-Agent \
+ && go -C /src/k_admin mod download \
+ && go -C /src/PezMax-Agent mod download
 COPY ./k_admin/ ./
+COPY ./PezMax-Agent/assistant ../PezMax-Agent/assistant
+COPY ./PezMax-Agent/assistantdsh ../PezMax-Agent/assistantdsh
 RUN CGO_ENABLED=0 go build -trimpath -o /out/k_admin .
 
 FROM debian:bookworm-slim

@@ -10,7 +10,9 @@ services:
   assistantd:
     profiles: ["assistant"]
     build:
-      context: ../..
+      # Multi-file compose resolves relative paths from the merged project
+      # directory. Set an absolute source root when composing from outside it.
+      context: ${ASSISTANT_WORKSPACE_ROOT:-../..}
       dockerfile: PezMax-Agent/deploy/Dockerfile.agentd
     image: pezmax-assistantd:${ASSISTANT_IMAGE_SHA:-local-placeholder}
     restart: "no"

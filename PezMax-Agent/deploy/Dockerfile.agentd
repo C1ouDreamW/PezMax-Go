@@ -17,8 +17,10 @@ COPY k_admin /src/k_admin
 WORKDIR /src/PezMax-Agent
 # -mod=mod lets this self-contained image resolve the local replace and write
 # container-local go.sum updates; the host module files are never modified.
-ENV CGO_ENABLED=0 GOFLAGS=-mod=mod GOTOOLCHAIN=local
-RUN go build -trimpath -ldflags='-s -w' -o /out/assistantd ./cmd/assistantd
+ENV CGO_ENABLED=0 GOFLAGS=-mod=mod GOTOOLCHAIN=local \
+    GOPROXY=https://goproxy.cn,direct GOSUMDB=off
+RUN go -C /src/PezMax-Agent mod edit -replace github.com/GoAdminGroup/go-admin=/src/k_admin \
+ && go build -trimpath -ldflags='-s -w' -o /out/assistantd ./cmd/assistantd
 
 FROM node:24-bookworm-slim AS runtime
 
