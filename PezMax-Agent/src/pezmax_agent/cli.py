@@ -18,11 +18,17 @@ from . import __version__
 from .application import run_task
 from .contracts import MAX_REQUEST_BYTES, PROTOCOL_VERSION, CatalogConfig, ProviderConfig, json_text, redact
 from .errors import AgentError
+from .http import normalize_no_proxy_environment
 from .provider import ChatCompletionsModel
 from .desktop_knowledge import run_desktop_knowledge
 
 
 async def execute(payload, emit):
+    # Environment-specific proxy bypass lists can contain IPv6 exceptions that
+    # httpx 0.28.1 rejects. Normalize before worker execution so the model
+    # client construction reaches the real network path instead of failing
+    # before any request; valid proxies remain in effect.
+    normalize_no_proxy_environment()
     if payload.get('task') == 'knowledge':
         secrets = [value.get('apiKey', '') for name in ('provider', 'embedding')
                    if isinstance(value := payload.get(name), dict) and isinstance(value.get('apiKey'), str)]
