@@ -1,5 +1,5 @@
 <template>
-    <div class="pdf-ink-viewer">
+    <div class="pdf-ink-viewer" :class="{ 'ink-cached': !active }">
         <div class="ink-toolbar">
             <div class="ink-group">
                 <button
@@ -177,6 +177,8 @@ const props = defineProps({
     type: { type: String, default: '' },
     fileId: { type: [String, Number], default: '' },
     title: { type: String, default: '' },
+    // 退出笔记后父组件仍保留本实例；仅停用可见性、输入与快捷键。
+    active: { type: Boolean, default: true },
     // 测试可注入内存 API；生产固定走 inkApi，不新增另一套接口。
     api: { type: Object, default: () => inkApi }
 })
@@ -832,7 +834,7 @@ function onMore(command) {
 }
 
 function onKeydown(event) {
-    if (!inkReady.value || !(event.ctrlKey || event.metaKey)) return
+    if (!props.active || !inkReady.value || !(event.ctrlKey || event.metaKey)) return
     const target = event.target
     if (target?.closest?.('input, textarea, [contenteditable="true"]')) return
     const key = event.key.toLowerCase()
@@ -942,6 +944,10 @@ onBeforeUnmount(() => {
     display: flex;
     flex-direction: column;
     background: var(--ide-editor-bg, #f5f5f5);
+}
+.pdf-ink-viewer.ink-cached {
+    visibility: hidden;
+    pointer-events: none;
 }
 .ink-toolbar {
     display: flex;
