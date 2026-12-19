@@ -20,7 +20,8 @@ import { fileURLToPath } from 'node:url'
 export const PINNED_DSH_VERSION = '0.3.0-rc.4'
 export const KNOWN_DSH_PACKAGES = ['@deepseek-ai/dsh', '@deepseek-ai/dsh-desktop-host']
 export const BUNDLE_PACKAGE = '@pezmax/dsh-study'
-export const MASTER_KEY_ENV = 'PESMAX_ASSISTANT_MASTER_KEY'
+export const MASTER_KEY_ENV = 'PEZMAX_ASSISTANT_MASTER_KEY'
+export const LEGACY_MASTER_KEY_ENV = 'PESMAX_ASSISTANT_MASTER_KEY'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const DESKTOP_ROOT = resolve(dirname(SCRIPT_PATH), '..')
@@ -144,25 +145,34 @@ function pushError(report, code, message) {
 }
 
 function checkMasterKey(report, env) {
-    const raw = env[MASTER_KEY_ENV]
-    const trimmed = String(raw ?? '').trim()
-    if (!trimmed) {
+    const canonical = String(env[MASTER_KEY_ENV] ?? '').trim()
+    const legacy = String(env[LEGACY_MASTER_KEY_ENV] ?? '').trim()
+    if (!canonical && !legacy) {
         report.masterKeyState = 'missing'
         pushWarning(
             report,
             'master-key-optional',
-            `${MASTER_KEY_ENV} is not set; remember=true encrypted model-key storage is unavailable, in-memory keys remain possible`
+            `${MASTER_KEY_ENV} (or legacy ${LEGACY_MASTER_KEY_ENV}) is not set; remember=true encrypted model-key storage is unavailable, in-memory keys remain possible`
         )
         return
     }
+    if (canonical && legacy && canonical !== legacy) {
+        report.masterKeyState = 'invalid'
+        pushError(report, 'master-key-conflict', 'Both master-key names are set with different values; refuse to guess which key decrypts existing settings. Values are not printed')
+        return
+    }
+    const trimmed = canonical || legacy
     if (!/^[0-9a-fA-F]{64}$/.test(trimmed)) {
         report.masterKeyState = 'invalid'
         pushError(
             report,
             'master-key',
-            `${MASTER_KEY_ENV} must be exactly 64 hexadecimal characters; the value is not printed`
+            `${canonical ? MASTER_KEY_ENV : LEGACY_MASTER_KEY_ENV} must be exactly 64 hexadecimal characters; the value is not printed`
         )
         return
+    }
+    if (!canonical && legacy) {
+        pushNote(report, 'master-key-legacy', `Accepted legacy ${LEGACY_MASTER_KEY_ENV}; prefer ${MASTER_KEY_ENV} for new deployments. Both names unset or equal are compatible.`)
     }
     report.masterKeyState = 'valid'
 }
@@ -234,6 +244,18 @@ function checkCli(report, env) {
     const privacy = privatePathError('KADMIN_DSH_CLI', cliPath, env)
     if (privacy) {
         pushError(report, 'private-path', privacy)
+        return
+    }
+    // Node on PATH cannot read Electron's ASAR virtual filesystem. An ASAR CLI
+    // can only be accepted for an explicitly configured Electron executable;
+    // the backend's runtime version check validates the manifest in that host.
+    if (/[\\/]app\.asar[\\/]/i.test(cliPath)) {
+        if (report.nodeMode !== 'electron-run-as-node') {
+            pushError(report, 'cli-electron-runtime', 'An ASAR CLI path requires KADMIN_DSH_NODE to point to an Electron executable (ordinary Node cannot read app.asar)')
+            return
+        }
+        report.cliState = 'electron-asar'
+        pushNote(report, 'cli-electron-asar', 'Accepted an Electron ASAR CLI without pretending Node can stat it; the backend must validate its pinned manifest through Electron run-as-node')
         return
     }
     if (!isFile(cliPath)) {

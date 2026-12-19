@@ -29,6 +29,7 @@ const ASSISTANT_VARIABLES = [
     'KADMIN_ASSISTANT_BUNDLE_DIR',
     'KADMIN_ASSISTANT_STORAGE',
     'KADMIN_ASSISTANT_ALLOW_LOOPBACK',
+    'PEZMAX_ASSISTANT_MASTER_KEY',
     'PESMAX_ASSISTANT_MASTER_KEY'
 ]
 
@@ -95,13 +96,13 @@ test('env examples, compose, Dockerfile, package and docs keep assistant default
             assert.ok(text.includes(name), `${name} must be documented in env examples`)
         }
         assert.ok(text.includes('0.3.0-rc.4'), 'DSH runtime pin must be documented')
-        assert.equal(text.includes('PEZMAX_ASSISTANT_MASTER_KEY'), false, 'master key name must not be renamed')
+        assert.ok(text.includes('PEZMAX_ASSISTANT_MASTER_KEY'), 'canonical master key name is documented with legacy support')
     }
     for (const name of ASSISTANT_VARIABLES) {
         assert.ok(docs.includes(name), `${name} must be documented in docs/assistant-local.md`)
     }
     assert.ok(docs.includes('0.3.0-rc.4'), 'DSH runtime pin must be documented')
-    assert.equal(docs.includes('PEZMAX_ASSISTANT_MASTER_KEY'), false, 'master key name must not be renamed')
+    assert.ok(docs.includes('PEZMAX_ASSISTANT_MASTER_KEY'), 'docs explain canonical and legacy master key names')
 
     for (const [label, text] of [
         ['root .env.example', rootEnv],
@@ -444,6 +445,54 @@ test('master key validates length without echoing secrets and front dev env excl
     })
     assert.ok(errorCodes(devReport).includes('front-secret'))
     assert.equal(JSON.stringify(devReport).includes(sentinel), false)
+})
+
+test('canonical/legacy master-key names are compatible without guessing conflicting keys', () => {
+    const fixture = makeWorkspace()
+    try {
+        const options = { repoRoot: fixture.repoRoot, kAdminRoot: fixture.kAdminRoot }
+        const sentinels = { canonical: 'CANONICAL-SECRET-DO-NOT-ECHO', legacy: 'LEGACY-SECRET-DO-NOT-ECHO' }
+        const conflict = validateAssistantDeployment({
+            ...validEnv(fixture),
+            PEZMAX_ASSISTANT_MASTER_KEY: sentinels.canonical,
+            PESMAX_ASSISTANT_MASTER_KEY: sentinels.legacy
+        }, options)
+        assert.ok(errorCodes(conflict).includes('master-key-conflict'))
+        const serialized = JSON.stringify(conflict)
+        assert.equal(serialized.includes(sentinels.canonical), false)
+        assert.equal(serialized.includes(sentinels.legacy), false)
+
+        for (const env of [
+            { PESMAX_ASSISTANT_MASTER_KEY: '0'.repeat(64) },
+            { PEZMAX_ASSISTANT_MASTER_KEY: '0'.repeat(64), PESMAX_ASSISTANT_MASTER_KEY: '0'.repeat(64) }
+        ]) {
+            const report = validateAssistantDeployment({ ...validEnv(fixture), ...env }, options)
+            assert.deepEqual(report.errors, [])
+            assert.equal(report.masterKeyState, 'valid')
+            assert.equal(JSON.stringify(report).includes('0'.repeat(64)), false)
+        }
+    } finally {
+        rmSync(fixture.root, { recursive: true, force: true })
+    }
+})
+
+test('Electron can address an ASAR CLI but ordinary Node rejects the virtual path', () => {
+    const fixture = makeWorkspace()
+    try {
+        const options = { repoRoot: fixture.repoRoot, kAdminRoot: fixture.kAdminRoot }
+        const env = validEnv(fixture)
+        env.KADMIN_DSH_NODE = writeFixture(fixture.root, 'electron.exe', '// fixture Electron host\n')
+        env.KADMIN_DSH_CLI = join(fixture.root, 'runtime', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+        const electron = validateAssistantDeployment(env, options)
+        assert.deepEqual(electron.errors, [], JSON.stringify(electron.errors))
+        assert.equal(electron.nodeMode, 'electron-run-as-node')
+        assert.equal(electron.cliState, 'electron-asar')
+
+        const node = validateAssistantDeployment({ ...env, KADMIN_DSH_NODE: fixture.nodePath }, options)
+        assert.ok(errorCodes(node).includes('cli-electron-runtime'))
+    } finally {
+        rmSync(fixture.root, { recursive: true, force: true })
+    }
 })
 
 test('child_process check/dev dry-run never echo secrets and never write front storage or start services', () => {

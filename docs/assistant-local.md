@@ -13,16 +13,16 @@
 | `VITE_ASSISTANT_DLC` | 桌面端显式开关；可选 | 未设置即关闭 | 只有字符串 `'true'` 才显示学习助手 DLC 入口（`PezMax-Desktop/.env.development` 显式设为 `true`）。它只是前端入口开关，**不代表**后端执行服务已开启；不影响原后端地址。 |
 | `KADMIN_ASSISTANT_ENABLED` | 可选 | `false`（默认关闭） | 只有大小写不敏感的精确 `true` 才开启助手建表、运行时与 DSH worker。关闭时运行时不可用，历史/只读能力不额外启动执行服务。 |
 | `KADMIN_DSH_NODE` | 显式开启时必需，但可留空回退 PATH 的绝对 `node` | 未设置时 `exec.LookPath("node")` | 必须是绝对路径。主程序**不自带 Node**。可指向 Node 或 Electron 可执行文件：worker 始终设置 `ELECTRON_RUN_AS_NODE=1`，因此兼容 Electron run-as-node；但 CLI 若位于 `app.asar`，宿主需自行确认入口可见且版本匹配，当前 Go worker 不追加 `--expose-internals`。 |
-| `KADMIN_DSH_CLI` | 显式开启时**必需** | 无 | 必须是绝对路径，指向 `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-desktop-host` 的 CLI 入口；其上级 `package.json` 的 `version` 必须精确为 **`0.3.0-rc.4`**。主程序**不自带** CLI，不得用 `npm install @deepseek-ai/dsh` 或含糊的 `npm install` 当作可用且版本匹配的运行时；也不要伪造私有可分发 CLI 文件。 |
+| `KADMIN_DSH_CLI` | 显式开启时**必需** | 无 | 必须是绝对路径，指向 `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-desktop-host` 的 CLI 入口；其上级 `package.json` 的 `version` 必须精确为 **`0.3.0-rc.4`**。主程序**不自带** CLI，不得用 `npm install @deepseek-ai/dsh` 或含糊的 `npm install` 当作可用且版本匹配的运行时；也不要伪造私有可分发 CLI 文件。使用 Electron 安装目录 `app.asar/.../lib/bin.js` 时，`KADMIN_DSH_NODE` 必须是该 Electron 可执行文件；普通 Node 不能读取 ASAR。校验器不会虚假 stat ASAR 内文件，后端仍需通过 Electron Node 模式核验版本。 |
 | `KADMIN_DATUM_BASE_URL` | 可选 | `http://127.0.0.1:9033` | 助手目录/科目工具访问的 PezMax 目录基址。仅接受绝对 http(s) URL，禁止内嵌凭据、query、fragment。本机回环可用 http；远程必须 HTTPS。它不受 `KADMIN_ASSISTANT_ALLOW_LOOPBACK` 影响（该变量只约束模型地址）。 |
 | `KADMIN_ASSISTANT_BUNDLE_DIR` | 可选 | 相对后端工作目录的 `../PezMax-Agent/dsh`（从 `k_admin` 启动即仓库内 `PezMax-Agent/dsh`） | 必须是目录且含 `@pezmax/dsh-study` 的 `package.json`、`cordis.patch.yml`、`src/` 与 `skills/subject-manager/SKILL.md`。安装时只复制评审过的文件到会话隔离存储，不复制测试/临时文件，不写入现有用户 profile。 |
 | `KADMIN_ASSISTANT_STORAGE` | 可选 | 相对后端工作目录的 `data/assistant`（从 `k_admin` 启动即 `k_admin/data/assistant`） | 必须是**工作区内独立目录**（额外本地目录受限，不占用工作区以外路径），不能是仓库/项目/data 根目录。worker 会在其下按 `ownerHash` 与 `conversationID` 建私有目录并设置 `DSH_HOME`。**不能指向现有 `DSH_HOME`、`DSH_PROFILE_DIR`、`~/.dsh` 或 `auth.json`**；不能与它们重叠。 |
 | `KADMIN_ASSISTANT_ALLOW_LOOPBACK` | 可选 | `false` | 只有精确 `true` 才允许模型地址指向 loopback（`localhost`、`127.x`、`[::1]`）的 http/https，仅用于本机 mock/假模型 fixture。默认 `false` 与生产环境拒绝 loopback/私网/link-local 模型地址；远程模型地址必须 HTTPS，并依赖系统/Node 的正常证书校验。不要在生产打开。 |
-| `PESMAX_ASSISTANT_MASTER_KEY` | 可选；`remember=true` 加密保存模型 Key 时需要 | 空 | 必须恰好为 **64 位十六进制**（32 字节）。**保留既有拼写 `PESMAX_`，不要无兼容证据改名为 `PEZMAX_`**。只放在后端进程环境或 `k_admin` 侧 `.env`，绝不能写进 `VITE_*`、渲染进程、Electron 前端存储或 `.env.development`；错误信息也不回显其值。未设置时仍可使用 `remember=false` 的进程内模型 Key，但“在后端保存凭据”不可用。 |
+| `PEZMAX_ASSISTANT_MASTER_KEY` / `PESMAX_ASSISTANT_MASTER_KEY` | 可选；`remember=true` 加密保存模型 Key 时需要 | 空 | 必须恰好为 **64 位十六进制**（32 字节）。新部署优先用规范名 `PEZMAX_`；旧拼写 `PESMAX_` 保留兼容，可解密既有设置。同时设置且值不同会 fail-closed，绝不猜测应使用哪把 key。只放在后端进程环境或 `k_admin` 侧 `.env`，绝不能写进 `VITE_*`、渲染进程、Electron 前端存储或 `.env.development`；错误信息也不回显其值。未设置时仍可使用 `remember=false` 的进程内模型 Key，但“在后端保存凭据”不可用。 |
 
 补充边界：
 
-- `PESMAX_ASSISTANT_MASTER_KEY` 只用于后端对模型 API Key 做 AES-256-GCM 加密；模型 API Key 本身由用户在后端设置中提交，不进入前端持久化文件、不进入公开会话事件。
+- `PEZMAX_ASSISTANT_MASTER_KEY`（及兼容旧名 `PESMAX_ASSISTANT_MASTER_KEY`）只用于后端对模型 API Key 做 AES-256-GCM 加密；模型 API Key 本身由用户在后端设置中提交，不进入前端持久化文件、不进入公开会话事件。两个配置名不能持有不同的 key 值。
 - 真实证书/HTTPS 与真实模型供应商连通性**未在本地离线验收中运行**；需要用户填写自己的真实账号和 Key 后在客户端验证。
 - 所有示例只使用占位值或留空，不写真实 Key/Token/密码；`.env`、`.env.development` 中也不要提交真实密钥。
 
@@ -74,7 +74,8 @@
    $env:KADMIN_ASSISTANT_STORAGE = '<仓库绝对路径占位>/k_admin/data/assistant'
    $env:KADMIN_ASSISTANT_ALLOW_LOOPBACK = 'false'
    # 只有需要“在后端保存凭据”时才在本地生成并设置；不要把值写进文档/仓库
-   # $env:PESMAX_ASSISTANT_MASTER_KEY = '<本地生成的本机 64 位十六进制占位>'
+    # $env:PEZMAX_ASSISTANT_MASTER_KEY = '<本地生成的本机 64 位十六进制占位>'
+    # 已有旧部署也可继续仅设置 $env:PESMAX_ASSISTANT_MASTER_KEY，不能同时设置成不同的两把 key
    ```
 
    本地生成主密钥占位的方法（输出只在你的本机终端使用，不提交）：

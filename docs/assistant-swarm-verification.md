@@ -136,3 +136,47 @@ powershell -NoProfile -Command "if (-not (Test-Path docs/assistant-swarm-verific
 2. subjects-api/worker：按已有任务修科目并发删除/重命名（串行化或服务端原子操作），本 worktree 的离线测试只描述预期。
 3. DSH/projection owner：评估 `projection.js` 对 JSON 引号键值脱敏规则与 `scope === undefined` 声明可见面，并复跑真实 DSH_sdk-loopback smoke。
 4. 部署任务：统一 Docker `.env` 主 key env 拼写迁移，禁止打印真实 key；当前兼容逻辑遇到双 env 冲突会 fail-closed。
+
+## 主控整合后的补充复核（saiku/lead）
+
+以下为合并四方产物并实际补修后的现状；承接前面“独立工人”结果，不能修改历史分工或把未过验收的范围称为通过。
+
+### 已纳入 feat/assistant-dlc 的独立提交
+
+- 后端原子科目 API：`saiku/dlc-subjects-api` → `fdcac1b`（整合后 `d1f9551`）。
+- 客户端与显式 Skill：`saiku/dlc-subjects-client` → `fd6966f`（整合后 `38781de`）。
+- 边界与安全：`saiku/dlc-boundary` → `2ad8e61`（整合后 `efbcb84`）。
+- 默认关闭配置：`saiku/dlc-deployment` → `cdd9af3`（整合后 `70f6a9d`）。
+- 基线已先合入最新 main；当前分支与工作树均保留本地，没有 push。
+
+### 主控补修项
+
+- `POST /datum/assistant/subjects/manage` 以真实 `database/sql` 事务、`FOR UPDATE` 和 revision 约束把画像/会话写操作合为一处；runStoreTransaction 真实事务与仓库现有连接抽象一并复用。SQLite 事务/失败夹具覆盖回滚，未连接生产 PostgreSQL，不能据此宣称生产并发证明。
+- Agent 专属 subject tool registry 对未定义 scope 一律不暴露 `manage_subjects`；claim 用于预先调整步骤工具集合，真正 DSH `skill-invocation` 注入才授予执行；下一普通 prompt 撤销。离线与真实 DSH 进程均覆盖。
+- `projection.redactText` 可处理 JSON/引号包围 key 的 credential 赋值，不再只覆盖 `key:value`，同时忽略 reasoning、原始 tool arguments/result bodies。已补该形状的显式测试。
+- `saveProfile` / `saveModel` / `update` / `archive` / `refreshConversations` 在 await 后同时校验 `disposed`、owner epoch 与当前 view epoch，解决旧账号迟到响应回填。
+- 主密钥新规范名 `PEZMAX_ASSISTANT_MASTER_KEY` 与旧名 `PESMAX_ASSISTANT_MASTER_KEY` 同时支持；两者不同值拒绝，否则可以只配置任一；配置/compose/脚本/文档均同步，真实值始终不出现在日志、前端状态或本文件。
+- 部署检查允许真实 Electron 安装里的 `app.asar` CLI 路径，但只在配置了 Electron 可执行文件时接受，并交给后端 runtime 版本校验；普通 Node 遇到 ASAR 路径必拒绝，不以 existsSync 的假阴性代替校验，也不读系统 DSH profile。
+
+### 整合验收事实
+
+| 层级 | 实际命令/步骤 | 结果 | 边界 |
+|---|---|---|---|
+| Go | `go -C k_admin test ./internal/kadmin/assistant ./internal/kadmin/assistantdsh ./internal/kadmin/modules/datum ./internal/kadmin` | 全部 exit 0 | 存储事务使用可用 fake/sqlite 夹具；无生产 Postgres |
+| DSH 单元 | `node --test PezMax-Agent/dsh/test` | **29 pass / 0 fail** | 离线纯函数、state registry、projection、subject schema、权限撤销 |
+| Desktop 状态机/UI/边界 | `node --experimental-vm-modules --test PezMax-Desktop/tests/assistant-dlc-session.test.mjs PezMax-Desktop/tests/study-assistant-ui.test.mjs PezMax-Desktop/tests/assistant-boundary.test.mjs` | **31 pass / 0 fail** | 真实组件/纯状态机 + 合成 renderer；不等同登录应用/Electron E2E |
+| 开发配置 | `node --test PezMax-Desktop/tests/assistant-dev-config.test.mjs` | **10 pass / 0 fail** | 无副作用检查、默认 OFF、ASAR CLI、主 key 新/旧名兼容、前端 secret 隔离 |
+| Desktop 构建 | `npm --prefix PezMax-Desktop run build` | **exit 0**，产出 main/preload/renderer bundle | 构建报告里现有 duplicate `build:*` scripts 仅 warning，不属于本次接口错误 |
+| 真实 DSH 进程 | `PEZMAX_DSH_NODE/PEZMAX_DSH_CLI` 指向实际安装内容与 `0.3.0-rc.4` CLI，`node PezMax-Agent/dsh/scripts/smoke.mjs` | **exit 0**：6 个 fake provider 请求，2 个子进程正常 shutdown | loopback 假 provider/catalog/assistant API；不是云端或生产 provider |
+| Skill 权限生命周期 | 上述真实 SDK 请求 | 普通回合仅 `search_resources`；显式 Skill 回合 `manage_subjects` + `search_resources`；下一普通回合以及 resume 仅 `search_resources`；创建“大学英语”通过新 manage 路由成功 | 用户必须由真实消息显式调用 `/subject-manager`，不允许自动管理 |
+| 浏览器 DOM（隔离预览的真实组件） | `node interaction.mjs` | exit 0，create \"大学英语\"、rename \"英语\"、delete 后返回默认工作区、拖拽排序、将会话移到另一科目、复制文本与编辑后重发 | 使用合成 DragEvent 与假 API；不是实际用户指针/真实账密/真实后端 |
+| 配置静态解析 | 用本地已有 `js-yaml` 解析 root/k_admin compose | root 7 services，k_admin 5 services；助手 flag 和双 master env 映射存在 | **未安装 Docker CLI，未执行原生 `docker compose config --quiet`，更未构建/启动容器** |
+| 开发启动检查 | `node PezMax-Desktop/scripts/assistant-dev.mjs check`（当前进程 KADMIN 默认 OFF）及 `npm --prefix PezMax-Desktop run assistant:dev -- --dry-run` | 两个命令均 exit 0，不启服务、不开端口、不读取现有 profile | Desktop 的 `VITE_ASSISTANT_DLC=true` 仅开发打开；真实 Go/模型/目录配置仍需用户提供后才能联调 |
+
+### 仍必须保留的边界
+
+- 尚未进行真实登录 Desktop + Go + 数据库 + 远程 provider + 云目录的端到端；不以 loopback 和假 API 冒充这些。
+- 后端 SQL 锁/事务路径有单测与 SQLite 证明，但没有验证生产 PostgreSQL 的并发和锁语义。
+- 组件真实渲染可通过预览工程访问，尚未在真实应用 Launcher 中验收前端 Vite DLC 开关和登录/网络联调。
+- 用户拖拽时仍按后端 updated_at 持久化同科目内会话的排列；未做 DSH 的 pin/unpin、历史滑出、搜索、fork、全部 archive/unarchive 高级交互。
+- 捕获 `runStoreTransaction` 的事务边界，不等于每步旧 profile/conversation 接口升级成事务：保留默认旧 API 兼容；所有新 subject action 应走 manage endpoint。
