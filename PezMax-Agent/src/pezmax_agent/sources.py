@@ -6,7 +6,7 @@ by their business resource id so each receiving device resolves a fresh,
 authenticated link instead of reusing a possibly expired presigned URL.
 """
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import Field
 
@@ -14,6 +14,9 @@ from .reading_schema import StrictOutput
 
 MAX_SOURCES = 20
 SourceKind = Literal['web', 'catalog_file', 'catalog_ebook', 'knowledge']
+_UNSAFE_QUERY_KEYS = frozenset({'token', 'access_token', 'api_key', 'apikey', 'key', 'bearer',
+                                'secret', 'password', 'sig', 'signature', 'authorization'})
+_UNSAFE_QUERY_MARKERS = ('bearer', 'access_token', 'api_key', 'apikey', 'token=', 'secret=', 'auth=')
 
 
 class Source(StrictOutput):
@@ -42,6 +45,12 @@ def _safe_href(value):
         if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname:
             return None
         if parsed.username is not None or parsed.password is not None:
+            return None
+        raw_query = parsed.query.lower()
+        if any(marker in raw_query for marker in _UNSAFE_QUERY_MARKERS):
+            return None
+        if any(key.lower() in _UNSAFE_QUERY_KEYS or 'bearer ' in value.lower()
+               for key, value in parse_qsl(parsed.query, keep_blank_values=True)):
             return None
     except ValueError:
         return None

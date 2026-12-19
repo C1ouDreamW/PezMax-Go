@@ -110,6 +110,8 @@ class SourcesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(web_source('bad', 'javascript:alert(1)'))
         self.assertIsNone(web_source('bad', 'https://user:pass@example.test/private'))
         self.assertIsNone(web_source('bad', 'data:text/html,secret'))
+        self.assertIsNone(web_source('bad', 'https://example.test/path?token=secret'))
+        self.assertIsNone(web_source('bad', 'https://example.test/path?API_KEY=secret'))
         self.assertIsNone(web_source('', 'https://example.test'))
         source = web_source('A[title]', 'https://example.test/a?q=1')
         self.assertEqual(source, {"id": "s1", "kind": "web", "title": "A[title]",
