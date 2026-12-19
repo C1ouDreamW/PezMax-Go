@@ -82,7 +82,7 @@ test('compose example is optional/default OFF with independent DB/volumes, expos
     assert.match(compose, /user:\s*"node"/)
     assert.match(compose, /assistant-postgres:/)
     assert.match(compose, /POSTGRES_DB:\s*\$\{ASSISTANT_DB_NAME:-assistantd\}/)
-    assert.match(compose, /POSTGRES_USER:\s*\$\{ASSISTANT_DB_USER:-assistantd\}/)
+    assert.match(compose, /POSTGRES_USER:\s*\$\{ASSISTANT_BOOTSTRAP_USER:-assistant_root\}/)
     assert.match(compose, /assistant_pgdata:\/var\/lib\/postgresql\/data/)
     assert.match(compose, /assistant_dsh_home:\/var\/lib\/assistantd\/dsh/)
     assert.match(compose, /context:\s*\$\{ASSISTANT_WORKSPACE_ROOT:-\.\.\/\.\.\}/)
@@ -108,6 +108,8 @@ test('assistantd env example is placeholder-only, default OFF and uses clear ASS
         'ASSISTANT_DB_PORT',
         'ASSISTANT_DB_NAME',
         'ASSISTANT_DB_USER',
+        'ASSISTANT_BOOTSTRAP_USER',
+        'ASSISTANT_DB_ADMIN_PASSWORD',
         'ASSISTANT_DB_PASSWORD',
         'ASSISTANT_DB_SSLMODE',
         'ASSISTANT_MODEL_MASTER_KEY',
@@ -121,7 +123,8 @@ test('assistantd env example is placeholder-only, default OFF and uses clear ASS
     assert.equal(vars.ASSISTANT_ENABLED, 'false')
     assert.equal(vars.ASSISTANT_ALLOW_LOOPBACK, 'false')
     assert.equal(vars.ASSISTANT_DB_NAME, 'assistantd')
-    assert.equal(vars.ASSISTANT_DB_USER, 'assistantd')
+    assert.equal(vars.ASSISTANT_DB_USER, 'assistant_app')
+    assert.equal(vars.ASSISTANT_BOOTSTRAP_USER, 'assistant_root')
     assert.equal(vars.ASSISTANT_DSH_VERSION, '0.3.0-rc.4')
     assert.equal(vars.ASSISTANT_DSH_HOME, '/var/lib/assistantd/dsh')
     assert.equal(vars.ASSISTANT_BUNDLE_DIR, '/opt/assistantd/bundle')

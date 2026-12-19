@@ -34,7 +34,7 @@ services:
       ASSISTANT_DB_HOST: assistant-postgres
       ASSISTANT_DB_PORT: "5432"
       ASSISTANT_DB_NAME: ${ASSISTANT_DB_NAME:-assistantd}
-      ASSISTANT_DB_USER: ${ASSISTANT_DB_USER:-assistantd}
+      ASSISTANT_DB_USER: ${ASSISTANT_DB_USER:-assistant_app}
       ASSISTANT_DB_PASSWORD: ${ASSISTANT_DB_PASSWORD:-}
       ASSISTANT_DB_SSLMODE: ${ASSISTANT_DB_SSLMODE:-disable}
       ASSISTANT_MODEL_MASTER_KEY: ${ASSISTANT_MODEL_MASTER_KEY:-}
@@ -69,8 +69,8 @@ services:
     restart: "no"
     environment:
       POSTGRES_DB: ${ASSISTANT_DB_NAME:-assistantd}
-      POSTGRES_USER: ${ASSISTANT_DB_USER:-assistantd}
-      POSTGRES_PASSWORD: ${ASSISTANT_DB_PASSWORD:-}
+      POSTGRES_USER: ${ASSISTANT_BOOTSTRAP_USER:-assistant_root}
+      POSTGRES_PASSWORD: ${ASSISTANT_DB_ADMIN_PASSWORD:-}
       TZ: Asia/Shanghai
       PGTZ: Asia/Shanghai
     volumes:
