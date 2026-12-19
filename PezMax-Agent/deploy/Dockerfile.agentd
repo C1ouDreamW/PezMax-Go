@@ -1,0 +1,70 @@
+# Standalone assistant service image. Build context is the repository root:
+#   docker build -f PezMax-Agent/deploy/Dockerfile.agentd -t pezmax-assistantd:<sha> .
+#
+# The main production k_admin image must not include Node, DSH, or the study
+# bundle. This image intentionally owns those runtime pieces separately.
+# Main entry contract: PezMax-Agent/cmd/assistantd (provided by the future
+# service worker; it is not implemented by this deployment-only change).
+
+FROM golang:1.22-bookworm AS build
+
+WORKDIR /src
+# Copy the Go module and its local GoAdmin adapter seam together because
+# PezMax-Agent/go.mod replaces github.com/GoAdminGroup/go-admin with ../k_admin.
+COPY PezMax-Agent /src/PezMax-Agent
+COPY k_admin /src/k_admin
+
+WORKDIR /src/PezMax-Agent
+# -mod=mod lets this self-contained image resolve the local replace and write
+# container-local go.sum updates; the host module files are never modified.
+ENV CGO_ENABLED=0 GOFLAGS=-mod=mod GOTOOLCHAIN=local
+RUN go build -trimpath -ldflags='-s -w' -o /out/assistantd ./cmd/assistantd
+
+FROM node:24-bookworm-slim AS runtime
+
+ENV NODE_ENV=production \
+    ASSISTANT_ENABLED=false \
+    ASSISTANT_LISTEN_ADDR=0.0.0.0:9034 \
+    ASSISTANT_ALLOW_LOOPBACK=false \
+    ASSISTANT_BUNDLE_DIR=/opt/assistantd/bundle \
+    ASSISTANT_DSH_HOME=/var/lib/assistantd/dsh \
+    ASSISTANT_DSH_PACKAGE=/opt/dsh/node_modules/@deepseek-ai/dsh \
+    ASSISTANT_DSH_VERSION=0.3.0-rc.4 \
+    ASSISTANT_NODE_BIN=/usr/local/bin/node
+
+WORKDIR /opt/assistantd
+
+# Two distinct empty npm config files plus an isolated HOME prevent npm from
+# reading the runner's user/global npmrc credentials. Scripts are disabled so
+# package lifecycle hooks cannot run during the image build.
+RUN install -d -m 0755 /opt/dsh /opt/assistantd && \
+    install -d -m 0700 -o node -g node /var/lib/assistantd/dsh && \
+    mkdir -p /tmp/npm-home && \
+    : > /tmp/npm-user.npmrc && \
+    : > /tmp/npm-global.npmrc && \
+    HOME=/tmp/npm-home npm install \
+        --prefix /opt/dsh \
+        --ignore-scripts \
+        --no-audit \
+        --no-fund \
+        --userconfig=/tmp/npm-user.npmrc \
+        --globalconfig=/tmp/npm-global.npmrc \
+        @deepseek-ai/dsh@0.3.0-rc.4 && \
+    node -e "const p=require('/opt/dsh/node_modules/@deepseek-ai/dsh/package.json'); if (p.name !== '@deepseek-ai/dsh' || p.version !== '0.3.0-rc.4') { console.error('DSH package verification failed'); process.exit(1); }" && \
+    rm -rf /tmp/npm-home /tmp/npm-user.npmrc /tmp/npm-global.npmrc /root/.npm
+
+# The service expects the pinned study bundle at ASSISTANT_BUNDLE_DIR.
+COPY --chown=node:node PezMax-Agent/dsh /opt/assistantd/bundle
+COPY --from=build /out/assistantd /usr/local/bin/assistantd
+RUN chmod 0755 /usr/local/bin/assistantd
+
+# Read-only root filesystem deployments write only /tmp and the dedicated DSH
+# home volume. The container never binds an existing host user DSH profile or
+# credential file.
+USER node
+EXPOSE 9034
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:9034/readyz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["/usr/local/bin/assistantd"]

@@ -1,0 +1,93 @@
+# Optional standalone assistant profile for lab/template validation.
+# Default is OFF: the services below only start with an explicit
+#   docker compose -f PezMax-Agent/deploy/docker-compose.assistantd.yml --profile assistant up
+# and ASSISTANT_ENABLED stays false unless the deployer explicitly sets true.
+# This file never uses the main business PostgreSQL, MinIO, Redis, or volumes.
+
+name: pezmax-assistantd
+
+services:
+  assistantd:
+    profiles: ["assistant"]
+    build:
+      context: ../..
+      dockerfile: PezMax-Agent/deploy/Dockerfile.agentd
+    image: pezmax-assistantd:${ASSISTANT_IMAGE_SHA:-local-placeholder}
+    restart: "no"
+    # Read-only root filesystem: only /tmp (tmpfs) and the dedicated DSH home
+    # named volume are writable. No host user DSH profile or credential bind mount exists.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "node"
+    environment:
+      ASSISTANT_ENABLED: ${ASSISTANT_ENABLED:-false}
+      ASSISTANT_LISTEN_ADDR: "0.0.0.0:9034"
+      ASSISTANT_ALLOW_LOOPBACK: ${ASSISTANT_ALLOW_LOOPBACK:-false}
+      ASSISTANT_PLATFORM_BASE_URL: ${ASSISTANT_PLATFORM_BASE_URL:-https://platform.example.invalid}
+      ASSISTANT_DB_HOST: assistant-postgres
+      ASSISTANT_DB_PORT: "5432"
+      ASSISTANT_DB_NAME: ${ASSISTANT_DB_NAME:-assistantd}
+      ASSISTANT_DB_USER: ${ASSISTANT_DB_USER:-assistantd}
+      ASSISTANT_DB_PASSWORD: ${ASSISTANT_DB_PASSWORD:-}
+      ASSISTANT_DB_SSLMODE: ${ASSISTANT_DB_SSLMODE:-disable}
+      ASSISTANT_MODEL_MASTER_KEY: ${ASSISTANT_MODEL_MASTER_KEY:-}
+      ASSISTANT_DSH_HOME: /var/lib/assistantd/dsh
+      ASSISTANT_BUNDLE_DIR: /opt/assistantd/bundle
+      ASSISTANT_DSH_PACKAGE: /opt/dsh/node_modules/@deepseek-ai/dsh
+      ASSISTANT_DSH_VERSION: "0.3.0-rc.4"
+      ASSISTANT_NODE_BIN: /usr/local/bin/node
+    # Container-internal port only. Publishing to the host requires a separate,
+    # reviewed override/reverse proxy; this example never publishes 9034.
+    expose:
+      - "9034"
+    volumes:
+      - assistant_dsh_home:/var/lib/assistantd/dsh
+    networks:
+      - assistant
+    depends_on:
+      assistant-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9034/readyz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # Lab-only independent assistant database. It has its own role, database,
+  # named volume, and dedicated network; it is never the main business DB.
+  assistant-postgres:
+    profiles: ["assistant"]
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      POSTGRES_DB: ${ASSISTANT_DB_NAME:-assistantd}
+      POSTGRES_USER: ${ASSISTANT_DB_USER:-assistantd}
+      POSTGRES_PASSWORD: ${ASSISTANT_DB_PASSWORD:-}
+      TZ: Asia/Shanghai
+      PGTZ: Asia/Shanghai
+    volumes:
+      - assistant_pgdata:/var/lib/postgresql/data
+    networks:
+      - assistant
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  assistant_pgdata:
+    name: pezmax-assistant-pgdata
+  assistant_dsh_home:
+    name: pezmax-assistant-dsh-home
+
+networks:
+  assistant:
+    name: pezmax-assistant

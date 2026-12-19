@@ -495,6 +495,42 @@ test('Electron can address an ASAR CLI but ordinary Node rejects the virtual pat
     }
 })
 
+test('desktop development env accepts only bounded site/HTTPS/loopback assistant API URLs', () => {
+    const base = 'VITE_ASSISTANT_DLC=true\nVITE_APP_TARGET_URL=https://pezmax.example\nVITE_APP_BASE_API=/dev-api\n'
+    for (const value of [
+        undefined,
+        '/datum/assistant',
+        '/gateway/assistant/',
+        'https://assistant.example.invalid/api',
+        'http://127.0.0.1:9034'
+    ]) {
+        const report = validateDesktopDevelopment({
+            envFileText: value === undefined ? base : `${base}VITE_ASSISTANT_API_URL=${value}\n`
+        })
+        assert.deepEqual(report.errors, [], `must accept ${String(value)}`)
+    }
+    for (const value of [
+        'http://assistant.example.invalid',
+        'http://10.0.0.1:9034',
+        '//evil.example/path',
+        '/../assistant',
+        'javascript:alert(1)',
+        'https://user:pass@assistant.example.invalid',
+        'https://assistant.example.invalid/?x=1',
+        `https://assistant.example.invalid/${'a'.repeat(2049)}`
+    ]) {
+        const report = validateDesktopDevelopment({
+            envFileText: `${base}VITE_ASSISTANT_API_URL=${value}\n`
+        })
+        assert.equal(
+            errorCodes(report).includes('front-assistant-url'),
+            true,
+            `must reject ${value}`
+        )
+        assert.equal(JSON.stringify(report).includes(value), false)
+    }
+})
+
 test('child_process check/dev dry-run never echo secrets and never write front storage or start services', () => {
     const sentinel = 'CHILD-PROCESS-SECRET-SENTINEL-DO-NOT-ECHO'
     const desktopEnvPath = join(DESKTOP_ROOT, '.env.development')
