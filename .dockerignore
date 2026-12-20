@@ -1,0 +1,14 @@
+.git
+.env
+**/.env
+**/node_modules
+**/out
+**/dist
+**/.venv
+**/venv
+**/__pycache__
+**/*.exe
+PezMax-Desktop/vendor
+PezMax-Desktop/tests
+PezMax-Agent/tests
+PezMax-Agent/evals

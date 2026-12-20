@@ -95,8 +95,9 @@ services:
   # 本机开发（Go 直跑宿主机）无需此服务，LibreOffice 改为宿主机安装。
   kadmin:
     build:
-      context: ./k_admin
-      dockerfile: Dockerfile.app
+      # Root context: k_admin/go.mod replaces ../PezMax-Agent with a local module.
+      context: .
+      dockerfile: k_admin/Dockerfile.app
       extra_hosts:
         - "host.docker.internal:host-gateway"
       args:

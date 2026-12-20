@@ -4,11 +4,18 @@
 #   docker compose --profile app up -d kadmin
 
 # ---------- 构建阶段 ----------
+# 构建上下文必须是仓库根目录：k_admin/go.mod 通过 ../PezMax-Agent 引用了
+# 相邻 Go module，context 只有 k_admin 时 `go mod download` 找不到它。
 FROM golang:1.22-bookworm AS build
 WORKDIR /src
-COPY go.mod go.sum ./
+COPY k_admin/go.mod k_admin/go.sum ./k_admin/
+COPY PezMax-Agent/go.mod PezMax-Agent/go.sum ./PezMax-Agent/
+WORKDIR /src/k_admin
 RUN go mod download
-COPY . .
+WORKDIR /src
+COPY k_admin ./k_admin
+COPY PezMax-Agent ./PezMax-Agent
+WORKDIR /src/k_admin
 RUN CGO_ENABLED=0 go build -trimpath -o /out/k_admin .
 
 # ---------- 运行阶段 ----------

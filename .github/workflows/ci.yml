@@ -113,8 +113,11 @@ jobs:
           PID=$!
           trap 'kill $PID 2>/dev/null || true' EXIT
           ready=0
-          for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:9033/admin >/dev/null 2>&1; then ready=1; break; fi
+          for i in $(seq 1 90); do
+            # Any HTTP response means the listener is ready; /admin may redirect
+            # or be unavailable when the old admin UI is disabled. Do not let a
+            # proxy intercept loopback readiness checks.
+            if curl --noproxy '*' -sS -o /dev/null http://127.0.0.1:9033/ 2>/dev/null; then ready=1; break; fi
             sleep 1
           done
           if [ "$ready" != "1" ]; then
@@ -179,7 +182,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash -n deploy/cd/deploy-luminous.sh deploy/tests/test-edge-egress.sh
       - run: docker compose --profile app --profile edge config --quiet
-      - run: docker build -t pezmax-go-kadmin:ci -f k_admin/Dockerfile.app k_admin
+      - run: docker build -t pezmax-go-kadmin:ci -f k_admin/Dockerfile.app .
       - run: docker build -t pezmax-go-admin-web:ci -f k_admin/admin-web/Dockerfile k_admin/admin-web
       - run: docker build -t pezmax-go-edge:ci -f deploy/Dockerfile.edge deploy
       - run: docker pull nginx:1.27-alpine
