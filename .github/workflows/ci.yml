@@ -49,7 +49,7 @@ jobs:
       - run: go build -o /tmp/pezmax ./cmd/pezmax
 
   integration:
-    name: integration (postgres+redis+minio)
+    name: integration (postgres+redis)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -63,18 +63,6 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d pezmax"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      minio:
-        image: minio/minio:latest
-        env:
-          MINIO_ROOT_USER: pezmax
-          MINIO_ROOT_PASSWORD: pezmax123
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "curl -f http://localhost:9000/minio/health/live"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
