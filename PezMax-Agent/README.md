@@ -1,5 +1,7 @@
 # PezMax Agent
 
+> **默认主线已变更（2026-12-20）**：嵌入式学习助手默认不在 PezMax 桌面暴露或初始化。现行轻量方案是 [`PezMax-CLI`](../PezMax-CLI/README.md)（PezMax 只读工具/工作区清单）+ DSH [`exam-review`](../skills/exam-review/SKILL.md) skill；见 [轻量复习架构](../docs/exam-review-architecture.md)。本模块保留为旧实验/归档运行时（桌面需显式 `VITE_LEGACY_LIBRARIAN=1` 才会加载），不要在此处继续叠加新默认功能。
+
 独立的 Python + LangGraph 智能体模块。负责理解资料需求、调用模型、检索 Go 目录接口、控制工具次数和生成回答。Electron 使用 stdio 启动本地子进程，Vue/Ant Design 展示会话、阅读结果与真实资源卡片。
 
 0.2 新增可选 **FastAPI 服务、官方 MCP SDK 2.x 只读服务和持久化文档 RAG**。支持显式导入 PDF/EPUB/文本、本地中文 BM25、BYOK 向量与 RRF 融合，以及跨文档引用核验问答。详见[可行性与设计](docs/service-design.md)、[安装与接口使用](docs/service.md)。HTTP/MCP 入口使用 `service` extra。

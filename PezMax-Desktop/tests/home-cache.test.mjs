@@ -394,65 +394,25 @@ test('home retains both paper tabs and does not initialize again after repeated 
     assert.equal(editor.props.openTabs.length, 2)
 })
 
-test('assistant cards open all resource kinds in the existing editor and preserve both workspaces', async (t) => {
+test('legacy assistant entry is retired by default and material tabs still work', async (t) => {
     const workspace = await createWorkspace()
     t.after(workspace.dispose)
+    await workspace.navigate('/index?view=assistant')
+    assert.equal(workspace.instances.get('AssistantWorkspace'), undefined)
+    assert.equal(workspace.instances.get('LibrarianSlot'), undefined)
+    assert.equal(workspace.instances.get('DlcCenter'), undefined)
     await workspace.openPaper('paper-1')
     const editor = workspace.instances.get('MainEditor')
-    await workspace.navigate('/index?view=assistant')
-    const assistant = workspace.instances.get('AssistantWorkspace')
-    assert.ok(assistant)
-    assert.equal(assistant.props.active, true)
-    assert.equal(workspace.instances.get('MainEditor'), editor)
-    for (const [view, node, expectedUrl] of [
-        ['explorer', { type: 'file', id: 'file-71', rawId: 71, label: '数学.pdf', url: '/papers/math.pdf', fileExt: 'pdf', fileInfo: { fileId: 71 } }, '/papers/math.pdf'],
-        ['ebook', { type: 'ebook', id: 'ebook-72', rawId: 72, label: '教材', fileExt: 'epub', originalData: { ebookId: 72 } }, '/ebook/72'],
-        ['bookmark', { type: 'bookmark', id: 'bookmark-73', rawId: 73, label: '学习网站', url: 'https://example.com/learn' }, 'https://example.com/learn']
-    ]) {
-        const navigated = new Promise((resolve) => {
-            const removeHook = workspace.router.afterEach((_to, _from, failure) => { removeHook(); resolve(failure) })
-        })
-        assistant.emit('open-resource', node)
-        assert.equal(await navigated, undefined)
-        await workspace.flush()
-        assert.equal(editor.props.openTabs.at(-1).id, node.id, 'assistant card should reach the preview handler')
-        assert.equal(workspace.router.currentRoute.value.query.view, view)
-        assert.equal(editor.props.activeTab, node.id)
-        assert.equal(editor.props.openTabs.at(-1).url, expectedUrl)
-        assert.equal(assistant.props.active, false)
-        await workspace.navigate('/index?view=assistant')
-        assert.equal(workspace.instances.get('AssistantWorkspace'), assistant)
-        assert.equal(workspace.instances.get('MainEditor'), editor)
-    }
-    assert.equal(editor.props.openTabs.length, 4)
-    assert.equal(workspace.calls.editorMounts, 1)
-    assert.equal(workspace.calls.editorUnmounts, 0)
+    assert.equal(editor.props.openTabs.length, 1)
 })
 
-test('platform knowledge citations retain the versioned URL and position when opening or revisiting a tab', async (t) => {
+test('retired librarian route does not mount the embedded workspace', async (t) => {
     const workspace = await createWorkspace()
     t.after(workspace.dispose)
-    for (const kind of ['file', 'ebook']) {
-        const id = kind === 'file' ? '9007199254740993' : '72'
-        await workspace.navigate('/index?view=assistant')
-        const assistant = workspace.instances.get('AssistantWorkspace')
-        const node = { type: kind, id: `${kind}-${id}`, rawId: id, label: 'Synthetic reference',
-            fileExt: kind === 'file' ? 'pdf' : 'epub', url: `https://catalog.example/datum/knowledge/content?kind=${kind}&id=${id}&revision=v1`,
-            knowledgeLocation: 2, knowledgeRevision: 'v1', fileInfo: { fileId: id }, originalData: { ebookId: id } }
-        assistant.emit('open-resource', node)
-        await workspace.flush()
-        const editor = workspace.instances.get('MainEditor')
-        const tab = editor.props.openTabs.find(item => item.id === node.id)
-        assert.equal(tab.url, node.url)
-        assert.equal(tab.knowledgeCitation.location, 2)
-        await workspace.navigate('/index?view=assistant')
-        assistant.emit('open-resource', { ...node, url: node.url.replace('v1', 'v2'), knowledgeLocation: 3, knowledgeRevision: 'v2' })
-        await workspace.flush()
-        assert.equal(editor.props.openTabs.filter(item => item.id === node.id).length, 1)
-        assert.equal(tab.url, node.url.replace('v1', 'v2'))
-        assert.equal(tab.knowledgeCitation.location, 3)
-        assert.equal(tab.knowledgeCitation.revision, 'v2')
-    }
+    await workspace.navigate('/index?view=librarian')
+    assert.equal(workspace.instances.get('LibrarianSlot'), undefined)
+    assert.equal(workspace.instances.get('AssistantWorkspace'), undefined)
+    assert.ok(workspace.instances.get('MainEditor'))
 })
 
 test('tree filename search keeps the folder path and clearing it restores the local tree without requests', async (t) => {
@@ -475,12 +435,10 @@ test('tree filename search keeps the folder path and clearing it restores the lo
     assert.equal(workspace.calls.tree, requests)
 })
 
-test('assistant navigation keeps shortcuts from closing hidden tabs and keeps upload routes in sync', async (t) => {
+test('home shortcuts close tabs and keep upload routes in sync without the legacy assistant', async (t) => {
     const workspace = await createWorkspace()
     t.after(workspace.dispose)
     await workspace.openPaper('paper-1')
-    await workspace.navigate('/index?view=assistant')
-    const assistant = workspace.instances.get('AssistantWorkspace')
     const editor = workspace.instances.get('MainEditor')
     workspace.window.electronAPI.getSettings = async () => ({ shortcuts: { closeTab: 'CommandOrControl+W', upload: 'CommandOrControl+U' } })
     const dispatchShortcut = (key) => {
@@ -490,7 +448,7 @@ test('assistant navigation keeps shortcuts from closing hidden tabs and keeps up
     }
     dispatchShortcut('w')
     await workspace.flush()
-    assert.equal(editor.props.openTabs.length, 1)
+    assert.equal(editor.props.openTabs.length, 0)
     const navigated = new Promise((resolve) => {
         const removeHook = workspace.router.afterEach(() => { removeHook(); resolve() })
     })
@@ -499,9 +457,7 @@ test('assistant navigation keeps shortcuts from closing hidden tabs and keeps up
     await workspace.flush()
     assert.equal(workspace.router.currentRoute.value.query.view, 'upload')
     await workspace.navigate('/index?view=assistant')
-    assert.equal(assistant.props.active, true)
-    assert.equal(workspace.instances.get('AssistantWorkspace'), assistant)
-    assert.equal(editor.props.openTabs.length, 1)
+    assert.equal(workspace.instances.get('AssistantWorkspace'), undefined)
 })
 
 test('a cached home consumes a favorite preview once and ignores other routes query changes', async (t) => {

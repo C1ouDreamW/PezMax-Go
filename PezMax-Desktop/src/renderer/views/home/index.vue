@@ -4,6 +4,7 @@
       <ActivityBar
         :active-view="activeView"
         :librarian-ready="librarianReady"
+        :show-legacy-study="legacyLibrarianEnabled"
         @change-view="handleViewChange"
         @open-donate="donateVisible = true"
         @open-settings="settingsVisible = true"
@@ -11,7 +12,7 @@
         @open-librarian="openLibrarian"
       />
 
-      <div v-if="librarianReady" v-show="activeView === 'librarian'" class="librarian-workspace-host">
+      <div v-if="legacyLibrarianEnabled && librarianReady" v-show="activeView === 'librarian'" class="librarian-workspace-host">
         <LibrarianSlot v-if="activeView === 'librarian'" />
       </div>
 
@@ -94,7 +95,7 @@
 
     <!-- 全局设置模块弹窗 -->
     <SettingsModal v-model="settingsVisible" />
-    <DlcCenter v-model="dlcVisible" @changed="refreshLibrarian" @open="openLibrarian" />
+    <DlcCenter v-if="legacyLibrarianEnabled" v-model="dlcVisible" @changed="refreshLibrarian" @open="openLibrarian" />
     <DonateModal v-model="donateVisible" />
 
     <ReportFileDialog
@@ -160,7 +161,6 @@ import MainEditor from './components/MainEditor.vue'
 import FileInfoDrawer from './components/FileInfoDrawer.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import DlcCenter from './components/DlcCenter.vue'
-import { dlcCall, dlcErrorText } from '@/api/dlc'
 import LibrarianSlot from '@/components/assistant/LibrarianSlot.vue'
 import { sortFileTree } from '@/utils/fileTreeSort.mjs'
 import { searchFileTree } from '@/utils/file-tree-search.mjs'
@@ -193,6 +193,11 @@ const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 
+// 嵌入式 Librarian 已退出默认主线：默认只有资料浏览/下载，深度复习使用
+// DSH 的 exam-review skill + 本地目录。这里保留按需回看旧 lab 的构建开关，
+// 不再在默认构建中显示入口、初始化 DLC 或发起任何 DLC/Agent 请求。
+const legacyLibrarianEnabled = import.meta.env.VITE_LEGACY_LIBRARIAN === '1'
+
 const normalizeView = (v) => {
   if (
     v === 'explorer' ||
@@ -201,7 +206,7 @@ const normalizeView = (v) => {
     v === 'bookmark' ||
     v === 'reportUser' ||
     v === 'ebook' ||
-    v === 'librarian' ||
+    (v === 'librarian' && legacyLibrarianEnabled) ||
     v === 'none'
   ) return v
   return 'explorer'
@@ -219,13 +224,16 @@ const donateVisible = ref(false)
 const librarianReady = ref(false)
 let disposeDlcResourceListener = () => {}
 watch(() => userStore.token, (token) => {
+  if (!legacyLibrarianEnabled) return
   if (!token) void window.electronAPI?.dlc?.closeAll?.()
   void refreshLibrarian()
 })
 
 async function refreshLibrarian() {
+  if (!legacyLibrarianEnabled) { librarianReady.value = false; return }
   if (!userStore.token) { librarianReady.value = false; return }
   try {
+    const { dlcCall } = await import('@/api/dlc')
     const installed = await dlcCall('installed')
     librarianReady.value = Array.isArray(installed) &&
       installed.some(item => item.id === 'study-assistant' && item.enabled && item.slot === 'assistant.workspace')
@@ -235,11 +243,14 @@ async function refreshLibrarian() {
   }
 }
 async function openLibrarian() {
+  if (!legacyLibrarianEnabled) return
   if (!userStore.token) { ElMessage.warning('请先登录'); return }
   try {
+    const { dlcCall } = await import('@/api/dlc')
     await dlcCall('open', { token: userStore.token, userId: String(userStore.id ?? ''), nickName: userStore.nickName || '' }, 'study-assistant')
     if (activeView.value !== 'librarian') void router.push({ path: '/index', query: { view: 'librarian' } })
   } catch (error) {
+    const { dlcErrorText } = await import('@/api/dlc')
     ElMessage.error(dlcErrorText(error))
     void refreshLibrarian()
   }
@@ -951,10 +962,12 @@ const openLocalPreview = async (files) => {
 
 onMounted(async () => {
   window.addEventListener('favorite-updated', handleFavoriteUpdated)
-  disposeDlcResourceListener = window.electronAPI?.dlc?.onOpenResource?.((resource) => {
-    void openAssistantResource(resource)
-  }) || (() => {})
-  await refreshLibrarian()
+  if (legacyLibrarianEnabled) {
+    disposeDlcResourceListener = window.electronAPI?.dlc?.onOpenResource?.((resource) => {
+      void openAssistantResource(resource)
+    }) || (() => {})
+    await refreshLibrarian()
+  }
   isAppLoading.value = true
   appLoadingText.value = 'Synchronizing Space...'
 

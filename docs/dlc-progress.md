@@ -1,5 +1,7 @@
 # 学习助手 DLC 收口进度（2026-12-19）
 
+> **2026-12-20 状态变更：本页是昨日内嵌 Librarian 方案的归档记录，不再是默认主线。** 默认桌面已收起 DLC/Librarian 入口与 Agent 初始化；轻量架构改由 [`PezMax-CLI`](../PezMax-CLI/README.md) + DSH [`exam-review`](../skills/exam-review/SKILL.md) skill 负责，说明见 [轻量复习架构](exam-review-architecture.md)。旧实现只有在显式 `VITE_LEGACY_LIBRARIAN=1` 时才可回看；不要继续在这条路径上叠功能。下列包/验证数字保留为历史证据，不代表新路线的默认依赖。
+
 本文件是交付打包入口：代码、文档、发布包与已知边界的当前状态。详细设计/历史验证分别见 [架构设计](dlc-architecture.md)、[DLC 包约定](dlc-packages.md)、[验收记录](dlc-verification.md)、[固定 skill 清单](study-assistant-skills.md)。本文不包含任何真实凭据、密码或密钥。
 
 ## 1. 最终交付范围

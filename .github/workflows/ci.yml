@@ -32,6 +32,22 @@ jobs:
       - run: go test ./internal/kadmin/...
       - run: go build -o /tmp/pezmax-kadmin .
 
+  cli-and-skill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: PezMax-CLI
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: PezMax-CLI/go.mod
+          cache-dependency-path: PezMax-CLI/go.sum
+      - run: go test ./... -count=1
+      - run: go vet ./...
+      - run: go build -o /tmp/pezmax ./cmd/pezmax
+
   integration:
     name: integration (postgres+redis+minio)
     runs-on: ubuntu-latest
@@ -47,18 +63,6 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d pezmax"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      redis:
-        image: bitnami/redis:7.2
-        env:
-          REDIS_PASSWORD: ci-only
-          REDIS_DISABLE_COMMANDS: FLUSHDB,FLUSHALL
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli -a ci-only ping"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
@@ -80,6 +84,10 @@ jobs:
         with:
           go-version-file: k_admin/go.mod
           cache-dependency-path: k_admin/go.sum
+      # Bitnami's Docker Hub Redis tags were removed; use the official image
+      # and pass --requirepass explicitly instead of a passwordless service.
+      - name: Start password-protected Redis
+        run: docker run -d --name ci-redis -p 6379:6379 redis:7.2 redis-server --requirepass ci-only
       - name: Install PostgreSQL client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Load schema into CI database

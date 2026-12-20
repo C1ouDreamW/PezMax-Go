@@ -1,5 +1,7 @@
 # 学习助手固定 skill（Librarian）
 
+> **历史记录（2026-12-20）**：内嵌 Librarian 默认已收起。默认的 DSH skill 是 [`skills/exam-review`](../skills/exam-review/SKILL.md)，承载目录式复习流程；本页的 `academic-documents` 等固定 skill 只属于旧实验路径。新默认架构见 [轻量复习架构](exam-review-architecture.md)。
+
 本文件记录学习助手内实际可用的固定 skill 与纳入边界。这里说的是 **Librarian 学习助手的 skill**，不是 DSH 的 `computer-use` / `docx` 等宿主工效 skills。
 
 ## 当前固定能力

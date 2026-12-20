@@ -6,6 +6,8 @@
 
 [项目仓库](https://github.com/PezMax/PezMax-Go) · [问题反馈](https://github.com/PezMax/PezMax-Go/issues) · [许可证](./LICENSE)
 
+> **复习能力默认架构（2026-12-20）**：PezMax 回到资料平台，默认不再内嵌 Agent。轻量找卷直接用目录/搜索；深度复习使用 [`PezMax-CLI`](./PezMax-CLI/README.md) 与 DSH [`exam-review`](./skills/exam-review/SKILL.md) skill，把老师、同学和 PezMax 材料放在同一个本地目录里分析。设计与边界见 [轻量复习架构](./docs/exam-review-architecture.md)。昨日的 Librarian/DLC 路径只在显式设置 `VITE_LEGACY_LIBRARIAN=1` 时作为实验入口保留。
+
 ## 目录
 
 - [功能概览](#功能概览)
@@ -32,7 +34,7 @@
 - **内容预览**：预览 PDF、图片、Markdown 和文本；Word、PowerPoint 文档上传时通过 LibreOffice 转为 PDF。
 - **资源书签**：分类整理外部链接，支持封面上传、收藏和举报。
 - **电子书**：独立书目、学科分类与搜索，支持 PDF、EPUB 在线阅读，以及下载、收藏、举报；MOBI、AZW3 下载后使用本地阅读器打开。
-- **找资料助手**：独立 Python + LangGraph 模块，用户自配模型 API Key，以自然语言检索真实资料、电子书和书签，支持连续追问并直接打开预览；界面使用 Ant Design Vue。详见[配置与架构说明](./PezMax-Desktop/docs/assistant.md)。
+- **复习目录工作流（当前默认）**：`PezMax-CLI` 提供只读目录检索、资源查看/下载和工作区清单；DSH `exam-review` skill 在这些工具之上围绕本地材料目录做覆盖分析、高频考点、预测与模拟卷。内嵌 Librarian / 找资料助手默认关闭，仅保留 `VITE_LEGACY_LIBRARIAN=1` 的实验入口；历史说明见 [轻量复习架构](./docs/exam-review-architecture.md)。
 - **个人中心**：注册、登录、密保找回密码、头像及资料设置，查看个人上传、下载、收藏和举报记录。
 - **贡献排行与通知**：展示资料贡献排行，接收公告、弹窗和滚动通知；通知已读状态保存在客户端本地。
 - **桌面集成**：下载进度、断点续传、本地下载记录、快捷键、启动设置、主题及背景自定义，并集成更新检查。
@@ -92,7 +94,11 @@ PezMax-Go/
 ├── deploy/
 │   ├── nginx.conf.template          # 边缘代理、压缩、下载限并发与分档限速
 │   └── kadmin-proxy-headers.conf
-├── PezMax-Agent/                    # 独立 Python + LangGraph 模块
+├── PezMax-CLI/                     # 当前：只读资料工具 + 本地复习工作区命令（Go）
+│   ├── cmd/pezmax/                  # search/show/download/auth/workspace
+│   └── README.md                    # 安装、工具契约与边界
+├── skills/exam-review/             # 当前：DSH 目录式复习 skill（SKILL.md + references）
+├── PezMax-Agent/                    # 旧实验/归档：内嵌 Python + LangGraph 助手运行时，默认不加载
 │   ├── src/pezmax_agent/            # 图编排、模型适配、只读检索与 stdio 协议
 │   ├── tests/                      # 图、模型、目录与进程协议测试
 │   └── scripts/build.py            # 构建独立运行时，普通用户无需安装 Python

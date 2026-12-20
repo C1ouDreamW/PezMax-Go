@@ -1,5 +1,7 @@
 # PezMax Librarian DLC 目标架构设计
 
+> **历史/实验设计（2026-12-20）**：嵌入式 Librarian 已退出默认主线，默认桌面不显示入口、不初始化 DLC/Agent。当前架构是 PezMax 资料工具 + DSH 目录式 `exam-review` skill，见 [轻量复习架构](exam-review-architecture.md)。本页只保留为旧 lab 路径的设计与验收背景。
+
 - 日期：2026-12-19
 - 状态：**设计稿；当前暂停实现，等确认后再按本文改造。**
 - 适用分支：`feat/dlc-center`（同步后端代码仍在 `feat/assistant-dlc`，两者的后端基线一致）。

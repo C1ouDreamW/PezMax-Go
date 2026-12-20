@@ -10,7 +10,7 @@
       <div :class="['activity-item', { active: activeView === 'bookmark' }]" @click="$emit('change-view', 'bookmark')" title="外部书签">
         <svg-icon icon-class="link" />
       </div>
-      <AButton v-if="librarianReady" type="text" class="activity-item librarian-entry" aria-label="Librarian" title="Librarian" @click="$emit('open-librarian')">
+      <AButton v-if="showLegacyStudy && librarianReady" type="text" class="activity-item librarian-entry" aria-label="Librarian" title="Librarian" @click="$emit('open-librarian')">
         <BookOutlined />
       </AButton>
       <div :class="['activity-item', { active: activeView === 'rank' }]" @click="$emit('change-view', 'rank')" title="用户排行">
@@ -24,7 +24,7 @@
       </div>
     </div>
     <div class="activity-items-bottom">
-      <div class="activity-item" title="DLC 中心" aria-label="DLC 中心" @click="$emit('open-dlc')">
+      <div v-if="showLegacyStudy" class="activity-item" title="DLC 中心（实验）" aria-label="DLC 中心（实验）" @click="$emit('open-dlc')">
         <AppstoreOutlined />
       </div>
       <div class="activity-item" title="捐赠" @click="$emit('open-donate')">
@@ -47,6 +47,10 @@ defineProps({
     required: true
   },
   librarianReady: {
+    type: Boolean,
+    default: false
+  },
+  showLegacyStudy: {
     type: Boolean,
     default: false
   }
