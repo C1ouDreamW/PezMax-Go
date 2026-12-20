@@ -106,7 +106,9 @@ jobs:
           EOF
       - name: Disable console captcha for the scripted integration login
         working-directory: k_admin
-        run: sed 's/"security.captcha_enabled": "true"/"security.captcha_enabled": "false"/' data/system_config.json > /tmp/pezmax-ci-system-config.json
+        run: >-
+          sed 's/"security.captcha_enabled": "true"/"security.captcha_enabled": "false"/'
+          data/system_config.json > /tmp/pezmax-ci-system-config.json
       - name: Build backend
         working-directory: k_admin
         run: go build -o /tmp/pezmax-kadmin-ci .
