@@ -192,13 +192,22 @@ func TestDatumEbookPreviewTicketAuth(t *testing.T) {
 		t.Fatalf("mismatched ebook ticket status = %d", recorder.Code)
 	}
 
-	// Tampering with the signature invalidates the ticket.
-	last := previewURL[len(previewURL)-1:]
-	replacement := "A"
-	if last == "A" {
-		replacement = "B"
+	// Tampering with the signature invalidates the ticket. Flip a decoded
+	// signature byte instead of changing the final base64 character: with raw
+	// (unpadded) base64 the last character's low bits can be unused, so flipping
+	// it sometimes decodes to the same 32-byte signature and makes the test
+	// depend on the random HMAC value.
+	prefix, ticket, found := strings.Cut(previewURL, "ticket=")
+	payloadPart, signaturePart, foundParts := strings.Cut(ticket, ".")
+	if !found || !foundParts {
+		t.Fatalf("preview URL has no ticket: %q", previewURL)
 	}
-	tampered := previewURL[:len(previewURL)-1] + replacement
+	signatureBytes, err := base64.RawURLEncoding.DecodeString(signaturePart)
+	if err != nil || len(signatureBytes) == 0 {
+		t.Fatalf("preview ticket signature is not valid base64url: %v", err)
+	}
+	signatureBytes[0] ^= 0x01
+	tampered := prefix + "ticket=" + payloadPart + "." + base64.RawURLEncoding.EncodeToString(signatureBytes)
 	recorder = datumJSON(t, engine, http.MethodGet, tampered, "", nil)
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("tampered ticket status = %d", recorder.Code)
