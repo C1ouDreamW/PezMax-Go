@@ -181,17 +181,26 @@ jobs:
         # npmmirror 的 electron 目录并 404。删除该行后 Electron 仍由 electron-builder.yml
         # 的 electronDownload.mirror 走镜像，dmg-builder 回落到官方 release 地址。
         run: sed -i.bak -e '/electron_builder_binaries_mirror/d' -e '/^electron_mirror=/d' .npmrc
-      - name: Package macOS (unified ad-hoc sign)
+      - name: Package macOS (verify signing & runtime)
         working-directory: PezMax-Desktop
-        # 未配置苹果付费证书时（CSC_IDENTITY_AUTO_DISCOVERY=false），主程序与 Electron Framework
-        # 的 Team ID 会不一致并在 macOS 15 触发 dyld 闪退；先产出 .app 并统一执行 ad-hoc 深度重签与验签，
-        # 再基于已验签的 .app 打包 dmg/zip。
+        # 无证书构建（CSC_IDENTITY_AUTO_DISCOVERY=false）时，electron-builder 会以 ad-hoc +
+        # Hardened Runtime 签名主程序、Frameworks 及 Resources/agent，依赖 build/entitlements.mac.plist
+        # 中的 disable-library-validation 通过 dyld/dlopen 库校验。不要用 `codesign --deep --sign -`
+        # 覆盖签名（会剥离 entitlements 且遗漏 Resources/agent）。先产出 .app 完成验签、Info.plist
+        # 校验与无头启动冒烟，再基于已验证的 .app 封装 dmg/zip。
         run: |
           set -euo pipefail
           npx electron-builder --mac --arm64 --dir --publish never
-          codesign --force --deep --sign - dist/mac-arm64/PezMax.app
-          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/PezMax.app
-          npx electron-builder --mac --arm64 --prepackaged dist/mac-arm64/PezMax.app --publish never
+          APP_PATH="dist/mac-arm64/PezMax.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -d --entitlements - "$APP_PATH" 2>&1 | grep -F "com.apple.security.cs.disable-library-validation" >/dev/null
+          codesign -d --entitlements - "$APP_PATH/Contents/Resources/agent/pezmax-agent" 2>&1 | grep -F "com.apple.security.cs.disable-library-validation" >/dev/null
+          /usr/libexec/PlistBuddy -c "Print :NSCameraUsageDescription" "$APP_PATH/Contents/Info.plist" >/dev/null
+          ELECTRON_RUN_AS_NODE=1 "$APP_PATH/Contents/MacOS/PezMax" -e "if (!process.versions.electron) process.exit(1); console.log('Electron:', process.versions.electron)"
+          AGENT_CHECK="$("$APP_PATH/Contents/Resources/agent/pezmax-agent" --check)"
+          printf '%s\n' "$AGENT_CHECK"
+          printf '%s\n' "$AGENT_CHECK" | node -e "const d = JSON.parse(require('node:fs').readFileSync(0, 'utf8')); if (d.ready !== true) process.exit(1)"
+          npx electron-builder --mac --arm64 --prepackaged "$APP_PATH" --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: mac-arm64
