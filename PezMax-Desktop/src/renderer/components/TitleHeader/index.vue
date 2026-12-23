@@ -1,20 +1,8 @@
 <template>
   <div class="ide-header" style="-webkit-app-region: drag;">
 
-    <!-- 左侧：Mac 风格窗口控制按钮 (仅在 macOS 下显示) -->
-    <div class="header-left" style="-webkit-app-region: no-drag;" v-if="isMac">
-      <div class="window-controls mac-style">
-        <div class="win-btn close" @click="handleWindow('close')" title="关闭">
-          <el-icon class="win-icon"><Close /></el-icon>
-        </div>
-        <div class="win-btn minimize" @click="handleWindow('minimize')" title="最小化">
-          <el-icon class="win-icon"><Minus /></el-icon>
-        </div>
-        <div class="win-btn maximize" v-if="!isAuthPage" @click="handleWindow('maximize')" title="最大化/还原">
-          <el-icon class="win-icon"><FullScreen /></el-icon>
-        </div>
-      </div>
-    </div>
+    <!-- 左侧：为 macOS 原生交通灯按钮预留占位，避免通知栏重叠 -->
+    <div class="header-left mac-traffic-light-spacer" aria-hidden="true" v-if="isMac"></div>
 
     <!-- 中间/左侧：精心设计的毛玻璃品牌胶囊 -->
     <div class="header-center" :class="{ 'is-win': !isMac }">
@@ -109,7 +97,7 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import logo from '@/assets/logo/logo.png'
-import { Close, Minus, FullScreen, CircleClose } from '@element-plus/icons-vue'
+import { CircleClose } from '@element-plus/icons-vue'
 import { ElMessageBox, ElMessage } from 'element-plus'
 import ScrollNotice from '@/components/ScrollNotice/index.vue'//lxq  引入 ScrollNotice 组件
 import { getUserScrollNotifications } from '@/api/datum/notification'//lxq  获取滚动通知的 API
@@ -274,26 +262,12 @@ const handleWindow = (action) => {
   -webkit-app-region: no-drag;
 }
 
-/* ======== 左侧：Mac 风格窗口控制 ======== */
+/* ======== 左侧：macOS 原生交通灯占位 ======== */
 .header-left {
   display: flex;
   align-items: center;
   width: 220px;
   flex-shrink: 0;
-}
-
-
-.window-controls.mac-style {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px; /* 增加感应区域 */
-
-  /* 只有当鼠标悬停在整个按钮组上时，内部的图标才显示 */
-  &:hover .win-icon {
-    opacity: 1;
-    transform: scale(1);
-  }
 }
 
 /* 全局上传进度指示器 */
@@ -366,48 +340,6 @@ const handleWindow = (action) => {
 @keyframes uploading-bounce {
   0%, 100% { transform: translateY(0); }
   50% { transform: translateY(-3px); }
-}
-
-.win-btn {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  position: relative;
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.3s ease, filter 0.3s ease;
-
-  &.close { background-color: #ff5f56; border: 1px solid #e0443e; }
-  &.minimize { background-color: #ffbd2e; border: 1px solid #dea123; }
-  &.maximize { background-color: #27c93f; border: 1px solid #1aab29; }
-
-  .win-icon {
-    font-size: 8px;
-    color: rgba(0, 0, 0, 0.6);
-    font-weight: 900;
-    opacity: 0;
-    transition: opacity 0.2s ease, transform 0.2s ease;
-    transform: scale(0.5);
-  }
-
-  &:hover {
-    transform: scale(1.15);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
-    filter: brightness(1.1);
-
-    .win-icon {
-      opacity: 1;
-      transform: scale(1);
-    }
-  }
-
-  &:active {
-    transform: scale(0.9);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
-    filter: brightness(0.9);
-  }
 }
 
 /* ======== 中间/左侧：精心设计的毛玻璃品牌胶囊 ======== */

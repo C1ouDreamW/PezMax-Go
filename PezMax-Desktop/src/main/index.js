@@ -229,6 +229,8 @@ function createWindow() {
     fullscreenable: true,
     show: false,
     titleBarStyle: 'hidden',
+    // macOS 下使用系统原生交通灯按钮，垂直居中对齐 48px 顶栏（(48 - 14) / 2 = 17）
+    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 16, y: 17 } } : {}),
     autoHideMenuBar: true,
     // 设置窗口图标，解决 Windows 任务栏图标可能显示不全或缺失的问题
     icon: icon,
